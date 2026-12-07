@@ -1,7 +1,7 @@
 // All knowledge of Claude Code's formats: where its user-level config folders
-// are, how hooks sit in their settings.json, what a hook reads and prints, and
-// how a Transcript is laid out.
-import { lstatSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, statSync, writeFileSync } from "node:fs"
+// are, how hooks sit in their settings.json and a command in their skills, what a
+// hook reads and prints, and how a Transcript is laid out.
+import { lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, statSync, writeFileSync } from "node:fs"
 import { basename, dirname, isAbsolute, join, resolve } from "node:path"
 
 /** The Claude Code hook events rocky listens to, and the `rocky hook` event each one runs. */
@@ -76,13 +76,15 @@ type HookGroup = { matcher?: string; hooks: { type: string; command: string }[] 
 type Settings = { hooks?: Record<string, HookGroup[]> } & Record<string, unknown>
 
 /**
- * A config folder's settings.json, seen through any symlink: the real `file`
- * rocky writes, a `link` to a file listed before it, or a `broken` link.
+ * One file of a config folder, seen through any symlink: the real `file` rocky
+ * writes, a `link` to a file listed before it, or a `broken` link on its path.
  */
-export type SettingsEntry =
+export type ConfigEntry =
   | { kind: "file"; file: string }
   | { kind: "link"; link: string; file: string }
-  | { kind: "broken"; link: string; target: string }
+  | ({ kind: "broken" } & BrokenLink)
+
+type BrokenLink = { link: string; target: string }
 
 /**
  * The user-level Claude Code config folders in use: `~/.claude`, the folder
@@ -101,35 +103,42 @@ function configFolders(home: string, configDir: string | undefined): Set<string>
   return new Set([...named, ...others])
 }
 
+/** The file that holds rocky's hooks in a config folder, and the one that holds its `/rocky record` command. */
+export const SETTINGS = "settings.json"
+export const COMMAND = "skills/rocky/SKILL.md"
+
 /**
- * The settings files of the config folders in use. Settings files that resolve
- * to the same real file are listed once, as a file, then as links. `home` must
- * be a real path, so that only a real symlink reads as a link.
+ * The file at `path` in each config folder in use. Those that resolve to the same
+ * real file are listed once, as a file, then as links. `home` must be a real path,
+ * so that only a real symlink reads as a link.
  */
-export function settingsEntries(home: string, configDir: string | undefined): SettingsEntry[] {
-  const files: SettingsEntry[] = []
-  const links: SettingsEntry[] = []
-  const broken: SettingsEntry[] = []
+export function configEntries(home: string, configDir: string | undefined, path: string): ConfigEntry[] {
+  const files: ConfigEntry[] = []
+  const links: ConfigEntry[] = []
+  const broken: ConfigEntry[] = []
   const seen = new Set<string>()
   for (const folder of configFolders(home, configDir)) {
-    const path = join(folder, "settings.json")
-    const file = realFile(path)
-    if (file === null) {
-      broken.push({ kind: "broken", link: path, target: resolve(folder, readlinkSync(path)) })
+    const link = join(folder, path)
+    const file = realFile(link)
+    if (typeof file !== "string") {
+      broken.push({ kind: "broken", ...file })
       continue
     }
     if (!seen.has(file)) files.push({ kind: "file", file })
     seen.add(file)
-    if (file !== path) links.push({ kind: "link", link: path, file })
+    if (file !== link) links.push({ kind: "link", link, file })
   }
   return [...files, ...links, ...broken]
 }
 
-/** The real path of a settings file, whether or not it exists yet; null for a broken symlink. */
-function realFile(path: string): string | null {
+/** The real path of a file, whether or not it and its folders exist yet; or the broken symlink on its path. */
+function realFile(path: string): string | BrokenLink {
   const stat = lstatSync(path, { throwIfNoEntry: false })
-  if (stat === undefined) return join(realpathSync(dirname(path)), "settings.json")
-  if (stat.isSymbolicLink() && !exists(path, statSync)) return null
+  if (stat === undefined) {
+    const folder = realFile(dirname(path))
+    return typeof folder === "string" ? join(folder, basename(path)) : folder
+  }
+  if (stat.isSymbolicLink() && !exists(path, statSync)) return { link: path, target: resolve(dirname(path), readlinkSync(path)) }
   return realpathSync(path)
 }
 
@@ -188,12 +197,32 @@ export function addHooks(file: string): "added" | "unchanged" | "unreadable" {
   for (const event of missing) {
     ;(hooks[event] ??= []).push({ hooks: [{ type: "command", command: hookCommand(event) }] })
   }
-  // Write beside the file and rename, so Claude Code never reads half a file.
+  replaceFile(file, `${JSON.stringify(settings, null, 2)}\n`)
+  return "added"
+}
+
+/** Writes beside a file and renames, so Claude Code never reads half a file. */
+function replaceFile(file: string, content: string): void {
   const temp = `${file}.rocky-${process.pid}`
   const mode = (statSync(file, { throwIfNoEntry: false })?.mode ?? 0o600) & 0o777
-  writeFileSync(temp, `${JSON.stringify(settings, null, 2)}\n`, { mode })
+  writeFileSync(temp, content, { mode })
   renameSync(temp, file)
-  return "added"
+}
+
+/** The `/rocky record` command as this version of rocky ships it: a skill, which Claude Code runs as a slash command. */
+const commandText = () => readFileSync(new URL(`../${COMMAND}`, import.meta.url), "utf8")
+
+/** True when a file holds this version's `/rocky record` command. */
+export function hasCommand(file: string): boolean {
+  return exists(file, statSync) && readFileSync(file, "utf8") === commandText()
+}
+
+/** Writes the `/rocky record` command to its real file, over any other version. */
+export function addCommand(file: string): "written" | "unchanged" {
+  if (hasCommand(file)) return "unchanged"
+  mkdirSync(dirname(file), { recursive: true })
+  replaceFile(file, commandText())
+  return "written"
 }
 
 /**

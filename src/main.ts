@@ -2,7 +2,17 @@ import { realpathSync } from "node:fs"
 import { resolve } from "node:path"
 import { parseArgs } from "node:util"
 
-import { addHooks, currentSession, missingHooks, type SettingsEntry, settingsEntries } from "./claude-code.ts"
+import {
+  addCommand,
+  addHooks,
+  COMMAND,
+  type ConfigEntry,
+  configEntries,
+  currentSession,
+  hasCommand,
+  missingHooks,
+  SETTINGS,
+} from "./claude-code.ts"
 import { hook } from "./hook.ts"
 import { handle } from "./recorder.ts"
 import { findRepo, type Repo } from "./repo.ts"
@@ -51,31 +61,45 @@ function now(env: Io["env"]): string {
   return env.ROCKY_NOW ?? new Date().toISOString()
 }
 
-/** Adds rocky's hooks to every user-level Claude Code settings file in use. */
+/** Adds rocky's hooks and its `/rocky record` command to every user-level Claude Code config folder in use. */
 function install(env: Io["env"]): Result {
-  const { entries, shown } = userSettings(env)
-  if (entries.length === 0) return { output: voice.noConfigFolder(), code: 1 }
-  let code = 0
-  const lines = entries.map((entry) => {
-    switch (entry.kind) {
-      case "file":
-        switch (addHooks(entry.file)) {
-          case "added":
-            return voice.hooksAdded(shown(entry.file))
-          case "unchanged":
-            return voice.hooksAlreadyThere(shown(entry.file))
-          case "unreadable":
-            code = 1
-            return voice.unreadableSettings(shown(entry.file))
-        }
-      case "link":
-        return voice.handledThroughTarget(shown(entry.link), shown(entry.file))
-      case "broken":
-        code = 1
-        return voice.brokenLink(shown(entry.link), shown(entry.target))
-    }
-  })
-  return { output: lines.join("\n"), code }
+  const { settings, commands, shown } = userConfig(env)
+  if (settings.length === 0) return { output: voice.noConfigFolder(), code: 1 }
+  const steps = [
+    ...settings.map((entry) => installIn(entry, shown, installHooks, voice.brokenLink)),
+    ...commands.map((entry) => installIn(entry, shown, installCommand, voice.brokenSkillLink)),
+  ]
+  return { output: steps.map(({ output }) => output).join("\n"), code: Math.max(...steps.map(({ code }) => code)) }
+}
+
+type Shown = (path: string) => string
+
+/** Runs `add` on a real file. A link is handled through its target, and a broken one is left alone. */
+function installIn(entry: ConfigEntry, shown: Shown, add: (file: string, shown: Shown) => Result, brokenLink: typeof voice.brokenLink): Result {
+  switch (entry.kind) {
+    case "file":
+      return add(entry.file, shown)
+    case "link":
+      return { output: voice.handledThroughTarget(shown(entry.link), shown(entry.file)), code: 0 }
+    case "broken":
+      return { output: brokenLink(shown(entry.link), shown(entry.target)), code: 1 }
+  }
+}
+
+function installHooks(file: string, shown: Shown): Result {
+  switch (addHooks(file)) {
+    case "added":
+      return { output: voice.hooksAdded(shown(file)), code: 0 }
+    case "unchanged":
+      return { output: voice.hooksAlreadyThere(shown(file)), code: 0 }
+    case "unreadable":
+      return { output: voice.unreadableSettings(shown(file)), code: 1 }
+  }
+}
+
+function installCommand(file: string, shown: Shown): Result {
+  const line = addCommand(file) === "written" ? voice.commandWritten : voice.commandAlreadyThere
+  return { output: line(shown(file)), code: 0 }
 }
 
 /** Stores the owner's answer to the watch question for the Repo that holds `folder` (the cwd by default). */
@@ -173,34 +197,52 @@ function repoArgument(command: string, folder: string | undefined, io: Io): { ho
 
 /** Says whether the install is whole, and names each problem with its fix. */
 function doctor(env: Io["env"]): Result {
-  const { entries, shown } = userSettings(env)
-  if (entries.length === 0) return { output: voice.noConfigFolder(), code: 1 }
-  const problems = entries.flatMap((entry) => {
-    switch (entry.kind) {
-      case "file": {
-        const missing = missingHooks(entry.file)
-        if (missing === null) return [voice.unreadableSettings(shown(entry.file))]
-        return missing.map((event) => voice.missingHook(shown(entry.file), event))
-      }
-      case "link":
-        return []
-      case "broken":
-        return [voice.brokenLink(shown(entry.link), shown(entry.target))]
-    }
-  })
+  const { settings, commands, shown } = userConfig(env)
+  if (settings.length === 0) return { output: voice.noConfigFolder(), code: 1 }
+  const problems = [
+    ...settings.flatMap((entry) => problemsIn(entry, shown, hookProblems, voice.brokenLink)),
+    ...commands.flatMap((entry) => problemsIn(entry, shown, commandProblems, voice.brokenSkillLink)),
+  ]
   if (problems.length > 0) return { output: problems.join("\n"), code: 1 }
-  const files = entries.flatMap((entry) => (entry.kind === "file" ? [entry.file] : []))
-  const links = (file: string) => entries.flatMap((entry) => (entry.kind === "link" && entry.file === file ? [shown(entry.link)] : []))
-  return { output: voice.wholeInstall(files.map((file) => ({ file: shown(file), links: links(file) }))), code: 0 }
+  return { output: voice.wholeInstall(places(settings, shown), places(commands, shown)), code: 0 }
 }
 
-/** The user's Claude Code settings files, and a way to show a path with HOME as `~`. */
-function userSettings(env: Io["env"]): { entries: SettingsEntry[]; shown: (path: string) => string } {
-  if (!env.HOME) return { entries: [], shown: (path) => path }
+/** What `check` finds in a real file. A link is checked through its target, and a broken one is a problem. */
+function problemsIn(entry: ConfigEntry, shown: Shown, check: (file: string, shown: Shown) => string[], brokenLink: typeof voice.brokenLink): string[] {
+  switch (entry.kind) {
+    case "file":
+      return check(entry.file, shown)
+    case "link":
+      return []
+    case "broken":
+      return [brokenLink(shown(entry.link), shown(entry.target))]
+  }
+}
+
+function hookProblems(file: string, shown: Shown): string[] {
+  const missing = missingHooks(file)
+  if (missing === null) return [voice.unreadableSettings(shown(file))]
+  return missing.map((event) => voice.missingHook(shown(file), event))
+}
+
+function commandProblems(file: string, shown: Shown): string[] {
+  return hasCommand(file) ? [] : [voice.missingCommand(shown(file))]
+}
+
+/** Each real file in `entries`, with the links to it. */
+function places(entries: ConfigEntry[], shown: Shown): { file: string; links: string[] }[] {
+  const links = (file: string) => entries.flatMap((entry) => (entry.kind === "link" && entry.file === file ? [shown(entry.link)] : []))
+  return entries.flatMap((entry) => (entry.kind === "file" ? [{ file: shown(entry.file), links: links(entry.file) }] : []))
+}
+
+/** The user's Claude Code settings and `/rocky record` command files, and a way to show a path with HOME as `~`. */
+function userConfig(env: Io["env"]): { settings: ConfigEntry[]; commands: ConfigEntry[]; shown: Shown } {
+  if (!env.HOME) return { settings: [], commands: [], shown: (path) => path }
   const home = realpathSync(env.HOME)
   const shown = (path: string) => {
     const prefix = [home, env.HOME].find((dir) => path.startsWith(`${dir}/`))
     return prefix ? `~${path.slice(prefix.length)}` : path
   }
-  return { entries: settingsEntries(home, env.CLAUDE_CONFIG_DIR), shown }
+  const entries = (path: string) => configEntries(home, env.CLAUDE_CONFIG_DIR, path)
+  return { settings: entries(SETTINGS), commands: entries(COMMAND), shown }
 }
