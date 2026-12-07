@@ -119,7 +119,7 @@ The store is part of rocky's interface: you and your agents can open and grep it
     repo.json                        display name, remote URL, watch answer
     index.sqlite                     a cache of the files below; rocky reindex rebuilds it
     worktrees.json                   the last move of HEAD rocky saw in each worktree, by folder (sha, at, action, detail)
-    commits/<sha>.json               a linked commit: sha, at, worktree, files (those it changed), sessions (the ids linked to it)
+    commits/<sha>.json               a linked commit: sha, at, worktree, files (those it changed), from (the commits it rewrites), sessions (the ids linked to it)
     sessions/<session-id>/
       session.json                   id, agent, transcript (the source path), requested (see below), copied (how much of each file is stored)
       transcript.jsonl.gz            the session's transcript, byte for byte

@@ -1,4 +1,4 @@
-import { readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { appendFileSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 import { gunzipSync } from "node:zlib"
 
@@ -469,6 +469,90 @@ describe("a commit made from a terminal", () => {
     writeFileSync(join(dir, "README.md"), "farewell\n")
     git(dir, "commit", "-am", "Say farewell")
     await hookFor(box, session(), "session-start")
+    expect(await show(head())).toMatch(/^No session behind commit/)
+  })
+
+  it("links again to the Session whose commit was rebased, then undone with git reset", async () => {
+    const { box, dir, git, agent, session, show, head } = await withUncommittedEdit()
+    git(dir, "checkout", "-b", "feat")
+    agent.bash("git commit -qam 'Say goodbye'")
+    git(dir, "checkout", "main")
+    git(dir, "commit", "--allow-empty", "-m", "Meanwhile")
+    git(dir, "rebase", "main", "feat")
+    await hookFor(box, agent)
+    git(dir, "reset", "--soft", "HEAD~1")
+    git(dir, "commit", "-m", "Say goodbye, from a terminal")
+
+    await hookFor(box, session(), "session-start")
+
+    expect(await show(head())).toContain(agent.id)
+  })
+
+  it("links again to each Session behind a rebased commit, its conflict solved by another, that git reset undid", async () => {
+    const { box, dir, git, agent, session, edit, show, head } = await withUncommittedEdit()
+    git(dir, "checkout", "-b", "feat")
+    agent.bash("git commit -qam 'Say goodbye'")
+    await hookFor(box, agent)
+    git(dir, "checkout", "main")
+    writeFileSync(join(dir, "README.md"), "good day\n")
+    git(dir, "commit", "-am", "Meanwhile")
+    git(dir, "checkout", "feat")
+    const solver = session()
+    solver.prompt("Rebase feat.")
+    solver.bash("git rebase main")
+    edit(solver, join(dir, "README.md"), "good day\ngoodbye\n")
+    solver.bash("git add . && git rebase --continue")
+    await hookFor(box, solver)
+    git(dir, "reset", "--soft", "HEAD~1")
+    git(dir, "commit", "-m", "Say goodbye, from a terminal")
+
+    await hookFor(box, session(), "session-start")
+
+    expect(await show(head())).toContain(agent.id)
+    expect(await show(head())).toContain(solver.id)
+  })
+
+  /** What happens to the Session's commit on `feat`, which added `function a` to `file`. */
+  type Leave = (git: (...args: string[]) => void, file: string) => void
+  it.each<[string, Leave]>([
+    ["on another branch, after a git reset", (git) => (git("checkout", "main"), git("reset"))],
+    ["on another branch, after a git reset --hard", (git) => (git("checkout", "main"), git("reset", "--hard", "main"))],
+    [
+      "on another branch, after a git reset that undid other work",
+      (git) => (git("checkout", "main"), git("commit", "--allow-empty", "-m", "Oops"), git("reset", "--hard", "HEAD~1")),
+    ],
+    [
+      "merged by squash, after a git reset --hard",
+      (git) => (git("checkout", "main"), git("merge", "--squash", "feat"), git("commit", "-m", "Squashed"), git("reset", "--hard", "main")),
+    ],
+    [
+      "merged by squash, after its branch was reset to the merge",
+      (git) => (
+        git("checkout", "main"), git("merge", "--squash", "feat"), git("commit", "-m", "Squashed"), git("checkout", "feat"), git("reset", "--hard", "main")
+      ),
+    ],
+    ["amended, then put back with git reset", (git) => (git("commit", "--amend", "-m", "Amended"), git("reset", "--hard", "HEAD@{1}"))],
+    [
+      "amended with more by hand, then put back with git reset",
+      (git, file) => (appendFileSync(file, "function c() {\n  return null\n}\n"), git("commit", "-a", "--amend", "-m", "Amended"), git("reset", "--hard", "HEAD@{1}")),
+    ],
+    ["undone, then put back with git reset", (git) => (git("reset", "--hard", "HEAD~1"), git("reset", "--hard", "HEAD@{1}"))],
+  ])("does not link a Session whose commit is %s, to a commit that adds a same line", async (_case, leave) => {
+    const { box, dir, git, session, edit, show, head } = await watched()
+    const file = join(dir, "README.md")
+    const agent = session()
+    git(dir, "checkout", "-b", "feat")
+    agent.prompt("Add a.")
+    edit(agent, file, "hello\nfunction a() {\n  return null\n}\n")
+    agent.bash("git commit -qam 'Add a'")
+    await hookFor(box, agent)
+    leave((...args) => git(dir, ...args), file)
+    await hookFor(box, session(), "session-start")
+    writeFileSync(file, `${readFileSync(file, "utf8")}function b() {\n  return null\n}\n`)
+    git(dir, "commit", "-am", "Add b")
+
+    await hookFor(box, session(), "session-start")
+
     expect(await show(head())).toMatch(/^No session behind commit/)
   })
 

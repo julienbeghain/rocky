@@ -162,11 +162,13 @@ export function linkCommit(home: string, repo: Repo, commit: Commit, sessions: s
   const store = storeOf(home, repo)
   const { sha, at, worktree, files } = commit
   withIndex(store, (db) => {
-    const linked = commitFile(store, sha) ?? { sha, at, worktree, files, sessions: [] }
+    const linked = commitFile(store, sha) ?? { sha, at, worktree, files, from: [], sessions: [] }
     const added = [...new Set(sessions)].filter((id) => !linked.sessions.includes(id) && sessionFile(store, id))
-    if (added.length === 0) return
+    const from = [...new Set([...linked.from, ...commit.from])]
+    const after: LinkedCommit = { ...linked, from, sessions: [...linked.sessions, ...added] }
+    if (after.sessions.length === 0 || isDeepStrictEqual(after, linked)) return
     for (const id of snapshot ? added : []) writeSnapshot(store, id, snapshot!())
-    writeJson(join(store, "commits", `${sha}.json`), { ...linked, sessions: [...linked.sessions, ...added] } satisfies LinkedCommit)
+    writeJson(join(store, "commits", `${sha}.json`), after)
     indexCommit(db, store, sha)
   })
 }

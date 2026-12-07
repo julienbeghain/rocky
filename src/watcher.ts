@@ -7,15 +7,17 @@ import { branchOf, git, gitWith } from "./repo.ts"
 /** One move of a worktree's HEAD: the commit it moved to, when, and why, such as `commit (amend)`, with git's `detail`. */
 export type Move = { sha: string; at: string; action: string; detail: string }
 
-/** A commit, with the worktree it was made in and the files it changed, by their path in the repo. */
-export type Commit = { sha: string; at: string; worktree: string; files: string[] }
+/** A commit, with the worktree it was made in, the files it changed, by their path in the repo, and the commits it rewrites (`from`). */
+export type Commit = { sha: string; at: string; worktree: string; files: string[]; from: string[] }
+
+/** A `git reset` that moved HEAD from one commit to another, and when. */
+type Reset = { from: string; to: string; at: string }
 
 /**
- * A commit the watcher found, with the branch it was made on and the commits it
- * rewrites. It is not `made` when a rebase only copied it: it then holds no new work.
- * `reset` is when the last `git reset` before it moved HEAD, if any did.
+ * A commit the watcher found, with the branch it was made on, and the resets
+ * before it in its worktree. It is not `made` when a rebase only copied it: it then holds no new work.
  */
-export type SeenCommit = Commit & { made: boolean; branch: string | null; from: string[]; reset?: string }
+export type SeenCommit = Commit & { made: boolean; branch: string | null; resets: Reset[] }
 
 /** Every move of a worktree's HEAD that its reflog still holds, oldest first. */
 export function movesOf(worktree: string): Move[] {
@@ -37,12 +39,20 @@ export function commitsSeen(worktree: string, moves: Move[], isNew: (move: Move,
   const seen = moves.flatMap((move, i) => {
     const { sha, at, action } = move
     const from = action === "commit (amend)" ? moves.slice(i - 1, i).map((old) => old.sha) : []
-    const reset = moves.findLast((earlier, j) => j < i && earlier.action === "reset")?.at
-    const made = madeCommit(move) && isNew(move, i) ? [{ sha, at, made: true, branch: branchAfter(moves, i, worktree), from, reset }] : []
-    return [...made, ...rebasedBy(worktree, moves, i, isNew).map((rewrite) => ({ ...rewrite, made: false, branch: null }))]
+    const made =
+      madeCommit(move) && isNew(move, i) ? [{ sha, at, made: true, branch: branchAfter(moves, i, worktree), from, resets: resetsIn(moves.slice(0, i)) }] : []
+    return [...made, ...rebasedBy(worktree, moves, i, isNew).map((rewrite) => ({ ...rewrite, made: false, branch: null, resets: [] }))]
   })
   const files = filesOf(worktree, seen.map(({ sha }) => sha))
   return seen.map((commit) => ({ ...commit, worktree, files: files.get(commit.sha) ?? [] }))
+}
+
+/** The resets among a worktree's moves that left a commit for another: `git reset` alone only unstages. */
+function resetsIn(moves: Move[]): Reset[] {
+  return moves.flatMap(({ sha, at, action }, i) => {
+    const from = moves[i - 1]?.sha
+    return action === "reset" && from && from !== sha ? [{ from, to: sha, at }] : []
+  })
 }
 
 /** The commits seen in several worktrees, in one order that keeps each worktree's own, and puts a commit before those that rewrite it. */
@@ -59,26 +69,40 @@ export function inOneOrder(seen: SeenCommit[][]): SeenCommit[] {
 }
 
 /**
- * The files whose edits a commit made earlier still holds at `commit`: all of
- * them, unless a `git reset` undid it. The reflog does not say whether the reset
- * kept the edits in the worktree, so a file is let go when `commit` makes the same change to it again.
+ * The commits linked to a Session, each with the files whose edits it still holds
+ * at `commit`. A `git reset` that undid one may have left its edits in the
+ * worktree, and the reflog does not say. So an undone commit, like those it
+ * rewrites, lets a file go when `commit` puts back some of what the reset took out of it.
  */
-export function filesHeld(earlier: Commit, commit: SeenCommit): string[] {
-  const { sha, worktree, files, reset } = commit
-  const again = earlier.files.filter((file) => files.includes(file))
-  if (earlier.worktree !== worktree || !reset || earlier.at > reset || again.length === 0) return earlier.files
-  if (git(worktree, "merge-base", earlier.sha, sha) === earlier.sha) return earlier.files
-  return earlier.files.filter((file) => {
-    if (!again.includes(file)) return true
-    const before = contentPut(worktree, earlier.sha, file)
-    return !contentPut(worktree, sha, file).some((content) => before.includes(content))
+export function stillHeld(linked: Commit[], commit: SeenCommit): Commit[] {
+  const { sha, worktree, files, resets } = commit
+  const shared = linked.filter((other) => other.worktree === worktree && other.files.some((file) => files.includes(file)))
+  if (shared.length === 0) return linked
+  const later = resets.filter(({ at }) => shared.some((other) => other.at <= at))
+  const undoings = later.map((reset) => {
+    const { from, to } = reset
+    const undone = new Set(git(worktree, "rev-list", from, `^${to}`)?.split("\n"))
+    // A Set also goes through what is added on the way.
+    for (const newer of undone) for (const old of linked.find((other) => other.sha === newer)?.from ?? []) undone.add(old)
+    const gone = shared.filter((other) => undone.has(other.sha) && git(worktree, "merge-base", other.sha, sha) !== other.sha)
+    return { gone, putBack: gone.length > 0 ? files.filter((file) => putsBack(worktree, file, sha, reset)) : [] }
+  })
+  return linked.map((other) => {
+    const letGo = undoings.flatMap(({ gone, putBack }) => (gone.includes(other) ? putBack : []))
+    return { ...other, files: other.files.filter((file) => !letGo.includes(file)) }
   })
 }
 
-/** What a commit put in a file: the lines it added that hold a word, and the id of the whole content. */
-function contentPut(worktree: string, sha: string, file: string): string[] {
+/** True when a commit puts back in a file some of what a reset took out. */
+function putsBack(worktree: string, file: string, sha: string, { from, to }: Reset): boolean {
+  const takenOut = contentPut(worktree, file, to, from)
+  return contentPut(worktree, file, sha).some((content) => takenOut.includes(content))
+}
+
+/** What a commit put in a file, or what changed in it between two: the lines added that hold a word, and the id of the whole content. */
+function contentPut(worktree: string, file: string, ...commits: string[]): string[] {
   const options = ["-r", "--root", "--no-commit-id", "-p", "-U0", "--full-index", "--no-renames", "--no-ext-diff", "--no-textconv"]
-  const patch = git(worktree, "--literal-pathspecs", "diff-tree", ...options, sha, "--", file) ?? ""
+  const patch = git(worktree, "--literal-pathspecs", "diff-tree", ...options, ...commits, "--", file) ?? ""
   const [header = "", ...hunks] = patch.split(/^(?=@@ )/m)
   const id = /^index \w+\.\.(\w+)/m.exec(header)?.[1]
   return [...(id ? [id] : []), ...hunks.join("").split("\n").filter((line) => /^\+.*\w/.test(line))]
