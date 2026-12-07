@@ -3,8 +3,8 @@ import { resolve } from "node:path"
 
 import { addHooks, missingHooks, type SettingsEntry, settingsEntries } from "./claude-code.ts"
 import { hook } from "./hook.ts"
-import { findRepo } from "./repo.ts"
-import { type Answer, setAnswer } from "./store.ts"
+import { findRepo, type Repo } from "./repo.ts"
+import { type Answer, reindex, setAnswer } from "./store.ts"
 import { voice } from "./voice.ts"
 
 type Io = {
@@ -28,6 +28,8 @@ export async function main(argv: string[], io: Io): Promise<Result> {
     case "watch":
     case "ignore":
       return answerQuestion(command, arg, io)
+    case "reindex":
+      return rebuildIndex(arg, io)
     default:
       return { output: voice.usage(command), code: 1 }
   }
@@ -62,12 +64,26 @@ function install(env: Io["env"]): Result {
 
 /** Stores the owner's answer to the watch question for the Repo that holds `folder` (the cwd by default). */
 function answerQuestion(answer: Answer, folder: string | undefined, io: Io): Result {
+  const found = repoArgument(answer, folder, io)
+  if ("code" in found) return found
+  setAnswer(found.home, found.repo, answer)
+  return { output: answer === "watch" ? voice.watching(found.repo.name) : voice.ignoring(found.repo.name), code: 0 }
+}
+
+/** Rebuilds the index of the Repo that holds `folder` (the cwd by default) from its store files. */
+function rebuildIndex(folder: string | undefined, io: Io): Result {
+  const found = repoArgument("reindex", folder, io)
+  if ("code" in found) return found
+  return { output: voice.reindexed(found.repo.name, reindex(found.home, found.repo)), code: 0 }
+}
+
+/** The Repo that holds `folder` (the cwd by default), with HOME; or the failure `command` shows. */
+function repoArgument(command: string, folder: string | undefined, io: Io): { home: string; repo: Repo } | Result {
   if (!io.env.HOME) return { output: voice.noHome(), code: 1 }
   const path = resolve(io.cwd, folder ?? ".")
   const repo = findRepo(path)
-  if (!repo) return { output: voice.notARepo(answer, path), code: 1 }
-  setAnswer(io.env.HOME, repo, answer)
-  return { output: answer === "watch" ? voice.watching(repo.name) : voice.ignoring(repo.name), code: 0 }
+  if (!repo) return { output: voice.notARepo(command, path), code: 1 }
+  return { home: io.env.HOME, repo }
 }
 
 /** Says whether the install is whole, and names each problem with its fix. */

@@ -4,7 +4,8 @@ import { appendFileSync, mkdirSync } from "node:fs"
 import { join } from "node:path"
 import { text } from "node:stream/consumers"
 
-import { isObject, isRockyHookEvent, payloadCwd, sessionStartContext } from "./claude-code.ts"
+import { isObject, isRockyHookEvent, payloadCwd, sessionEvent, sessionStartContext } from "./claude-code.ts"
+import { handle } from "./recorder.ts"
 import { findRepo } from "./repo.ts"
 import { answerFor } from "./store.ts"
 import { voice } from "./voice.ts"
@@ -12,6 +13,7 @@ import { voice } from "./voice.ts"
 /**
  * Reads the hook payload from `stdin`, and returns what the hook prints: at
  * SessionStart in a Repo with no answer, context that asks the watch question.
+ * At a turn end (Stop) and at SessionEnd, the Recorder stores the Session.
  */
 export async function hook(
   event: string | undefined,
@@ -28,7 +30,12 @@ export async function hook(
       return fail(home, voice.hookNotJson(event, Buffer.byteLength(input)))
     }
     if (!isObject(payload)) return fail(home, voice.hookNotObject(event))
-    return event === "session-start" ? watchQuestion(payloadCwd(payload), home) : ""
+    if (event === "session-start") return watchQuestion(payloadCwd(payload), home)
+    if (event !== "stop" && event !== "session-end") return ""
+    const session = sessionEvent(event, payload)
+    if (!session) return fail(home, voice.hookNoSession(event))
+    if (home) handle(session, home)
+    return ""
   } catch (error) {
     return fail(home, voice.hookFailed(event, error))
   }

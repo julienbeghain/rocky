@@ -1,10 +1,26 @@
 // Every read and write of a Repo's store, under ~/.local/share/rocky/blip-a/.
 // A Repo's store is named by its root commit SHA. Before its first commit, it
 // is named by its folder (`folder-<hash>`), and moves to the SHA once one exists.
+// Its plain files are the source of truth; its SQLite index is a cache that
+// rocky rebuilds from them.
 import { createHash } from "node:crypto"
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs"
-import { join } from "node:path"
+import {
+  appendFileSync,
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  statSync,
+  truncateSync,
+  writeFileSync,
+} from "node:fs"
+import { basename, dirname, join } from "node:path"
+import { DatabaseSync } from "node:sqlite"
+import { gunzipSync, gzipSync } from "node:zlib"
 
+import { readSession, type TranscriptFile } from "./claude-code.ts"
 import type { Repo } from "./repo.ts"
 
 /** The owner's answer to the watch question. */
@@ -14,24 +30,142 @@ type RepoFile = { name: string; remote?: string; folder?: string; answer?: Answe
 
 /** The owner's answer for a Repo, or null when there is none yet. */
 export function answerFor(home: string, repo: Repo): Answer | null {
-  return readRepoFile(storeOf(home, repo))?.answer ?? null
+  return readJson<RepoFile>(join(storeOf(home, repo), "repo.json"))?.answer ?? null
 }
 
 /** Stores the owner's answer for a Repo, with its display name. */
 export function setAnswer(home: string, repo: Repo, answer: Answer): void {
-  const store = storeOf(home, repo)
-  const file: RepoFile = {
-    ...readRepoFile(store),
+  const file = join(storeOf(home, repo), "repo.json")
+  writeJson(file, {
+    ...readJson<RepoFile>(file),
     name: repo.name,
     ...(repo.remote ? { remote: repo.remote } : {}),
     ...(repo.root ? {} : { folder: repo.folder }),
     answer,
+  })
+}
+
+/** How much of one Transcript file a store holds: the source bytes copied, and the stored file's size after them. */
+type Copied = { source: number; stored: number }
+
+type SessionFile = { id: string; agent: "claude-code"; transcript: string; copied: Record<string, Copied> }
+
+/**
+ * Stores a Session in a Repo's store: its metadata in `session.json`, and each
+ * Transcript file compressed, the main one as `transcript.jsonl.gz` and each
+ * Subagent run's in `subagents/`. Each write adds only the lines new since the
+ * last one, as one more gzip member, so the file still unzips to the source.
+ */
+export function storeSession(home: string, repo: Repo, session: { id: string; transcript: string }, files: TranscriptFile[]): void {
+  const store = storeOf(home, repo)
+  const folder = join(store, "sessions", session.id)
+  const meta = join(folder, "session.json")
+  const before = readJson<SessionFile>(meta)?.copied ?? {}
+  const copied = { ...before }
+  for (const { run, lines } of files) {
+    const name = run === null ? MAIN_TRANSCRIPT : `subagents/${run}.jsonl.gz`
+    copied[name] = append(join(folder, name), lines, copied[name])
   }
-  mkdirSync(store, { recursive: true, mode: 0o700 })
-  // Write beside the file and rename, so a hook never reads half a file.
-  const temp = join(store, `repo.json.rocky-${process.pid}`)
-  writeFileSync(temp, `${JSON.stringify(file, null, 2)}\n`, { mode: 0o600 })
-  renameSync(temp, join(store, "repo.json"))
+  if (Object.entries(copied).every(([name, { source }]) => before[name]?.source === source)) return
+  writeJson(meta, { id: session.id, agent: "claude-code", transcript: session.transcript, copied } satisfies SessionFile)
+  withIndex(store, (db) => indexSession(db, store, session.id))
+}
+
+/** Rebuilds a Repo's index from its store files, and returns how many Sessions the store holds. */
+export function reindex(home: string, repo: Repo): number {
+  const store = storeOf(home, repo)
+  if (!existsSync(store)) return 0
+  for (const file of ["index.sqlite", "index.sqlite-journal"]) rmSync(join(store, file), { force: true })
+  withIndex(store, () => {})
+  return storedSessions(store).length
+}
+
+const MAIN_TRANSCRIPT = "transcript.jsonl.gz"
+
+/** Appends the source `lines` a stored file lacks, and returns what it then holds. */
+function append(file: string, lines: Buffer, copied: Copied = { source: 0, stored: 0 }): Copied {
+  if (lines.length <= copied.source) return copied
+  mkdirSync(dirname(file), { recursive: true, mode: 0o700 })
+  // Cut whatever a write that stopped half-way left after the last recorded one.
+  if (existsSync(file)) truncateSync(file, copied.stored)
+  appendFileSync(file, gzipSync(lines.subarray(copied.source)), { mode: 0o600 })
+  return { source: lines.length, stored: statSync(file).size }
+}
+
+/** Bump when the index's tables change: an index of another version is rebuilt from the files. */
+const INDEX_VERSION = 1
+
+const INDEX_TABLES = `
+  DROP TABLE IF EXISTS sessions;
+  DROP TABLE IF EXISTS turns;
+  DROP TABLE IF EXISTS tool_calls;
+  CREATE TABLE sessions (id TEXT PRIMARY KEY, agent TEXT NOT NULL, cwd TEXT, started TEXT, ended TEXT);
+  CREATE TABLE turns (
+    session TEXT NOT NULL, run TEXT NOT NULL, turn INTEGER NOT NULL, at TEXT, prompt TEXT NOT NULL,
+    PRIMARY KEY (session, run, turn)
+  );
+  CREATE TABLE tool_calls (
+    session TEXT NOT NULL, run TEXT NOT NULL, turn INTEGER NOT NULL, id TEXT NOT NULL, tool TEXT NOT NULL, file TEXT,
+    PRIMARY KEY (session, run, id)
+  );
+  PRAGMA user_version = ${INDEX_VERSION};
+`
+
+/**
+ * Runs `write` on a store's index in one transaction, after building the index
+ * from the files when it is new or of another version.
+ */
+function withIndex(store: string, write: (db: DatabaseSync) => void): void {
+  const file = join(store, "index.sqlite")
+  // Create the file first, so that it and SQLite's journal beside it are readable only by the owner.
+  writeFileSync(file, "", { flag: "a", mode: 0o600 })
+  const db = new DatabaseSync(file, { timeout: 5000 })
+  try {
+    db.exec("BEGIN IMMEDIATE")
+    try {
+      if (db.prepare("PRAGMA user_version").get()?.user_version !== INDEX_VERSION) {
+        db.exec(INDEX_TABLES)
+        for (const id of storedSessions(store)) indexSession(db, store, id)
+      }
+      write(db)
+      db.exec("COMMIT")
+    } catch (error) {
+      db.exec("ROLLBACK")
+      throw error
+    }
+  } finally {
+    db.close()
+  }
+}
+
+/** Replaces a Session's rows in the index with what its stored files hold. */
+function indexSession(db: DatabaseSync, store: string, id: string): void {
+  db.prepare("DELETE FROM sessions WHERE id = ?").run(id)
+  db.prepare("DELETE FROM turns WHERE session = ?").run(id)
+  db.prepare("DELETE FROM tool_calls WHERE session = ?").run(id)
+  const folder = join(store, "sessions", id)
+  const meta = readJson<SessionFile>(join(folder, "session.json"))
+  if (!meta) return
+  const files = Object.entries(meta.copied).map(([name, copied]) => ({
+    run: name === MAIN_TRANSCRIPT ? null : basename(name, ".jsonl.gz"),
+    // Only the bytes recorded: a write that stopped half-way may have left more.
+    lines: gunzipSync(readFileSync(join(folder, name)).subarray(0, copied.stored)),
+  }))
+  const session = readSession(files)
+  db.prepare("INSERT INTO sessions VALUES (?, ?, ?, ?, ?)").run(id, meta.agent, session.cwd, session.started, session.ended)
+  const turn = db.prepare("INSERT INTO turns VALUES (?, ?, ?, ?, ?)")
+  const call = db.prepare("INSERT OR REPLACE INTO tool_calls VALUES (?, ?, ?, ?, ?, ?)")
+  for (const { run, turn: number, at, prompt, calls } of session.turns) {
+    turn.run(id, run ?? "", number, at, prompt)
+    for (const { id: callId, tool, file } of calls) call.run(id, run ?? "", number, callId, tool, file)
+  }
+}
+
+/** The ids of the Sessions a store holds. */
+function storedSessions(store: string): string[] {
+  const sessions = join(store, "sessions")
+  if (!existsSync(sessions)) return []
+  return readdirSync(sessions).filter((id) => existsSync(join(sessions, id, "session.json")))
 }
 
 /**
@@ -47,7 +181,14 @@ function storeOf(home: string, repo: Repo): string {
   return byRoot
 }
 
-function readRepoFile(store: string): RepoFile | null {
-  const file = join(store, "repo.json")
+function readJson<T>(file: string): T | null {
   return existsSync(file) ? JSON.parse(readFileSync(file, "utf8")) : null
+}
+
+/** Writes a JSON file readable only by its owner, beside the file then renamed, so a hook never reads half a file. */
+function writeJson(file: string, value: unknown): void {
+  mkdirSync(dirname(file), { recursive: true, mode: 0o700 })
+  const temp = `${file}.rocky-${process.pid}`
+  writeFileSync(temp, `${JSON.stringify(value, null, 2)}\n`, { mode: 0o600 })
+  renameSync(temp, file)
 }
