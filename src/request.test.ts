@@ -157,6 +157,25 @@ describe("rocky pending", () => {
     expect(existsSync(join(box.home, ".local"))).toBe(false)
   })
 
+  it("does not list a Session that was recorded, then forgotten, and leaves the stores whole for rocky doctor", async () => {
+    const box = sandbox()
+    box.write(".claude/settings.json", "{}")
+    await box.run(["install"])
+    const dir = box.repo("app")
+    const session = transcript(box.home, dir)
+    session.prompt("What does the README say?")
+    await hookFor(box, session, "session-end")
+    expect(await box.run(["doctor"])).toMatchObject({ code: 0 })
+    await box.run(["pending", dir, "--record", session.id], { env: { ROCKY_NOW: NOW } })
+    expect(await box.run(["doctor"])).toMatchObject({ code: 0 })
+
+    expect(await box.run(["forget", session.id, dir, "--yes"])).toMatchObject({ code: 0 })
+
+    expect(pendingOf(box, dir)).toEqual([])
+    expect(existsSync(join(storeOf(box, dir), "sessions", session.id))).toBe(false)
+    expect(await box.run(["doctor"])).toMatchObject({ code: 0 })
+  })
+
   it.each([
     ["no id after --record", ["--record"]],
     ["an unknown option", ["--all"]],
