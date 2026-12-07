@@ -3,6 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 
 import { tmpdir } from "node:os"
 import { dirname, join } from "node:path"
 import { Readable } from "node:stream"
+import { gunzipSync } from "node:zlib"
 
 import { expect } from "vitest"
 
@@ -87,6 +88,11 @@ export async function hookFor(
 /** A Repo's store folder, named by its root commit. */
 export function storeOf({ home, git }: Sandbox, dir: string): string {
   return join(home, ".local/share/rocky/blip-a", git(dir, "rev-list", "--max-parents=0", "HEAD"))
+}
+
+/** A stored file, decompressed. */
+export function unzipped(file: string): string {
+  return gunzipSync(readFileSync(file)).toString("utf8")
 }
 
 /** The commands registered for each Claude Code hook event in a settings file. */

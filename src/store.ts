@@ -22,6 +22,7 @@ import { isDeepStrictEqual } from "node:util"
 import { gunzipSync, gzipSync } from "node:zlib"
 
 import { type Opening, readSession, type Session, type TranscriptFile, typed } from "./claude-code.ts"
+import { type Detector, findFileMarks, findMarks, type HandMark, type Mark } from "./marks.ts"
 import type { Anchor, Repo } from "./repo.ts"
 
 /** The owner's answer to the watch question. */
@@ -152,11 +153,92 @@ export function storedSnapshots(home: string, repo: Repo): (Snapshot & { session
 
 /** A stored Session's Snapshots, in time order. */
 function snapshotsOf(store: string, session: string): Snapshot[] {
-  const folder = join(store, "sessions", session, "snapshots")
-  if (!existsSync(folder)) return []
-  const files = readdirSync(folder).filter((name) => name.endsWith(".json"))
-  return files.map((name) => readJson<Snapshot>(join(folder, name))!).sort((a, b) => a.at.localeCompare(b.at))
+  const folder = join(store, "sessions", session)
+  return snapshotFiles(folder)
+    .map((name) => readJson<Snapshot>(join(folder, name))!)
+    .sort((a, b) => a.at.localeCompare(b.at))
 }
+
+/** The names of a stored Session's Snapshot files in its folder. */
+function snapshotFiles(folder: string): string[] {
+  if (!existsSync(join(folder, "snapshots"))) return []
+  return readdirSync(join(folder, "snapshots")).flatMap((name) => (name.endsWith(".json") ? `snapshots/${name}` : []))
+}
+
+/** The owner's client rules: the client names in `clients.txt`, one a line. Empty lines and `#` comments do not count. */
+export function clientRules(home: string): string[] {
+  const file = join(home, ".local/share/rocky/clients.txt")
+  if (!existsSync(file)) return []
+  return readFileSync(file, "utf8")
+    .split("\n")
+    .map((line) => line.trim())
+    .filter((line) => line !== "" && !line.startsWith("#"))
+}
+
+/** The texts marked by hand in a Repo's store. */
+export function handMarks(home: string, repo: Repo): HandMark[] {
+  return readJson<HandMark[]>(handMarksFile(storeOf(home, repo))) ?? []
+}
+
+/** Keeps a text marked by hand for a Repo, once. */
+export function addHandMark(home: string, repo: Repo, { kind, text }: HandMark): void {
+  const store = storeOf(home, repo)
+  if (!existsSync(join(store, "repo.json"))) writeRepoFile(store, repo, {})
+  withIndex(store, () => {
+    const marks = handMarks(home, repo)
+    if (!marks.some((mark) => mark.kind === kind && mark.text === text)) writeJson(handMarksFile(store), [...marks, { kind, text }])
+  })
+}
+
+const handMarksFile = (store: string) => join(store, "hand-marks.json")
+
+/**
+ * A Session's Sensitive marks, for each stored Transcript file and each Snapshot
+ * with a mark. `scanned` counts the Transcript lines a turn end need not scan again.
+ */
+type MarksFile = Record<string, { scanned?: number; marks: Mark[] }>
+
+/**
+ * Adds to a stored Session the Sensitive marks that `detect` gives its Snapshots and
+ * the lines not scanned yet, or every line when `again`, and removes none. Returns how many
+ * places it found, and how many of them had no such mark yet. The scan runs
+ * outside the write lock, so that a long one keeps no other Session from being
+ * stored; stored lines never change, so its marks stay right.
+ */
+export function addMarks(home: string, repo: Repo, id: string, detect: Detector, again = false): { found: number; added: number } {
+  const store = storeOf(home, repo)
+  const folder = join(store, "sessions", id)
+  const file = join(folder, "marks.json")
+  const before = readJson<MarksFile>(file) ?? {}
+  const transcripts = storedFiles(folder).map(({ name, lines }) => {
+    const texts = lines.toString("utf8").split("\n").slice(0, -1)
+    const scanned = before[name]?.scanned ?? 0
+    // A scan of every line may run one detector only, so it leaves the count.
+    return { name, scanned: again ? scanned : texts.length, marks: findMarks(detect, texts, again ? 0 : scanned) }
+  })
+  const snapshots = snapshotFiles(folder).map((name) => ({ name, marks: findFileMarks(detect, readFileSync(join(folder, name), "utf8")) }))
+  const scans: ({ name: string } & MarksFile[string])[] = [...transcripts, ...snapshots.filter(({ marks }) => marks.length > 0)]
+  let added = 0
+  withIndex(store, () => {
+    // Never bring back the folder of a Session deleted during the scan.
+    if (!existsSync(join(folder, "session.json"))) return
+    const marks = readJson<MarksFile>(file) ?? {}
+    for (const { name, scanned, marks: found } of scans) {
+      const known = marks[name]?.marks ?? []
+      const places = new Set(known.map(placeOf))
+      const fresh = found.filter((mark) => !places.has(placeOf(mark)))
+      added += fresh.length
+      marks[name] = {
+        ...(scanned === undefined ? {} : { scanned: Math.max(marks[name]?.scanned ?? 0, scanned) }),
+        marks: [...known, ...fresh].sort((a, b) => a.line - b.line || a.start - b.start),
+      }
+    }
+    writeJson(file, marks)
+  })
+  return { found: scans.reduce((sum, { marks }) => sum + marks.length, 0), added }
+}
+
+const placeOf = ({ line, start, end, kind }: Mark) => `${line} ${start} ${end} ${kind}`
 
 /** A row of the index's `texts`, without its text: a Session's title, a Turn, or a Note with the id of its Snapshot and the Turn it was taken in. */
 type TextRow = { kind: "session" | "turn" | "note"; session: string; run: string; turn: number | null; snapshot: string | null; at: string | null }
@@ -385,12 +467,7 @@ function indexSession(db: DatabaseSync, store: string, id: string): void {
   const folder = join(store, "sessions", id)
   const meta = sessionFile(store, id)
   if (!meta) return
-  const files = Object.entries(meta.copied).map(([name, copied]) => ({
-    run: name === MAIN_TRANSCRIPT ? null : basename(name, ".jsonl.gz"),
-    // Only the bytes recorded: a write that stopped half-way may have left more.
-    lines: gunzipSync(readFileSync(join(folder, name)).subarray(0, copied.stored)),
-  }))
-  const session = readSession(files)
+  const session = readSession(storedFiles(folder))
   db.prepare("INSERT INTO sessions VALUES (?, ?, ?, ?, ?)").run(id, meta.agent, session.cwd, session.started, session.ended)
   const turn = db.prepare("INSERT INTO turns VALUES (?, ?, ?, ?, ?)")
   const call = db.prepare("INSERT OR REPLACE INTO tool_calls VALUES (?, ?, ?, ?, ?, ?)")
@@ -413,6 +490,21 @@ function indexTexts(db: DatabaseSync, id: string, { title, started, turns }: Ses
     const during = turns.findLast((turn) => turn.run === null && turn.at !== null && turn.at <= at)
     if (note !== undefined) add(note, { kind: "note", run: "", turn: during?.turn ?? null, snapshot, at })
   }
+}
+
+/** A stored Session's Transcript files, decompressed, with their names in its folder. */
+function storedFiles(folder: string): (TranscriptFile & { name: string })[] {
+  return Object.entries(readJson<SessionFile>(join(folder, "session.json"))?.copied ?? {}).map(([name, copied]) => ({
+    name,
+    run: name === MAIN_TRANSCRIPT ? null : basename(name, ".jsonl.gz"),
+    // Only the bytes recorded: a write that stopped half-way may have left more.
+    lines: gunzipSync(readFileSync(join(folder, name)).subarray(0, copied.stored)),
+  }))
+}
+
+/** The ids of the Sessions stored for a Repo. */
+export function sessionIds(home: string, repo: Repo): string[] {
+  return storedSessions(storeOf(home, repo))
 }
 
 /** The ids of the Sessions a store holds. */

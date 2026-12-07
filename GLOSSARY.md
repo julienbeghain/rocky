@@ -37,8 +37,12 @@ The complete, unredacted record of a **Session**, as the agent wrote it.
 _Avoid_: Log, history
 
 **Sensitive mark**:
-A note that a span of a **Transcript** holds a secret, personal data or client data. The **Transcript** itself stays whole; the mark decides what is hidden when **Reasoning** is shared.
+A note that a span of a **Transcript** or a **Note** holds a secret, personal data or client data. The text itself stays whole; the mark decides what is hidden when **Reasoning** is shared.
 _Avoid_: Redaction, mask
+
+**Client rule**:
+A client's name that the owner lists, so that it gets a client **Sensitive mark** in every **Repo**.
+_Avoid_: Custom rule, deny list
 
 **Snapshot**:
 A marked point in a **Session**: made by hand, or when a commit appears, before compaction, or when the **Session** ends.

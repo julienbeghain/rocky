@@ -119,7 +119,7 @@ describe("rocky pending", () => {
     })
 
     expect(storedTranscript(box, dir, picked)).toBe(readFileSync(picked.path, "utf8"))
-    expect(readdirSync(join(storeOf(box, dir), "sessions", picked.id))).toEqual(["session.json", "subagents", "transcript.jsonl.gz"])
+    expect(readdirSync(join(storeOf(box, dir), "sessions", picked.id))).toEqual(["marks.json", "session.json", "subagents", "transcript.jsonl.gz"])
     expect(pendingOf(box, dir).map(({ id }) => id)).toEqual([left.id])
     picked.prompt("One more thing.")
     await hookFor(box, picked)

@@ -76,6 +76,31 @@ rocky log [<repo folder>]       # the repo's Snapshots, oldest first, with their
 rocky petrova [<repo folder>]   # the same
 ```
 
+## Sensitive marks
+
+When rocky records a session, it scans the new lines and the Notes of its Snapshots, and writes a mark for each secret, piece of personal data and client name it sees. The text itself never changes; the marks are for hiding text when reasoning is shared, which rocky does not do yet.
+
+- **secret**: API keys, tokens, private keys, passwords, connection strings, and any text that reads as random.
+- **personal**: emails, phone numbers, street addresses and UK National Insurance numbers.
+- **client**: the names in your client rules, `~/.local/share/rocky/clients.txt`, one a line (`#` starts a comment). A name matches as a whole word in any case, and its spaces also match `-` and `_`: `Tau Ceti` covers `tau-ceti`.
+
+Detectors miss things. You or an agent can mark a text by hand:
+
+```sh
+rocky mark <secret|personal|client> <text> [<repo folder>]   # "Understand. Marked as client in human-hum: 8 places in 2 sessions. …"
+pbpaste | rocky mark secret -                                # from stdin: a secret stays out of your shell history
+```
+
+The mark covers every place that exact text appears in the repo's stored sessions, Notes included, and in the ones recorded later. It is case-sensitive.
+
+```sh
+rocky rescan [<repo folder>]   # "Amaze! Scanned human-hum again: 4 new marks in 12 sessions."
+```
+
+`rocky rescan` scans every stored session of the repo again, with the current detectors and client rules: run it after you add a client rule or update rocky. It adds marks and removes none.
+
+The scan runs after the transcript is stored, so a scan that fails loses nothing; the next turn end scans those lines. A text the detectors cannot read, which takes one of many MB, is marked `secret` as a whole (`by` is `unscanned`). Only transcripts and Notes are scanned: `session.json`, `repo.json`, and the first prompt an unrecorded session keeps in `pending/` get no marks. The scan reads about 4 MB of transcript a second.
+
 ## Search
 
 ```sh
@@ -98,14 +123,17 @@ The store is part of rocky's interface: you and your agents can open and grep it
 ```
 ~/.local/share/rocky/
   rocky.log                          hook errors, never the payload
+  clients.txt                        your client rules; you write it, rocky only reads it
   blip-a/<root-sha>/                 one store per repo
     repo.json                        display name, remote URL, watch answer
+    hand-marks.json                  the texts marked by hand: kind, text
     index.sqlite                     a cache of the files below; rocky reindex rebuilds it
     sessions/<session-id>/
       session.json                   id, agent, transcript (the source path), requested (see below), copied (how much of each file is stored)
       transcript.jsonl.gz            the session's transcript, byte for byte
       subagents/agent-<id>.jsonl.gz  each subagent run's transcript, byte for byte
       snapshots/<snapshot-id>.json   id, at, kind (by-hand, pre-compact or session-end), anchor (head, branch, mergeBase), note
+      marks.json                     the sensitive marks of these transcripts and Snapshots
     pending/<session-id>.json        an unrecorded session: id, folder, started, prompt (the first one), transcript (the source path)
 ```
 
@@ -114,6 +142,8 @@ Each store is named by the repo's root commit (the oldest, if it has several), s
 A transcript is stored whole and unredacted, as Claude Code wrote it. Each turn end appends the new lines as one more gzip member, so `gzip -dc transcript.jsonl.gz` prints the exact source lines; a last line Claude Code is still writing waits for the next turn end. `session.json` counts, for each stored file, the source bytes copied (`source`) and the stored file's size after them (`stored`). `requested` is there only when the session was recorded on request: it is the clone or worktree the request named. A session's `pending/` file goes when the session is recorded.
 
 In a Snapshot's `anchor`, `head` is null before the first commit, `branch` is null on a detached `HEAD`, and `mergeBase` is null when rocky finds no default branch or no shared commit. Only a Snapshot made by hand has a `note`.
+
+`marks.json` holds, for each transcript file, how many lines were scanned as they came in (`scanned`) and its `marks`, and the `marks` of each Snapshot that has one. A mark has `line` (from 1), `start` and `end` (bytes in that line, `end` not included), `kind` (secret, personal or client) and `by` (the detector, or `hand`). It does not repeat the sensitive text. `hand-marks.json` does hold the texts you marked, because rocky looks for them in later sessions.
 
 Every folder in the store is readable only by you (700), and every file too (600).
 
@@ -136,7 +166,7 @@ One real session, measured: 3.4 MB of transcript (with one subagent run) takes 0
 
 ## Hooks
 
-`rocky hook <event>` reads the hook payload from stdin. At SessionStart in a repo with no answer, it prints context that tells the agent to ask the watch question. At Stop, PreCompact and SessionEnd, it records the session as **Recording** describes, or lists it as unrecorded; the last two also take a Snapshot of a recorded one. It always exits 0, so it never blocks the agent. Errors go to `~/.local/share/rocky/rocky.log`, without the payload, which can hold secrets.
+`rocky hook <event>` reads the hook payload from stdin. At SessionStart in a repo with no answer, it prints context that tells the agent to ask the watch question. At Stop, PreCompact and SessionEnd, it records the session as **Recording** describes, or lists it as unrecorded; the last two also take a Snapshot of a recorded one. Then it marks what is sensitive, as **Sensitive marks** describes. It always exits 0, so it never blocks the agent. Errors go to `~/.local/share/rocky/rocky.log`, without the payload, which can hold secrets.
 
 ## Develop
 
@@ -145,3 +175,5 @@ pnpm check   # typecheck, tests, fallow
 ```
 
 The CLI enters through one function, `main(argv, { stdin, env, cwd })` in `src/main.ts`; `bin/rocky.ts` is a thin wrapper. `src/claude-code.ts` owns every Claude Code format, `src/recorder.ts` (`handle(event)`) is the only writer to the store, and `src/store.ts` owns every read and write of the store files and the index. Tests drive `main` against a temp HOME and temp git repos (`src/testing/harness.ts`), with the time set through `ROCKY_NOW`, with a session trimmed from real transcripts and scrubbed (`src/testing/fixtures/claude-code/`, see its README), and made-up transcripts in the same shape for edge cases (`src/testing/transcript.ts`). Every string rocky shows lives in `src/voice.ts`, and the `/rocky record` command in `skills/rocky/SKILL.md`.
+
+`src/marks.ts` finds what is sensitive, with no reads or writes of its own. Its secret passes (`src/secrets.ts`) are ported, and its email, phone and street address rules (`src/personal.ts`) adapted, from [Entire's CLI](https://github.com/entireio/cli) (MIT, Copyright (c) 2026 Entire Inc.); the licence is at the top of both files and stays there.
