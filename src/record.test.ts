@@ -1,0 +1,329 @@
+import { existsSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs"
+import { join } from "node:path"
+import { DatabaseSync } from "node:sqlite"
+import { gunzipSync } from "node:zlib"
+
+import { describe, expect, it } from "vitest"
+
+import { sandbox } from "./testing/harness.ts"
+import { fixtureSession, transcript } from "./testing/transcript.ts"
+
+const STORES = ".local/share/rocky/blip-a"
+const LOG = ".local/share/rocky/rocky.log"
+
+type Sandbox = ReturnType<typeof sandbox>
+
+/** Runs the hook Claude Code runs when a turn ends (Stop) or the Session ends, and checks it stayed silent. */
+async function hookFor(
+  { home, run }: Sandbox,
+  session: { id: string; path: string; cwd: string },
+  event: "stop" | "session-end" = "stop"
+) {
+  const payload = {
+    session_id: session.id,
+    transcript_path: session.path,
+    cwd: session.cwd,
+    permission_mode: "default",
+    ...(event === "stop" ? { hook_event_name: "Stop", stop_hook_active: false } : { hook_event_name: "SessionEnd", reason: "other" }),
+  }
+  expect(await run(["hook", event], { stdin: JSON.stringify(payload) })).toEqual({ output: "", code: 0 })
+  expect(existsSync(join(home, LOG)) && readFileSync(join(home, LOG), "utf8")).toBe(false)
+}
+
+/** A Repo's store folder, named by its root commit. */
+function storeOf({ home, git }: Sandbox, dir: string): string {
+  return join(home, STORES, git(dir, "rev-list", "--max-parents=0", "HEAD"))
+}
+
+/** The ids of the Sessions stored for a Repo. */
+function sessionsOf(box: Sandbox, dir: string): string[] {
+  const sessions = join(storeOf(box, dir), "sessions")
+  return existsSync(sessions) ? readdirSync(sessions) : []
+}
+
+/** A stored file, decompressed. */
+function unzipped(file: string): string {
+  return gunzipSync(readFileSync(file)).toString("utf8")
+}
+
+describe("a Session that changes a Watched repo", () => {
+  it("is stored at its first turn that edits a file there, and later turns are added at each turn end", async () => {
+    const box = sandbox()
+    const dir = box.repo("app")
+    await box.run(["watch", dir])
+    const session = transcript(box.home, dir)
+    const readme = join(dir, "README.md")
+
+    session.prompt("What does the README say?")
+    session.read(readme)
+    session.say("It says hello.")
+    await hookFor(box, session)
+    expect(sessionsOf(box, dir)).toEqual([])
+
+    session.prompt("Make it say goodbye.")
+    session.edit(readme, "hello", "goodbye")
+    await hookFor(box, session)
+    const folder = join(storeOf(box, dir), "sessions", session.id)
+    expect(sessionsOf(box, dir)).toEqual([session.id])
+    expect(unzipped(join(folder, "transcript.jsonl.gz"))).toBe(readFileSync(session.path, "utf8"))
+    expect(JSON.parse(readFileSync(join(folder, "session.json"), "utf8"))).toMatchObject({
+      id: session.id,
+      agent: "claude-code",
+      transcript: session.path,
+    })
+
+    session.prompt("Thanks.")
+    session.say("Amaze!")
+    await hookFor(box, session)
+    expect(unzipped(join(folder, "transcript.jsonl.gz"))).toBe(readFileSync(session.path, "utf8"))
+  })
+
+  it.each([
+    ["has no answer", async () => {}],
+    ["is ignored", async ({ run }: Sandbox, dir: string) => void (await run(["ignore", dir]))],
+  ])("is not stored when the Repo %s", async (_case, answer) => {
+    const box = sandbox()
+    const dir = box.repo("app")
+    await answer(box, dir)
+    const session = transcript(box.home, dir)
+
+    session.prompt("Make it say goodbye.")
+    session.edit(join(dir, "README.md"), "hello", "goodbye")
+    await hookFor(box, session)
+    await hookFor(box, session, "session-end")
+
+    expect(sessionsOf(box, dir)).toEqual([])
+  })
+
+  it("is not stored when it edits nothing", async () => {
+    const box = sandbox()
+    const dir = box.repo("app")
+    await box.run(["watch", dir])
+    const session = transcript(box.home, dir)
+
+    session.prompt("What does the README say?")
+    session.read(join(dir, "README.md"))
+    await hookFor(box, session)
+    await hookFor(box, session, "session-end")
+
+    expect(sessionsOf(box, dir)).toEqual([])
+  })
+
+  it("keeps its Subagent run transcripts inside it, and is stored when only a Subagent run edits", async () => {
+    const box = sandbox()
+    const dir = box.repo("app")
+    await box.run(["watch", dir])
+    const session = transcript(box.home, dir)
+
+    session.prompt("Have a helper make the README say goodbye.")
+    const helper = session.agent("a1b2c3d4")
+    helper.prompt("Make the README say goodbye.")
+    helper.edit(join(dir, "README.md"), "hello", "goodbye")
+    await hookFor(box, session)
+    helper.say("Done.")
+    session.say("The helper changed it.")
+    await hookFor(box, session)
+
+    const folder = join(storeOf(box, dir), "sessions", session.id)
+    expect(sessionsOf(box, dir)).toEqual([session.id])
+    expect(readdirSync(join(folder, "subagents"))).toEqual(["agent-a1b2c3d4.jsonl.gz"])
+    expect(unzipped(join(folder, "subagents/agent-a1b2c3d4.jsonl.gz"))).toBe(readFileSync(helper.path, "utf8"))
+    expect(unzipped(join(folder, "transcript.jsonl.gz"))).toBe(readFileSync(session.path, "utf8"))
+  })
+
+  it("is stored in full in each Watched repo it edits, and not in one it only read", async () => {
+    const box = sandbox()
+    const [one, two, read] = ["one", "two", "read"].map((name) => box.repo(name, { date: `200${name.length}-01-01T00:00:00Z` }))
+    for (const dir of [one!, two!, read!]) await box.run(["watch", dir])
+    const session = transcript(box.home, one!)
+
+    session.prompt("Change all three.")
+    session.edit(join(one!, "README.md"), "hello", "goodbye")
+    session.write(join(two!, "src/new.ts"), "export {}\n")
+    session.read(join(read!, "README.md"))
+    await hookFor(box, session)
+
+    for (const dir of [one!, two!]) {
+      expect(sessionsOf(box, dir)).toEqual([session.id])
+      expect(unzipped(join(storeOf(box, dir), "sessions", session.id, "transcript.jsonl.gz"))).toBe(readFileSync(session.path, "utf8"))
+    }
+    expect(sessionsOf(box, read!)).toEqual([])
+  })
+
+  it("is stored as the exact source bytes, holding back a last line Claude Code has not finished writing", async () => {
+    const box = sandbox()
+    const dir = box.repo("app")
+    await box.run(["watch", dir])
+    const session = transcript(box.home, dir)
+    const stored = () => gunzipSync(readFileSync(join(storeOf(box, dir), "sessions", session.id, "transcript.jsonl.gz")))
+
+    session.prompt("Écris « au revoir » 🚀\tavec\\des \"guillemets\"")
+    session.edit(join(dir, "README.md"), "hello", "au revoir 🚀")
+    const whole = readFileSync(session.path)
+    session.raw('{"type":"assistant","message":{"role":"assi')
+    await hookFor(box, session)
+    expect(stored().equals(whole)).toBe(true)
+
+    session.raw('stant","content":[{"type":"text","text":"Fait."}]}}\n')
+    await hookFor(box, session)
+    expect(stored().equals(readFileSync(session.path))).toBe(true)
+  })
+
+  it("adds at session end the lines written since the last turn end", async () => {
+    const box = sandbox()
+    const dir = box.repo("app")
+    await box.run(["watch", dir])
+    const session = transcript(box.home, dir)
+
+    session.prompt("Make it say goodbye.")
+    const helper = session.agent("e5f6")
+    helper.prompt("Make it say goodbye.")
+    helper.edit(join(dir, "README.md"), "hello", "goodbye")
+    await hookFor(box, session)
+    helper.say("Done, in the background.")
+    await hookFor(box, session, "session-end")
+
+    const folder = join(storeOf(box, dir), "sessions", session.id)
+    expect(unzipped(join(folder, "subagents/agent-e5f6.jsonl.gz"))).toBe(readFileSync(helper.path, "utf8"))
+  })
+})
+
+describe("a real Session (trimmed, scrubbed fixtures)", () => {
+  /** Four repos, one per placeholder in the fixtures, all watched. */
+  async function watchedRepos(box: Sandbox) {
+    const folders = { repo: "", subagent: "", failed: "", read: "" }
+    for (const [i, role] of (["repo", "subagent", "failed", "read"] as const).entries()) {
+      folders[role] = box.repo(role, { date: `200${i}-01-01T00:00:00Z` })
+      await box.run(["watch", folders[role]])
+    }
+    return folders
+  }
+
+  it("is stored at Stop in each Repo it or its Subagent run edited, and not where an Edit failed or where it only read", async () => {
+    const box = sandbox()
+    const folders = await watchedRepos(box)
+    const session = fixtureSession(box.home, folders)
+
+    expect(await box.run(["hook", "stop"], { stdin: session.payload("stop") })).toEqual({ output: "", code: 0 })
+
+    expect(existsSync(join(box.home, LOG))).toBe(false)
+    for (const dir of [folders.repo, folders.subagent]) {
+      const folder = join(storeOf(box, dir), "sessions", session.id)
+      expect(sessionsOf(box, dir)).toEqual([session.id])
+      expect(unzipped(join(folder, "transcript.jsonl.gz"))).toBe(readFileSync(session.path, "utf8"))
+      expect(unzipped(join(folder, "subagents/agent-afixture00000001.jsonl.gz"))).toBe(readFileSync(session.subagent, "utf8"))
+    }
+    expect(sessionsOf(box, folders.failed)).toEqual([])
+    expect(sessionsOf(box, folders.read)).toEqual([])
+  })
+
+  it("is stored at SessionEnd too, and indexes its prompts and edits", async () => {
+    const box = sandbox()
+    const folders = await watchedRepos(box)
+    const session = fixtureSession(box.home, folders)
+
+    expect(await box.run(["hook", "session-end"], { stdin: session.payload("session-end") })).toEqual({ output: "", code: 0 })
+
+    const index = join(storeOf(box, folders.subagent), "index.sqlite")
+    const rows = indexRows(index)
+    const turns = rows.turns!.map((row) => JSON.parse(row))
+    expect(turns.map(({ run, turn }) => `${run || "main"} ${turn}`).sort()).toEqual(["agent-afixture00000001 1", "main 1", "main 2"])
+    const edited = rows.tool_calls!.flatMap((row) => JSON.parse(row).file ?? [])
+    expect(edited.sort()).toEqual(
+      [join(folders.repo, "README.md"), join(folders.repo, "src/new.ts"), join(folders.subagent, "README.md"), join(folders.subagent, "src/new.ts")].sort()
+    )
+    rmSync(index)
+    await box.run(["reindex", folders.subagent])
+    expect(indexRows(index)).toEqual(rows)
+  })
+})
+
+describe("the store", () => {
+  it("is readable only by its owner: folders 700, files 600", async () => {
+    const box = sandbox()
+    const dir = box.repo("app")
+    await box.run(["watch", dir])
+    const session = transcript(box.home, dir)
+    session.prompt("Make it say goodbye.")
+    session.agent("a1").edit(join(dir, "README.md"), "hello", "goodbye")
+    await hookFor(box, session)
+
+    const modes = readdirSync(join(box.home, ".local/share/rocky"), { recursive: true, encoding: "utf8" }).map((path) => {
+      const stat = statSync(join(box.home, ".local/share/rocky", path))
+      return [path, (stat.mode & 0o777).toString(8), stat.isDirectory() ? "700" : "600"]
+    })
+    expect(modes.map(([path]) => path)).toEqual(expect.arrayContaining(["blip-a", expect.stringMatching(/index\.sqlite$/)]))
+    for (const [path, mode, owner] of modes) expect([path, mode]).toEqual([path, owner])
+  })
+})
+
+describe("a Stop payload that does not hold together", () => {
+  it.each([
+    ["a session id that is a path", "../../escape"],
+    ["a transcript path of another Session", "not-the-transcript"],
+  ])("is logged and stores nothing: %s", async (_case, id) => {
+    const box = sandbox()
+    const dir = box.repo("app")
+    await box.run(["watch", dir])
+    const session = transcript(box.home, dir)
+    session.prompt("Make it say goodbye.")
+    session.edit(join(dir, "README.md"), "hello", "goodbye")
+    const payload = { session_id: id, transcript_path: session.path, cwd: dir, hook_event_name: "Stop" }
+
+    expect(await box.run(["hook", "stop"], { stdin: JSON.stringify(payload) })).toEqual({ output: "", code: 0 })
+
+    expect(box.read(LOG)).toContain("rocky hook stop: the payload names no session id with its transcript path.")
+    expect(box.read(LOG)).not.toContain(id)
+    expect(readdirSync(storeOf(box, dir))).toEqual(["repo.json"])
+  })
+})
+
+/** Every row of every table in a Repo's index, in a stable order. */
+function indexRows(file: string): Record<string, string[]> {
+  const db = new DatabaseSync(file, { readOnly: true })
+  try {
+    const tables = db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name").all()
+    return Object.fromEntries(
+      tables.map(({ name }) => [String(name), db.prepare(`SELECT * FROM "${String(name)}"`).all().map((row) => JSON.stringify(row)).sort()])
+    )
+  } finally {
+    db.close()
+  }
+}
+
+describe("rocky reindex", () => {
+  it("rebuilds a deleted index from the store files, with the same query results", async () => {
+    const box = sandbox()
+    const dir = box.repo("app")
+    await box.run(["watch", dir])
+    const first = transcript(box.home, dir)
+    first.prompt("Make it say goodbye.")
+    first.edit(join(dir, "README.md"), "hello", "goodbye")
+    await hookFor(box, first)
+    const second = transcript(box.home, dir)
+    second.prompt("Have a helper write the notes.")
+    const helper = second.agent("b7")
+    helper.prompt("Write the notes.")
+    helper.write(join(dir, "NOTES.md"), "notes\n")
+    await hookFor(box, second)
+    const index = join(storeOf(box, dir), "index.sqlite")
+    const before = indexRows(index)
+    for (const text of [first.id, second.id, "Make it say goodbye.", "Write the notes.", join(dir, "NOTES.md")]) {
+      expect(JSON.stringify(before)).toContain(JSON.stringify(text).slice(1, -1))
+    }
+
+    rmSync(index)
+    expect(await box.run(["reindex"], { cwd: dir })).toEqual({ output: "Amaze! Index rebuilt for app: 2 sessions.", code: 0 })
+
+    expect(indexRows(index)).toEqual(before)
+  })
+
+  it("fails outside a git repo", async () => {
+    const { home, run } = sandbox()
+
+    expect(await run(["reindex", home])).toEqual({
+      output: `Bad bad bad. ${home} is not in a git repo. Fix: run rocky reindex inside the repo, or name a folder in it.`,
+      code: 1,
+    })
+  })
+})

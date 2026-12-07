@@ -1,7 +1,8 @@
 // All knowledge of Claude Code's formats: where its user-level config folders
-// are, how hooks sit in their settings.json, and what a hook reads and prints.
+// are, how hooks sit in their settings.json, what a hook reads and prints, and
+// how a Transcript is laid out.
 import { lstatSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, statSync, writeFileSync } from "node:fs"
-import { dirname, join, resolve } from "node:path"
+import { basename, dirname, isAbsolute, join, resolve } from "node:path"
 
 /** The Claude Code hook events rocky listens to, and the `rocky hook` event each one runs. */
 const ROCKY_HOOKS = {
@@ -21,6 +22,21 @@ export function isRockyHookEvent(event: string | undefined): event is string {
 /** The folder a hook payload says its Session runs in, or null when it names none. */
 export function payloadCwd(payload: Record<string, unknown>): string | null {
   return typeof payload.cwd === "string" ? payload.cwd : null
+}
+
+/** A turn end (Stop) or a session end (SessionEnd), with the Session's id and the path of its Transcript. */
+export type SessionEvent = { kind: "turn-end" | "session-end"; session: string; transcript: string }
+
+/**
+ * The rocky event a Stop or SessionEnd payload stands for, or null when the
+ * payload lacks a session id and a Transcript path that belong together. The id
+ * becomes a folder name in the store, so it must be a plain name.
+ */
+export function sessionEvent(event: "stop" | "session-end", payload: Record<string, unknown>): SessionEvent | null {
+  const { session_id: session, transcript_path: transcript } = payload
+  if (typeof session !== "string" || !/^[\w-]+$/.test(session)) return null
+  if (typeof transcript !== "string" || !isAbsolute(transcript) || basename(transcript) !== `${session}.jsonl`) return null
+  return { kind: event === "stop" ? "turn-end" : "session-end", session, transcript }
 }
 
 /** What a SessionStart hook prints to add `context` to the agent's context. */
@@ -146,4 +162,153 @@ export function addHooks(file: string): "added" | "unchanged" | "unreadable" {
   writeFileSync(temp, `${JSON.stringify(settings, null, 2)}\n`, { mode })
   renameSync(temp, file)
   return "added"
+}
+
+/**
+ * One file of a Session's Transcript: the main one (`run` null) or a Subagent
+ * run's (`run` its `agent-<id>` name). `lines` holds the complete lines only,
+ * byte for byte: a last line Claude Code is still writing waits for the next read.
+ */
+export type TranscriptFile = { run: string | null; lines: Buffer }
+
+/** A Session's Transcript files: the main one, then each Subagent run in `<session>/subagents/`. */
+export function transcriptFiles(event: SessionEvent): TranscriptFile[] {
+  const folder = join(dirname(event.transcript), event.session, "subagents")
+  const runs = isFolder(folder)
+    ? readdirSync(folder, { withFileTypes: true })
+        .filter((entry) => entry.isFile() && /^agent-[\w-]+\.jsonl$/.test(entry.name))
+        .map((entry) => entry.name)
+        .sort()
+    : []
+  return [
+    { run: null, lines: completeLines(event.transcript) },
+    ...runs.map((name) => ({ run: name.slice(0, -".jsonl".length), lines: completeLines(join(folder, name)) })),
+  ]
+}
+
+function completeLines(file: string): Buffer {
+  const bytes = readFileSync(file)
+  return bytes.subarray(0, bytes.lastIndexOf(0x0a) + 1)
+}
+
+/** A tool the agent called in a Turn, with the file it edited, if it edited one. */
+type ToolCall = { id: string; tool: string; file: string | null }
+
+/** One prompt and the agent's work until it stops: in the main Transcript (`run` null) or in a Subagent run. */
+type Turn = { run: string | null; turn: number; at: string | null; prompt: string; calls: ToolCall[] }
+
+/** What rocky reads from a Session's Transcript files. */
+export type Session = { cwd: string | null; started: string | null; ended: string | null; turns: Turn[] }
+
+/**
+ * Reads a Session from its Transcript files. A Turn starts at each prompt the
+ * owner typed. An edit is an Edit or Write call whose result is not an error:
+ * a Subagent run's lines carry no patch record (`toolUseResult`), so the file
+ * comes from the call's own `file_path`.
+ */
+export function readSession(files: TranscriptFile[]): Session {
+  const session: Session = { cwd: null, started: null, ended: null, turns: [] }
+  for (const file of files) session.turns.push(...readTurns(file, session))
+  return session
+}
+
+/** One Transcript file's Turns. The main file also gives the Session its folder and times. */
+function readTurns({ run, lines }: TranscriptFile, session: Session): Turn[] {
+  const turns: Turn[] = []
+  const edits: Edits = new Map()
+  for (const entry of lines.toString("utf8").split("\n").flatMap(parseLine)) {
+    if (run === null) noteSession(session, entry)
+    readEntry(entry, run, turns, edits)
+  }
+  return turns
+}
+
+/** Edit and Write calls waiting for their result, by tool call id, with the file each one names. */
+type Edits = Map<string, { call: ToolCall; file: string }>
+
+const EDIT_TOOLS = new Set(["Edit", "Write"])
+
+/** Adds what one Transcript line holds: a prompt that starts a Turn, tool calls, or tool results. */
+function readEntry(entry: Record<string, unknown>, run: string | null, turns: Turn[], edits: Edits): void {
+  const content = isObject(entry.message) ? entry.message.content : undefined
+  if (entry.type === "user" && isPrompt(entry, content)) {
+    turns.push({ run, turn: (turns.at(-1)?.turn ?? 0) + 1, at: timestamp(entry), prompt: promptText(content), calls: [] })
+  } else if (entry.type === "assistant") {
+    for (const block of toolUses(content)) addCall(block, lastTurn(turns, run, entry), entry, edits)
+  } else if (entry.type === "user") {
+    markEdits(content, edits)
+  }
+}
+
+/** Adds a tool call to its Turn; an Edit or Write call also waits in `edits` for its result. */
+function addCall(block: ToolUse, turn: Turn, entry: Record<string, unknown>, edits: Edits): void {
+  const call: ToolCall = { id: block.id, tool: block.name, file: null }
+  turn.calls.push(call)
+  const file = isObject(block.input) ? block.input.file_path : undefined
+  if (EDIT_TOOLS.has(call.tool) && typeof file === "string") edits.set(call.id, { call, file: resolve(cwdOf(entry), file) })
+}
+
+/** The Turn under way; tool calls before the first prompt go in a Turn 0 with no prompt. */
+function lastTurn(turns: Turn[], run: string | null, entry: Record<string, unknown>): Turn {
+  if (turns.length === 0) turns.push({ run, turn: 0, at: timestamp(entry), prompt: "", calls: [] })
+  return turns.at(-1)!
+}
+
+function timestamp(entry: Record<string, unknown>): string | null {
+  return typeof entry.timestamp === "string" ? entry.timestamp : null
+}
+
+function noteSession(session: Session, entry: Record<string, unknown>): void {
+  const at = timestamp(entry)
+  if (at) {
+    session.started ??= at
+    session.ended = at
+  }
+  if (typeof entry.cwd === "string") session.cwd ??= entry.cwd
+}
+
+function cwdOf(entry: Record<string, unknown>): string {
+  return typeof entry.cwd === "string" ? entry.cwd : "/"
+}
+
+type ToolUse = Record<string, unknown> & { id: string; name: string }
+
+function toolUses(content: unknown): ToolUse[] {
+  if (!Array.isArray(content)) return []
+  return content.filter(
+    (block): block is ToolUse =>
+      isObject(block) && block.type === "tool_use" && typeof block.id === "string" && typeof block.name === "string"
+  )
+}
+
+/** Sets the file on each Edit or Write call whose result came back without an error. */
+function markEdits(content: unknown, edits: Edits): void {
+  if (!Array.isArray(content)) return
+  for (const block of content.filter(isObject)) {
+    const edit = typeof block.tool_use_id === "string" ? edits.get(block.tool_use_id) : undefined
+    if (edit && block.type === "tool_result" && block.is_error !== true) edit.call.file = edit.file
+  }
+}
+
+/** A Transcript line as an object, or none when it is empty or not a JSON object. */
+function parseLine(line: string): Record<string, unknown>[] {
+  try {
+    const entry: unknown = JSON.parse(line)
+    return isObject(entry) ? [entry] : []
+  } catch {
+    return []
+  }
+}
+
+/** True for a prompt the owner typed: not a tool result, a meta line or a compaction summary. */
+function isPrompt(entry: Record<string, unknown>, content: unknown): boolean {
+  if (entry.isMeta || entry.isCompactSummary) return false
+  return typeof content === "string" || (Array.isArray(content) && !content.some((block) => isObject(block) && block.type === "tool_result"))
+}
+
+function promptText(content: unknown): string {
+  if (typeof content === "string") return content
+  return (content as unknown[])
+    .flatMap((block) => (isObject(block) && block.type === "text" && typeof block.text === "string" ? [block.text] : []))
+    .join("\n")
 }

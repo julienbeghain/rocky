@@ -4,6 +4,7 @@ import { join } from "node:path"
 import { describe, expect, it } from "vitest"
 
 import { sandbox } from "./testing/harness.ts"
+import { transcript } from "./testing/transcript.ts"
 
 const LOG = ".local/share/rocky/rocky.log"
 const PAYLOAD = JSON.stringify({ session_id: "abc", hook_event_name: "Stop", cwd: "/tmp" })
@@ -11,8 +12,12 @@ const PAYLOAD = JSON.stringify({ session_id: "abc", hook_event_name: "Stop", cwd
 describe("rocky hook <event>", () => {
   it.each(["session-start", "stop", "pre-compact", "session-end"])("prints nothing on a %s payload from outside any git repo, and logs nothing", async (event) => {
     const { home, run } = sandbox()
+    const session = transcript(home, home)
+    session.prompt("Hello.")
+    session.say("Hello.")
+    const payload = JSON.stringify({ session_id: session.id, transcript_path: session.path, cwd: home, hook_event_name: "Stop" })
 
-    const result = await run(["hook", event], { stdin: PAYLOAD })
+    const result = await run(["hook", event], { stdin: payload })
 
     expect(result).toEqual({ output: "", code: 0 })
     expect(existsSync(join(home, LOG))).toBe(false)

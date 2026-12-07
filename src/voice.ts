@@ -9,7 +9,8 @@ const quoted = (path: string) => `'${path.replaceAll("'", `'\\''`)}'`
 export const voice = {
   usage: (command: string | undefined) =>
     `${command === undefined ? "Command, question?" : `Unknown command ${command}, question?`} ` +
-    "Commands: rocky install, rocky doctor, rocky watch [<repo folder>], rocky ignore [<repo folder>], rocky hook <event>.",
+    "Commands: rocky install, rocky doctor, rocky watch [<repo folder>], rocky ignore [<repo folder>], " +
+    "rocky reindex [<repo folder>], rocky hook <event>.",
 
   hooksAdded: (file: string) => `Hooks added to ${file}.`,
   hooksAlreadyThere: (file: string) => `Hooks already in ${file}. Nothing to change.`,
@@ -39,11 +40,14 @@ export const voice = {
   ignoring: (name: string) => `Understand. No watch, and no question again. (${name})`,
   notARepo: (command: string, path: string) =>
     `${BAD} ${path} is not in a git repo. Fix: run rocky ${command} inside the repo, or name a folder in it.`,
+  reindexed: (name: string, sessions: number) =>
+    `Amaze! Index rebuilt for ${name}: ${sessions} ${sessions === 1 ? "session" : "sessions"}.`,
   noHome: () => `${BAD} HOME is not set, so rocky has nowhere to keep its store. Fix: set HOME, then run it again.`,
 
   // Lines in rocky's log, one per hook error. They never quote the payload, which may hold secrets.
   hookNotJson: (event: string, bytes: number) => `rocky hook ${event}: the payload is not valid JSON (${bytes} bytes).`,
   hookNotObject: (event: string) => `rocky hook ${event}: the payload is not a JSON object.`,
+  hookNoSession: (event: string) => `rocky hook ${event}: the payload names no session id with its transcript path.`,
   hookUnknownEvent: (event: string | undefined) => `rocky hook${event === undefined ? "" : ` ${event}`}: unknown event.`,
   hookFailed: (event: string | undefined, error: unknown) =>
     `rocky hook ${event}: ${error instanceof Error ? error.name : "error"}.`,
