@@ -1,0 +1,49 @@
+# rocky
+
+rocky keeps the reasoning behind a repo's code: what coding agents were asked, what they decided and why. It records reasoning, not work items; tasks stay in the issue tracker.
+
+## Language
+
+**Reasoning**:
+The why behind code: intent, decisions, rejected alternatives and gotchas, as they appear in a **Transcript**.
+_Avoid_: Context, memory, journey
+
+**Repo**:
+One codebase, known by its identity rather than by any clone or worktree of it. All **Reasoning** belongs to a **Repo**.
+_Avoid_: Clone, checkout, project folder
+
+**Watched repo**:
+A **Repo** the owner agreed to have watched. Its **Sessions** that change it are recorded without being asked; in any other **Repo**, a **Session** is recorded only on request.
+_Avoid_: Enabled repo, tracked repo
+
+**Session**:
+One conversation with a coding agent, from its start to its end, including its **Subagent runs**.
+_Avoid_: Conversation, trace, chat
+
+**Subagent run**:
+A conversation that a **Session** starts to do part of its work. It belongs to that **Session**.
+_Avoid_: Child session, sub-session
+
+**Turn**:
+One prompt in a **Session** and the agent's work until it stops to wait. A changed line links to the **Turn** that wrote it.
+_Avoid_: Step, exchange
+
+**Transcript**:
+The complete, unredacted record of a **Session**, as the agent wrote it.
+_Avoid_: Log, history
+
+**Sensitive mark**:
+A note that a span of a **Transcript** holds a secret, personal data or client data. The **Transcript** itself stays whole; the mark decides what is hidden when **Reasoning** is shared.
+_Avoid_: Redaction, mask
+
+**Snapshot**:
+A marked point in a **Session**: made by hand, or when a commit appears, before compaction, or when the **Session** ends.
+_Avoid_: Checkpoint
+
+**Note**:
+A short account the agent writes when a **Snapshot** is taken by hand: what was decided, rejected, left open and verified.
+_Avoid_: Summary, journey
+
+**Anchor**:
+A **Snapshot**'s place in a **Repo**'s history: the commit it was taken on, its branch, and the last commit that branch shares with the default branch.
+_Avoid_: Empty commit, marker commit
