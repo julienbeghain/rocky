@@ -43,6 +43,19 @@ export function commitsSeen(worktree: string, moves: Move[], isNew: (move: Move,
   return seen.map((commit) => ({ ...commit, worktree, files: files.get(commit.sha) ?? [] }))
 }
 
+/** The commits seen in several worktrees, in one order that keeps each worktree's own, and puts a commit before those that rewrite it. */
+export function inOneOrder(seen: SeenCommit[][]): SeenCommit[] {
+  const ordered: SeenCommit[] = []
+  const queues = seen.map((commits) => [...commits])
+  const take = (queue: SeenCommit[]) => {
+    const commit = queue.shift()!
+    for (const old of commit.from) for (const other of queues) while (other.some(({ sha }) => sha === old)) take(other)
+    ordered.push(commit)
+  }
+  for (const queue of queues) while (queue.length > 0) take(queue)
+  return ordered
+}
+
 /** The commits rewritten by the rebase whose last step is the move at `last`, if it is one and any of its moves is new. */
 function rebasedBy(worktree: string, moves: Move[], last: number, isNew: (move: Move, index: number) => boolean): Rewrite[] {
   const next = moves[last + 1]

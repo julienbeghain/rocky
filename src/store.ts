@@ -201,15 +201,14 @@ export function storedEdits(home: string, repo: Repo): Edit[] {
   return rows.map(({ session, file, ended }) => ({ session: String(session), file: String(file), at: String(ended) }))
 }
 
-/** The last move of a worktree's HEAD that rocky saw, kept in `worktrees.json`, or null when it saw none. */
-export function lastMove(home: string, repo: Repo, worktree: string): Move | null {
-  return readJson<Record<string, Move>>(join(storeOf(home, repo), "worktrees.json"))?.[worktree] ?? null
+/** The last move of HEAD that rocky saw in each worktree of a Repo's clones, by folder, kept in `worktrees.json`. */
+export function lastMoves(home: string, repo: Repo): Record<string, Move> {
+  return readJson<Record<string, Move>>(join(storeOf(home, repo), "worktrees.json")) ?? {}
 }
 
 /** Stores the last move of a worktree's HEAD that rocky saw. */
 export function setLastMove(home: string, repo: Repo, worktree: string, move: Move): void {
-  const file = join(storeOf(home, repo), "worktrees.json")
-  writeJson(file, { ...readJson<Record<string, Move>>(file), [worktree]: move })
+  writeJson(join(storeOf(home, repo), "worktrees.json"), { ...lastMoves(home, repo), [worktree]: move })
 }
 
 /** When the Sessions a store holds began and were last added to, by id. */

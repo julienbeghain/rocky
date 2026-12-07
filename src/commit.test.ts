@@ -392,6 +392,40 @@ describe("a commit made from a terminal", () => {
     expect(await show(head())).not.toContain(other.id)
   })
 
+  it("links a commit made in another clone at the next session start in any clone", async () => {
+    const { box, dir, git, session, edit, show, head } = await watched()
+    const clone = join(box.home, "clone")
+    git(box.home, "clone", "--quiet", dir, clone)
+    const agent = session(clone)
+    agent.prompt("Make it say goodbye.")
+    edit(agent, join(clone, "README.md"), "goodbye\n")
+    await hookFor(box, agent, "session-end")
+    git(clone, "commit", "-am", "Say goodbye")
+
+    await hookFor(box, session(dir), "session-start")
+
+    expect(await show(head(clone), clone)).toContain(agent.id)
+  })
+
+  it("is not read in another repo that took the place of a clone", async () => {
+    const { box, dir, git, session, edit } = await watched()
+    const clone = join(box.home, "clone")
+    git(box.home, "clone", "--quiet", dir, clone)
+    const agent = session(clone)
+    agent.prompt("Make it say goodbye.")
+    edit(agent, join(clone, "README.md"), "goodbye\n")
+    await hookFor(box, agent)
+    rmSync(clone, { recursive: true })
+    box.repo("clone", { date: "2001-01-01T00:00:00Z" })
+    edit(agent, join(clone, "README.md"), "goodbye again\n")
+    await hookFor(box, agent)
+    git(clone, "commit", "-am", "Say goodbye again")
+
+    await hookFor(box, session(dir), "session-start")
+
+    expect(readdirSync(storeOf(box, dir))).not.toContain("commits")
+  })
+
   it("does not link a Session that edited a worktree deleted since, when a new one takes its folder", async () => {
     const { box, dir, git, session, edit, show, head } = await withUncommittedEdit()
     const side = join(box.home, "side")
@@ -432,6 +466,28 @@ describe("an amended commit", () => {
     await hookFor(box, second)
     expect(await show(head())).toContain(first.id)
     expect(await show(head())).toContain(second.id)
+  })
+})
+
+describe("a commit rewritten in another worktree before the turn's end", () => {
+  it.each<[string, (dir: string, git: ReturnType<typeof gitOn>) => void]>([
+    ["amended", (dir, git) => (git(dir, "checkout", "feat"), git(dir, "commit", "--amend", "-m", "Say goodbye, politely"))],
+    ["rebased", (dir, git) => (git(dir, "commit", "--allow-empty", "-m", "Meanwhile"), git(dir, "rebase", "main", "feat"))],
+  ])("has the links of the old one when %s", async (_case, rewrite) => {
+    const { box, dir, git, session, show, head } = await watched()
+    const side = join(box.home, "side")
+    git(dir, "worktree", "add", "-b", "feat", side)
+    const agent = session(side)
+    agent.prompt("Make it say goodbye.")
+    agent.bash("echo goodbye > README.md && git commit -qam 'Say goodbye' && git checkout -q --detach")
+    const old = head(side)
+    rewrite(dir, git)
+
+    await hookFor(box, agent)
+
+    expect(head()).not.toBe(old)
+    expect(await show(old)).toContain(agent.id)
+    expect(await show(head())).toContain(agent.id)
   })
 })
 

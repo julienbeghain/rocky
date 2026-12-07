@@ -11,7 +11,7 @@ import {
   commitsLinkedTo,
   hasSession,
   isRequested,
-  lastMove,
+  lastMoves,
   linkCommit,
   linkedCommit,
   listUnrecorded,
@@ -22,7 +22,7 @@ import {
   storedEdits,
   storeSession,
 } from "./store.ts"
-import { commitsSeen, madeCommit, type Move, movesOf, type SeenCommit } from "./watcher.ts"
+import { commitsSeen, inOneOrder, madeCommit, type Move, movesOf, type SeenCommit } from "./watcher.ts"
 
 /** A Session starting in `cwd`. */
 type SessionStart = { kind: "session-start"; cwd: string }
@@ -126,7 +126,7 @@ function reposSeen({ session, cwd }: SessionEvent, opening: Opening | null, chan
     edited.some((folder) => repo.tops.has(folder)) ||
     // Its commit may no longer show in a reflog, once the worktree is removed.
     hasSession(home, repo, session) ||
-    (runs.length > 0 && worktreesOf(repo.tops.values()).some((worktree) => committedIn(worktree, repo, runs)))
+    (runs.length > 0 && knownWorktrees(home, repo).some((worktree) => committedIn(worktree, repo, runs)))
   return findRepos(folders).map((repo) => ({
     repo,
     recorded: isRequested(home, repo, session) || (answerFor(home, repo) === "watch" && changed(repo)),
@@ -135,6 +135,15 @@ function reposSeen({ session, cwd }: SessionEvent, opening: Opening | null, chan
 
 function committedIn(worktree: string, repo: FoundRepo, runs: CommitRun[]): boolean {
   return movesOf(worktree).some((move) => madeCommit(move) && runs.some((run) => ranCommit(run, move, worktree, repo.tops)))
+}
+
+/** The worktrees of the clones that the event's folders are in, and of the Repo's other clones that rocky has seen. */
+function knownWorktrees(home: string, repo: FoundRepo): string[] {
+  const own = worktreesOf(repo.tops.values())
+  const others = Object.keys(lastMoves(home, repo)).filter((worktree) => !own.includes(worktree))
+  // Another repo may be at that path by now.
+  const same = findRepos(others).filter(({ root }) => root === repo.root)
+  return worktreesOf([...own, ...same.flatMap(({ tops }) => [...tops.values()])])
 }
 
 /** The Session an event is about, with its `git commit` runs, and the time since when the commits are judged with them. */
@@ -154,16 +163,17 @@ function linkCommits(home: string, repo: FoundRepo, current: Current | null): vo
   const starts = [...sessionTimes(home, repo).values()].map(({ started }) => started)
   if (starts.length === 0) return
   const earliest = starts.sort()[0]!
-  for (const worktree of worktreesOf(repo.tops.values())) {
+  const before = lastMoves(home, repo)
+  const worktrees = knownWorktrees(home, repo).map((worktree) => {
     const moves = movesOf(worktree)
-    const last = lastMove(home, repo, worktree)
+    const last = before[worktree]
     const seen = moves.findLastIndex((move) => move.sha === last?.sha && move.at === last.at && move.action === last.action)
     const isNew = ({ at }: Move, i: number) => at >= second(earliest) && (i > seen || (current !== null && at >= second(current.since)))
-    const commits = commitsSeen(worktree, moves, isNew)
-    const edits = commits.length > 0 ? editsIn(home, repo, moves) : []
-    for (const commit of commits) linkSessions(home, repo, commit, edits, current)
-    if (seen < moves.length - 1) setLastMove(home, repo, worktree, moves.at(-1)!)
-  }
+    return { worktree, moves, commits: commitsSeen(worktree, moves, isNew), moved: seen < moves.length - 1 }
+  })
+  const edits = new Map(worktrees.flatMap(({ worktree, moves, commits }) => (commits.length > 0 ? [[worktree, editsIn(home, repo, moves)] as const] : [])))
+  for (const commit of inOneOrder(worktrees.map(({ commits }) => commits))) linkSessions(home, repo, commit, edits.get(commit.worktree)!, current)
+  for (const { worktree, moves, moved } of worktrees) if (moved) setLastMove(home, repo, worktree, moves.at(-1)!)
 }
 
 /**
