@@ -5,45 +5,15 @@ import { gunzipSync } from "node:zlib"
 
 import { describe, expect, it } from "vitest"
 
-import { sandbox } from "./testing/harness.ts"
+import { hookFor, type Sandbox, sandbox, storeOf, unzipped } from "./testing/harness.ts"
 import { fixtureSession, transcript } from "./testing/transcript.ts"
 
-const STORES = ".local/share/rocky/blip-a"
 const LOG = ".local/share/rocky/rocky.log"
-
-type Sandbox = ReturnType<typeof sandbox>
-
-/** Runs the hook Claude Code runs when a turn ends (Stop) or the Session ends, and checks it stayed silent. */
-async function hookFor(
-  { home, run }: Sandbox,
-  session: { id: string; path: string; cwd: string },
-  event: "stop" | "session-end" = "stop"
-) {
-  const payload = {
-    session_id: session.id,
-    transcript_path: session.path,
-    cwd: session.cwd,
-    permission_mode: "default",
-    ...(event === "stop" ? { hook_event_name: "Stop", stop_hook_active: false } : { hook_event_name: "SessionEnd", reason: "other" }),
-  }
-  expect(await run(["hook", event], { stdin: JSON.stringify(payload) })).toEqual({ output: "", code: 0 })
-  expect(existsSync(join(home, LOG)) && readFileSync(join(home, LOG), "utf8")).toBe(false)
-}
-
-/** A Repo's store folder, named by its root commit. */
-function storeOf({ home, git }: Sandbox, dir: string): string {
-  return join(home, STORES, git(dir, "rev-list", "--max-parents=0", "HEAD"))
-}
 
 /** The ids of the Sessions stored for a Repo. */
 function sessionsOf(box: Sandbox, dir: string): string[] {
   const sessions = join(storeOf(box, dir), "sessions")
   return existsSync(sessions) ? readdirSync(sessions) : []
-}
-
-/** A stored file, decompressed. */
-function unzipped(file: string): string {
-  return gunzipSync(readFileSync(file)).toString("utf8")
 }
 
 describe("a Session that changes a Watched repo", () => {

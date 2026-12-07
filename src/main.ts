@@ -1,8 +1,11 @@
 import { realpathSync } from "node:fs"
 import { resolve } from "node:path"
+import { text as readText } from "node:stream/consumers"
 
 import { addHooks, missingHooks, type SettingsEntry, settingsEntries } from "./claude-code.ts"
 import { hook } from "./hook.ts"
+import { KINDS } from "./marks.ts"
+import { markByHand, rescan } from "./recorder.ts"
 import { findRepo, type Repo } from "./repo.ts"
 import { type Answer, reindex, setAnswer } from "./store.ts"
 import { voice } from "./voice.ts"
@@ -30,6 +33,10 @@ export async function main(argv: string[], io: Io): Promise<Result> {
       return answerQuestion(command, arg, io)
     case "reindex":
       return rebuildIndex(arg, io)
+    case "mark":
+      return mark(argv.slice(1), io)
+    case "rescan":
+      return scanAgain(arg, io)
     default:
       return { output: voice.usage(command), code: 1 }
   }
@@ -75,6 +82,28 @@ function rebuildIndex(folder: string | undefined, io: Io): Result {
   const found = repoArgument("reindex", folder, io)
   if ("code" in found) return found
   return { output: voice.reindexed(found.repo.name, reindex(found.home, found.repo)), code: 0 }
+}
+
+/** Looks for sensitive text again in every Session of the Repo that holds `folder` (the cwd by default). */
+function scanAgain(folder: string | undefined, io: Io): Result {
+  const found = repoArgument("rescan", folder, io)
+  if ("code" in found) return found
+  const { marks, sessions } = rescan(found.home, found.repo)
+  return { output: voice.rescanned(found.repo.name, marks, sessions), code: 0 }
+}
+
+/**
+ * Marks a text by hand as secret, personal or client, in the Repo that holds
+ * `folder` (the cwd by default). The text `-` stands for stdin, without its last newline.
+ */
+async function mark([kindName, given, folder]: string[], io: Io): Promise<Result> {
+  const kind = KINDS.find((name) => name === kindName)
+  const text = kind && given === "-" ? (await readText(io.stdin)).replace(/\r?\n$/, "") : given
+  if (!kind || !text?.trim()) return { output: voice.markUsage(), code: 1 }
+  const found = repoArgument("mark", folder, io)
+  if ("code" in found) return found
+  const { places, sessions } = markByHand(found.home, found.repo, { kind, text })
+  return { output: voice.marked(found.repo.name, kind, places, sessions), code: 0 }
 }
 
 /** The Repo that holds `folder` (the cwd by default), with HOME; or the failure `command` shows. */

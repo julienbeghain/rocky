@@ -6,11 +6,14 @@ const BAD = "Bad bad bad."
 /** A path quoted for a POSIX shell, so an agent can paste it into a command. */
 const quoted = (path: string) => `'${path.replaceAll("'", `'\\''`)}'`
 
+const counted = (count: number, noun: string) => `${count} ${noun}${count === 1 ? "" : "s"}`
+
 export const voice = {
   usage: (command: string | undefined) =>
     `${command === undefined ? "Command, question?" : `Unknown command ${command}, question?`} ` +
     "Commands: rocky install, rocky doctor, rocky watch [<repo folder>], rocky ignore [<repo folder>], " +
-    "rocky reindex [<repo folder>], rocky hook <event>.",
+    "rocky reindex [<repo folder>], rocky mark <secret|personal|client> <text> [<repo folder>], " +
+    "rocky rescan [<repo folder>], rocky hook <event>.",
 
   hooksAdded: (file: string) => `Hooks added to ${file}.`,
   hooksAlreadyThere: (file: string) => `Hooks already in ${file}. Nothing to change.`,
@@ -40,8 +43,15 @@ export const voice = {
   ignoring: (name: string) => `Understand. No watch, and no question again. (${name})`,
   notARepo: (command: string, path: string) =>
     `${BAD} ${path} is not in a git repo. Fix: run rocky ${command} inside the repo, or name a folder in it.`,
-  reindexed: (name: string, sessions: number) =>
-    `Amaze! Index rebuilt for ${name}: ${sessions} ${sessions === 1 ? "session" : "sessions"}.`,
+  reindexed: (name: string, sessions: number) => `Amaze! Index rebuilt for ${name}: ${counted(sessions, "session")}.`,
+
+  // These never repeat the marked text, which may be a secret.
+  marked: (name: string, kind: string, places: number, sessions: number) =>
+    `Understand. Marked as ${kind} in ${name}: ${counted(places, "place")} in ${counted(sessions, "session")}. New sessions get the same mark.`,
+  rescanned: (name: string, marks: number, sessions: number) =>
+    `Amaze! Scanned ${name} again: ${counted(marks, "new mark")} in ${counted(sessions, "session")}.`,
+  markUsage: () =>
+    `${BAD} Mark what, question? Fix: run rocky mark <secret|personal|client> <text> [<repo folder>], or give - as the text and write it to stdin.`,
   noHome: () => `${BAD} HOME is not set, so rocky has nowhere to keep its store. Fix: set HOME, then run it again.`,
 
   // Lines in rocky's log, one per hook error. They never quote the payload, which may hold secrets.

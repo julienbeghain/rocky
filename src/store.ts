@@ -21,6 +21,7 @@ import { DatabaseSync } from "node:sqlite"
 import { gunzipSync, gzipSync } from "node:zlib"
 
 import { readSession, type TranscriptFile } from "./claude-code.ts"
+import { type Detector, findMarks, type HandMark, type Mark } from "./marks.ts"
 import type { Repo } from "./repo.ts"
 
 /** The owner's answer to the watch question. */
@@ -73,6 +74,75 @@ export function storeSession(home: string, repo: Repo, session: { id: string; tr
     indexSession(db, store, session.id)
   })
 }
+
+/** The owner's client rules: the client names in `clients.txt`, one a line. Empty lines and `#` comments do not count. */
+export function clientRules(home: string): string[] {
+  const file = join(home, ".local/share/rocky/clients.txt")
+  if (!existsSync(file)) return []
+  return readFileSync(file, "utf8")
+    .split("\n")
+    .map((line) => line.trim())
+    .filter((line) => line !== "" && !line.startsWith("#"))
+}
+
+/** The texts marked by hand in a Repo's store. */
+export function handMarks(home: string, repo: Repo): HandMark[] {
+  return readJson<HandMark[]>(handMarksFile(storeOf(home, repo))) ?? []
+}
+
+/** Keeps a text marked by hand for a Repo, once. */
+export function addHandMark(home: string, repo: Repo, { kind, text }: HandMark): void {
+  const store = storeOf(home, repo)
+  mkdirSync(store, { recursive: true, mode: 0o700 })
+  withIndex(store, () => {
+    const marks = handMarks(home, repo)
+    if (!marks.some((mark) => mark.kind === kind && mark.text === text)) writeJson(handMarksFile(store), [...marks, { kind, text }])
+  })
+}
+
+const handMarksFile = (store: string) => join(store, "hand-marks.json")
+
+/** A Session's Sensitive marks, for each stored Transcript file. `scanned` counts the lines a turn end need not scan again. */
+type MarksFile = Record<string, { scanned: number; marks: Mark[] }>
+
+/**
+ * Adds to a stored Session the Sensitive marks that `detect` gives the lines not
+ * scanned yet, or every line when `again`, and removes none. Returns how many
+ * places it found, and how many of them had no such mark yet. The scan runs
+ * outside the write lock, so that a long one keeps no other Session from being
+ * stored; stored lines never change, so its marks stay right.
+ */
+export function addMarks(home: string, repo: Repo, id: string, detect: Detector, again = false): { found: number; added: number } {
+  const store = storeOf(home, repo)
+  const folder = join(store, "sessions", id)
+  const file = join(folder, "marks.json")
+  const before = readJson<MarksFile>(file) ?? {}
+  const scans = storedFiles(folder).map(({ name, lines }) => {
+    const texts = lines.toString("utf8").split("\n").slice(0, -1)
+    return { name, scanned: texts.length, marks: findMarks(detect, texts, again ? 0 : (before[name]?.scanned ?? 0)) }
+  })
+  let added = 0
+  withIndex(store, () => {
+    // Never bring back the folder of a Session deleted during the scan.
+    if (!existsSync(join(folder, "session.json"))) return
+    const marks = readJson<MarksFile>(file) ?? {}
+    for (const scan of scans) {
+      const known = marks[scan.name] ?? { scanned: 0, marks: [] }
+      const places = new Set(known.marks.map(placeOf))
+      const fresh = scan.marks.filter((mark) => !places.has(placeOf(mark)))
+      added += fresh.length
+      marks[scan.name] = {
+        // A scan of every line may have run one detector only, so it leaves the count.
+        scanned: again ? known.scanned : Math.max(known.scanned, scan.scanned),
+        marks: [...known.marks, ...fresh].sort((a, b) => a.line - b.line || a.start - b.start),
+      }
+    }
+    writeJson(file, marks)
+  })
+  return { found: scans.reduce((sum, { marks }) => sum + marks.length, 0), added }
+}
+
+const placeOf = ({ line, start, end, kind }: Mark) => `${line} ${start} ${end} ${kind}`
 
 /** Rebuilds a Repo's index from its store files, and returns how many Sessions the store holds. */
 export function reindex(home: string, repo: Repo): number {
@@ -149,12 +219,7 @@ function indexSession(db: DatabaseSync, store: string, id: string): void {
   const folder = join(store, "sessions", id)
   const meta = readJson<SessionFile>(join(folder, "session.json"))
   if (!meta) return
-  const files = Object.entries(meta.copied).map(([name, copied]) => ({
-    run: name === MAIN_TRANSCRIPT ? null : basename(name, ".jsonl.gz"),
-    // Only the bytes recorded: a write that stopped half-way may have left more.
-    lines: gunzipSync(readFileSync(join(folder, name)).subarray(0, copied.stored)),
-  }))
-  const session = readSession(files)
+  const session = readSession(storedFiles(folder))
   db.prepare("INSERT INTO sessions VALUES (?, ?, ?, ?, ?)").run(id, meta.agent, session.cwd, session.started, session.ended)
   const turn = db.prepare("INSERT INTO turns VALUES (?, ?, ?, ?, ?)")
   const call = db.prepare("INSERT OR REPLACE INTO tool_calls VALUES (?, ?, ?, ?, ?, ?)")
@@ -162,6 +227,21 @@ function indexSession(db: DatabaseSync, store: string, id: string): void {
     turn.run(id, run ?? "", number, at, prompt)
     for (const { id: callId, tool, file } of calls) call.run(id, run ?? "", number, callId, tool, file)
   }
+}
+
+/** A stored Session's Transcript files, decompressed, with their names in its folder. */
+function storedFiles(folder: string): (TranscriptFile & { name: string })[] {
+  return Object.entries(readJson<SessionFile>(join(folder, "session.json"))?.copied ?? {}).map(([name, copied]) => ({
+    name,
+    run: name === MAIN_TRANSCRIPT ? null : basename(name, ".jsonl.gz"),
+    // Only the bytes recorded: a write that stopped half-way may have left more.
+    lines: gunzipSync(readFileSync(join(folder, name)).subarray(0, copied.stored)),
+  }))
+}
+
+/** The ids of the Sessions stored for a Repo. */
+export function sessionIds(home: string, repo: Repo): string[] {
+  return storedSessions(storeOf(home, repo))
 }
 
 /** The ids of the Sessions a store holds. */

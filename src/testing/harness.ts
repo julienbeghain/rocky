@@ -1,8 +1,11 @@
 import { execFileSync } from "node:child_process"
-import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs"
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { dirname, join } from "node:path"
 import { Readable } from "node:stream"
+import { gunzipSync } from "node:zlib"
+
+import { expect } from "vitest"
 
 import { main } from "../main.ts"
 
@@ -45,6 +48,36 @@ export function sandbox() {
   }
 
   return { home, run, write, read, repo, git }
+}
+
+export type Sandbox = ReturnType<typeof sandbox>
+
+/** Runs the hook Claude Code runs when a turn ends (Stop) or the Session ends, and checks it stayed silent. */
+export async function hookFor(
+  { home, run }: Sandbox,
+  session: { id: string; path: string; cwd: string },
+  event: "stop" | "session-end" = "stop"
+) {
+  const payload = {
+    session_id: session.id,
+    transcript_path: session.path,
+    cwd: session.cwd,
+    permission_mode: "default",
+    ...(event === "stop" ? { hook_event_name: "Stop", stop_hook_active: false } : { hook_event_name: "SessionEnd", reason: "other" }),
+  }
+  expect(await run(["hook", event], { stdin: JSON.stringify(payload) })).toEqual({ output: "", code: 0 })
+  const log = join(home, ".local/share/rocky/rocky.log")
+  expect(existsSync(log) && readFileSync(log, "utf8")).toBe(false)
+}
+
+/** A Repo's store folder, named by its root commit. */
+export function storeOf({ home, git }: Sandbox, dir: string): string {
+  return join(home, ".local/share/rocky/blip-a", git(dir, "rev-list", "--max-parents=0", "HEAD"))
+}
+
+/** A stored file, decompressed. */
+export function unzipped(file: string): string {
+  return gunzipSync(readFileSync(file)).toString("utf8")
 }
 
 /** Runs git in `dir` as a test user, and returns its trimmed output. */
