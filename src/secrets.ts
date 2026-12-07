@@ -42,12 +42,14 @@ export type Found = { start: number; end: number; by: string }
 type Span = { start: number; end: number }
 
 /**
- * The secrets in `text`, as spans that do not overlap. `key` is the JSON key the
+ * The secrets in `text`, as spans that do not overlap. `writtenKey` is the JSON key the
  * text sits under, if any, and `inCredentials` says whether it is inside an object
  * that names a host and a user, where a bare `password` key is a credential.
  */
-export function findSecrets(text: string, key: string | null, inCredentials: () => boolean): Found[] {
+export function findSecrets(text: string, writtenKey: string | null, inCredentials: () => boolean): Found[] {
   if (isImage(text)) return []
+  // A key is read again for each text under it, so one longer than any name counts as none.
+  const key = writtenKey !== null && isLong(writtenKey) ? null : writtenKey
   if (key !== null && isStructuralKey(key)) return merged(scan(text, KNOWN_SHAPES))
   if (key === null || !CREDENTIAL_KEY_WORD.test(key)) return merged(scan(text))
   const whole = [{ start: 0, end: text.length, by: "credential-key" }]
@@ -80,12 +82,17 @@ const KNOWN_SHAPES: Pass[] = [
 ]
 const PASSES: Pass[] = [["entropy", highEntropy], ...KNOWN_SHAPES]
 
+/** The length of `pgpwd=x`, the shortest text in which a pass finds anything. */
+const SHORTEST = 7
+
 function scan(text: string, passes = PASSES): Found[] {
+  if (text.length < SHORTEST) return []
   return passes.flatMap(([by, pass]) => pass(text).map(({ start, end }) => ({ start, end, by })))
 }
 
 /** Scans a text as the `"key":"text"` it came from, so that a key such as Authorization counts. */
 function scanUnderKey(text: string, key: string): Found[] {
+  if (text.length < SHORTEST) return []
   const prefix = `"${key}":"`
   return scan(`${prefix}${text}"`)
     .map(({ start, end, by }) => ({
@@ -107,13 +114,23 @@ export function merged(found: Found[]): Found[] {
   return spans
 }
 
-/** The spans of a pattern's matches, or of one named group in them. */
-export function spansOf(text: string, pattern: RegExp, group?: string): (Span & { match: RegExpExecArray })[] {
-  return [...text.matchAll(pattern)].flatMap((match) => {
-    if (group === undefined) return [{ start: match.index, end: match.index + match[0].length, match }]
-    const range = match.indices?.groups?.[group]
-    return range ? [{ start: range[0], end: range[1], match }] : []
-  })
+/**
+ * The spans of a pattern's matches, or of the group `value` when the pattern has
+ * the `d` flag, each as `pick` gives it. A match that `pick` drops is not kept in
+ * memory: a long text can have millions.
+ */
+export function spansOf(
+  text: string,
+  pattern: RegExp,
+  pick: (span: Span, match: RegExpExecArray) => Span | null = (span) => span
+): Span[] {
+  const spans: Span[] = []
+  for (const match of text.matchAll(pattern)) {
+    const [start, end] = match.indices?.groups?.value ?? [match.index, match.index + match[0].length]
+    const span = pick({ start, end }, match)
+    if (span) spans.push(span)
+  }
+  return spans
 }
 
 // Keys
@@ -224,7 +241,7 @@ const unquoted = (value: string) => value.trim().replace(/^["']+|["']+$/g, "")
 const isLiteralPlaceholder = (value: string) =>
   value === "" || BRACKETED.test(value) || MASK.test(value) || PLACEHOLDER_WORDS.has(value.toLowerCase())
 
-/** Longer than any placeholder. The shapes below then never run on a long text, where some go quadratic. */
+/** Longer than any placeholder or name of a key. The shapes below then never run on a long text, where some go quadratic. */
 const isLong = (value: string) => value.length > 256
 
 function isPlaceholder(value: string): boolean {
@@ -388,7 +405,7 @@ const PROVIDER_TOKENS: { pattern: RegExp; keep?: (token: string) => boolean }[] 
 ]
 
 function providerTokens(text: string): Span[] {
-  return PROVIDER_TOKENS.flatMap(({ pattern, keep }) => spansOf(text, pattern).filter(({ match }) => keep?.(match[0]) ?? true))
+  return PROVIDER_TOKENS.flatMap(({ pattern, keep }) => spansOf(text, pattern, (span, [token]) => ((keep?.(token) ?? true) ? span : null)))
 }
 
 /** rocky's own: vendor formats whose low entropy or separators hide them from Entire's passes. */
@@ -420,10 +437,12 @@ const DATABASE_URI =
 function credentialedUris(text: string): Span[] {
   if (!text.includes("://") || !text.includes("@")) return []
   return [
-    ...spansOf(text, CREDENTIALED_URI).filter(({ match }) => !isPlaceholder(match.groups!.password!) || hasQueryPassword(match[0])),
+    ...spansOf(text, CREDENTIALED_URI, (span, match) =>
+      !isPlaceholder(match.groups!.password!) || hasQueryPassword(match[0]) ? span : null
+    ),
     // ['postgres://localhost:5432','admin@example.com'] holds a port, not a password.
-    ...spansOf(text, DATABASE_URI).filter(
-      ({ match }) => !/^\d+',/.test(match.groups!.password!) && !isPlaceholder(match.groups!.password!)
+    ...spansOf(text, DATABASE_URI, (span, match) =>
+      !/^\d+',/.test(match.groups!.password!) && !isPlaceholder(match.groups!.password!) ? span : null
     ),
   ]
 }
@@ -452,7 +471,7 @@ const CONNECTION_STRINGS: { pattern: RegExp; hasSecret: (candidate: string) => b
     hasSecret: (candidate) =>
       /(?:^|;)\s*(?:server|data source|datasource|addr|address|network address)\s*=/i.test(candidate) &&
       /(?:^|;)\s*(?:user id|userid|user|uid)\s*=/i.test(candidate) &&
-      [...candidate.matchAll(/(?:^|;)[ \t]*(?:password|pwd)[ \t]*=[ \t]*(\{[^}]*\}|"[^"]*"|'[^']*'|[^;]*)/gi)].some(
+      [...candidate.matchAll(/(?:^|;)[ \t]*(?:password|pwd)[ \t]{0,64}=[ \t]{0,8}(\{[^}]{0,512}\}|"[^"]{0,512}"|'[^']{0,512}'|[^;]*)/gi)].some(
         ([, value]) => !isPlaceholder(value!)
       ),
   },
@@ -460,19 +479,20 @@ const CONNECTION_STRINGS: { pattern: RegExp; hasSecret: (candidate: string) => b
 
 /** Oracle's user/password@connect, which has no password key. */
 const ORACLE_JDBC = /\bjdbc:oracle:[a-z0-9]{1,32}:[^\s/@"'<>`]{1,256}\/(?<password>"[^"]{0,512}"|[^\s@"'<>`]{1,512})@[^\s"'<>`]*/gi
-const SQLPLUS_LOGIN = /\bsqlplus(?:\s{1,8}-[a-z]{1,32}){0,8}\s{1,8}["']?(?<login>[^\s/@"']{1,256}\/(?<password>[^\s@"']{1,512})@[^\s"']+)/dgi
+const SQLPLUS_LOGIN = /\bsqlplus(?:\s{1,8}-[a-z]{1,32}){0,8}\s{1,8}["']?(?<value>[^\s/@"']{1,256}\/(?<password>[^\s@"']{1,512})@[^\s"']+)/dgi
 
 function connectionStrings(text: string): Span[] {
-  const oracle = text.includes("@") ? [...spansOf(text, ORACLE_JDBC), ...spansOf(text, SQLPLUS_LOGIN, "login")] : []
-  const found = oracle.filter(({ match }) => !isPlaceholder(match.groups!.password!)).map((span) => trimmedEnd(text, span))
-  if (!text.includes("=")) return found
-  for (const { pattern, hasSecret } of CONNECTION_STRINGS) {
-    for (const span of spansOf(text, pattern).map((match) => trimmedEnd(text, match))) {
-      const start = connectionStart(text, span, hasSecret)
-      if (start !== null) found.push({ start, end: span.end })
-    }
-  }
-  return found
+  const login = (span: Span, match: RegExpExecArray) => (isPlaceholder(match.groups!.password!) ? null : trimmedEnd(text, span))
+  const logins = text.includes("@") ? [ORACLE_JDBC, SQLPLUS_LOGIN].flatMap((pattern) => spansOf(text, pattern, login)) : []
+  if (!/(?:password|pwd)[ \t]{0,64}=/i.test(text)) return logins
+  const connections = CONNECTION_STRINGS.flatMap(({ pattern, hasSecret }) =>
+    spansOf(text, pattern, (span) => {
+      const { end } = trimmedEnd(text, span)
+      const start = connectionStart(text, { start: span.start, end }, hasSecret)
+      return start === null ? null : { start, end }
+    })
+  )
+  return [...logins, ...connections]
 }
 
 /** A span without the punctuation of the sentence it ends. */
@@ -495,7 +515,7 @@ function connectionStart(text: string, { start, end }: Span, hasSecret: (candida
 
 /** True when a connection string assigns a real password. `isOther` names assignments that only look like one. */
 function assignsPassword(candidate: string, isOther: (key: string, value: string) => boolean = () => false): boolean {
-  return [...candidate.matchAll(/(?:^|[?&;\s])(password|pwd)=("[^"]*"|'[^']*'|[^&;\s"']+)/gi)].some(
+  return [...candidate.matchAll(/(?:^|[?&;\s])(password|pwd)=("[^"]{0,512}"|'[^']{0,512}'|[^&;\s"']+)/gi)].some(
     ([, key, value]) => !isOther(key!, unquoted(value!)) && !isPlaceholder(value!)
   )
 }
@@ -519,20 +539,27 @@ const SAS_SIGNATURE = /(?<=^|[?&=\s"'])sig=(?<value>[A-Za-z0-9%+/=]{20,})/dg
 function credentialValues(text: string): Span[] {
   const headers = authorizationHeaders(text)
   if (!text.includes("=")) return headers
-  const passwords = spansOf(text, DB_PASSWORD, "value").flatMap((span) => realValue(text, span.match.groups!.key!, span) ?? [])
-  return [...headers, ...passwords, ...assignedCredentials(text), ...spansOf(text, SAS_SIGNATURE, "value")]
+  const passwords = spansOf(text, DB_PASSWORD, (span, match) => realValue(text, match.groups!.key!, span))
+  return [...headers, ...passwords, ...assignedCredentials(text), ...spansOf(text, SAS_SIGNATURE)]
 }
 
 function assignedCredentials(text: string): Span[] {
-  const values: Span[] = []
-  for (const { end, match } of spansOf(text, ASSIGNMENT)) {
+  return valuesAfter(text, ASSIGNMENT, (key, start, separator) =>
+    isCredentialKey(key, isEnvPassword(key)) ? assignedValue(text, key, separator, start) : null
+  )
+}
+
+/** The values that `read` gives, each from its key and where it starts. `keys` matches a key with its separator. */
+function valuesAfter(text: string, keys: RegExp, read: (key: string, start: number, separator: string) => Span | null): Span[] {
+  let covered = 0
+  return spansOf(text, keys, ({ end }, match) => {
     const { key, separator } = match.groups!
     // A key inside the last value is already covered by it.
-    if (end <= (values.at(-1)?.end ?? 0) || !isCredentialKey(key!, isEnvPassword(key!))) continue
-    const value = assignedValue(text, key!, separator!, end)
-    if (value) values.push(value)
-  }
-  return values
+    if (end <= covered || !CREDENTIAL_KEY_WORD.test(key!)) return null
+    const value = read(key!, end, separator!)
+    if (value) covered = value.end
+    return value
+  })
 }
 
 /** The real value that starts at `start`, or null for a placeholder, or for code when spaces stand around the `=`. */
@@ -561,28 +588,34 @@ function pastSeparators(text: string, end: number): number {
 
 /** Source code that cannot hold the credential: a call or a member, with no digits or literals. */
 function isCodeExpression(value: string): boolean {
+  if (isLong(value)) return false
   const name = "[A-Za-z_]+(?:\\.[A-Za-z_]+)*"
   if (value === "await" || new RegExp(`^${name}\\((?:${name}(?:,[ \\t]*${name})*)?\\)$`).test(value)) return true
   return /^[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)+$/.test(value) && isCredentialKey(value.slice(value.lastIndexOf(".") + 1), false)
 }
 
-/** The value is only looked at, so that one value can hold the next key: `note: 'tis api_key: …`. */
-const LOOSE_PAIR = new RegExp(
-  String.raw`${KEY_START}(?<key>[A-Za-z_][\w.-]{0,127})\\?["']?[ \t]{0,8}(?::=|=>|[:=])[ \t]{0,8}` +
-    String.raw`(?=\\?(?<quote>["'])(?<quoted>(?:(?!\k<quote>)[^\\\r\n]){6,1024}(?=\k<quote>)|[^"'\\\r\n]{6,1024})|(?<bare>[^\s,;&"'\x60{}()[\]\\]{6,1024}))`,
-  "dg"
+const LOOSE_KEY = new RegExp(
+  String.raw`${KEY_START}(?<key>[A-Za-z_][\w.-]{0,127})\\?["']?(?<separator>[ \t]{0,8}(?::=|=>|[:=])[ \t]{0,8})`,
+  "g"
 )
+/** Matched apart from its key, as ASSIGNED is: `note: 'tis api_key: …`. */
+const LOOSE_VALUE =
+  /\\?(?<quote>["'])(?<quoted>(?:(?!\k<quote>)[^\\\r\n]){6,1024}(?=\k<quote>)|[^"'\\\r\n]{6,1024})|(?<bare>[^\s,;&"'`{}()[\]\\]{6,1024})/y
 
 /**
  * rocky's own: `api_key: …` in YAML, `"apiKey": "…"` in JSON that sits inside a
  * text, and a plain `password=…`. The value must hold a digit, which keeps code out.
  */
 function looseCredentials(text: string): Span[] {
-  const found = (group: string) =>
-    spansOf(text, LOOSE_PAIR, group).filter(({ match }) => isLooseCredential(match.groups!.key!, match.groups![group]!))
-  // Only after `=`, where the next pair has one too and so ends the value.
-  const bare = found("bare").map(({ start, end }) => ({ start, end: text[start - 1] === "=" ? pastSeparators(text, end) : end }))
-  return [...found("quoted"), ...bare]
+  return valuesAfter(text, LOOSE_KEY, (key, at, separator) => {
+    LOOSE_VALUE.lastIndex = at
+    const match = LOOSE_VALUE.exec(text)
+    const value = match?.groups!.quoted ?? match?.groups!.bare
+    if (value === undefined || !isLooseCredential(key, value)) return null
+    const end = LOOSE_VALUE.lastIndex
+    // Only after `=`, where the next pair has one too and so ends the value.
+    return { start: end - value.length, end: match!.groups!.bare && separator.endsWith("=") ? pastSeparators(text, end) : end }
+  })
 }
 
 function isLooseCredential(key: string, value: string): boolean {
@@ -594,9 +627,9 @@ const SHELL_STDIN =
   /\bprintf\s{1,8}(?:(?:%[A-Za-z]|'%-?[0-9.]{0,8}[A-Za-z](?:\\n)?'|"%-?[0-9.]{0,8}[A-Za-z](?:\\n)?")\s{1,8})?(?<value>"[^"\r\n]{1,512}"|'[^'\r\n]{1,512}'|[^\s|&;]{1,512})\s{0,8}\|\s{0,8}[^&;\r\n]{0,300}\bsecrets?\s{1,8}(?:put|set|add|create)\s{1,8}(?<key>[A-Za-z_][\w.-]*)\b/dgi
 
 function shellStdinSecrets(text: string): Span[] {
-  return spansOf(text, SHELL_STDIN, "value").flatMap((span) => {
-    const key = span.match.groups!.key!
-    return isPlainIdKey(key) ? [] : (realValue(text, key, span) ?? [])
+  return spansOf(text, SHELL_STDIN, (span, match) => {
+    const key = match.groups!.key!
+    return isPlainIdKey(key) ? null : realValue(text, key, span)
   })
 }
 
@@ -616,9 +649,10 @@ const AUTH_SCHEME = /^(?:bearer|token|basic|bot|key|apikey|api-key|ssws)$/i
  * hold a digit, and end the header's value unless its scheme is a known one.
  */
 function authorizationHeaders(text: string): Span[] {
-  return spansOf(text, AUTHORIZATION, "value").filter(({ end, match }) => {
+  return spansOf(text, AUTHORIZATION, (span, match) => {
     const { scheme, value } = match.groups!
-    if (!/\d/.test(value!) || isPlaceholder(value!)) return false
-    return AUTH_SCHEME.test(scheme ?? "") || /^[ \t]*(?:$|[\r\n"'`\\])/.test(text.slice(end, end + 80))
+    if (!/\d/.test(value!) || isPlaceholder(value!)) return null
+    const isCredential = AUTH_SCHEME.test(scheme ?? "") || /^[ \t]*(?:$|[\r\n"'`\\])/.test(text.slice(span.end, span.end + 80))
+    return isCredential ? span : null
   })
 }

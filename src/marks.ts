@@ -30,11 +30,13 @@ export function findMarks(detect: Detector, lines: string[], skip: number): Mark
 
 /** The Sensitive marks `detect` gives a JSON file written over several lines. JSON keeps each string on one of them. */
 export function findFileMarks(detect: Detector, json: string): Mark[] {
-  const bytes = Buffer.from(json)
+  const lengths = json.split("\n").map((line) => Buffer.byteLength(line) + 1)
+  let line = 0
+  let lineStart = 0
+  // The marks come in the order of the file.
   return jsonMarks(detect, json).map(({ start, end, ...mark }) => {
-    const before = bytes.subarray(0, start)
-    const lineStart = before.lastIndexOf("\n") + 1
-    return { line: before.toString("latin1").split("\n").length, start: start - lineStart, end: end - lineStart, ...mark }
+    while (start >= lineStart + lengths[line]!) lineStart += lengths[line++]!
+    return { line: line + 1, start: start - lineStart, end: end - lineStart, ...mark }
   })
 }
 
@@ -42,12 +44,34 @@ export function findFileMarks(detect: Detector, json: string): Mark[] {
 export function detector(clients: string[], handMarks: HandMark[]): Detector {
   const findClients = clientFinder(clients)
   const findByHand = handDetector(handMarks)
-  return (text) => {
+  const findOwn = (text: Text) => {
     const secrets = findSecrets(text.value, text.key, () => isInCredentials(text.in))
     // A connection string's `password@host` reads as an email, and the secret already covers it.
-    const personal = findPersonal(text.value).filter((found) => !secrets.some(({ start, end }) => start <= found.start && found.end <= end))
-    return [...as("secret", secrets), ...as("personal", personal), ...as("client", findClients(text.value)), ...findByHand(text)]
+    return [...as("secret", secrets), ...as("personal", outside(secrets, findPersonal(text.value)))]
   }
+  return (text) => [
+    ...orWhole(text, () => findOwn(text)),
+    ...orWhole(text, () => as("client", findClients(text.value))),
+    ...findByHand(text),
+  ]
+}
+
+/** What `find` gives. A text it fails on is a secret, whole, and costs no other mark. */
+function orWhole(text: Text, find: () => Sensitive[]): Sensitive[] {
+  try {
+    return find()
+  } catch {
+    return [{ start: 0, end: text.value.length, kind: "secret", by: "unscanned" }]
+  }
+}
+
+/** The spans of `found` that no span of `covers` holds whole. Both are in order, and neither overlaps itself. */
+function outside(covers: Found[], found: Found[]): Found[] {
+  let i = 0
+  return found.filter(({ start, end }) => {
+    while (i < covers.length && covers[i]!.end < end) i++
+    return i === covers.length || covers[i]!.start > start
+  })
 }
 
 /** Finds every place of the texts marked by hand, also where a text holds them as escaped JSON. */
@@ -72,7 +96,7 @@ function places(text: string, part: string): Found[] {
 /** The marks in a line, or in any JSON. Each text is scanned as it reads, then marked where the line writes it. */
 function jsonMarks(detect: Detector, line: string): Sensitive[] {
   const marks = textsIn(line).flatMap((text) => {
-    const found = scanned(detect, text).sort((a, b) => a.start - b.start)
+    const found = detect(text).sort((a, b) => a.start - b.start)
     if (found.length === 0) return []
     const place = placesInLine(text)
     return found.map((mark) => ({ ...mark, start: place(mark.start), end: place(mark.end) }))
@@ -80,15 +104,6 @@ function jsonMarks(detect: Detector, line: string): Sensitive[] {
   if (marks.length === 0 || Buffer.byteLength(line) === line.length) return marks
   const bytes = byteOffsets(line)
   return marks.map((mark) => ({ ...mark, start: bytes[mark.start]!, end: bytes[mark.end]! }))
-}
-
-/** What `detect` finds. A text it fails on is a secret, whole, and costs the other texts nothing. */
-function scanned(detect: Detector, text: Text): Sensitive[] {
-  try {
-    return detect(text)
-  } catch {
-    return [{ start: 0, end: text.value.length, kind: "secret", by: "unscanned" }]
-  }
 }
 
 const as = (kind: Kind, found: Found[]): Sensitive[] => found.map(({ start, end, by }) => ({ start, end, kind, by }))
@@ -120,7 +135,7 @@ function clientFinder(clients: string[]): (text: string) => Found[] {
   if (names.length === 0) return () => []
   // The letter of a JSON escape left in the text, as in `\nAdrian`, does not continue a word.
   const pattern = new RegExp(`(?:(?<=\\\\[bfnrt])|(?<![\\p{L}\\p{N}]))(?:${names.join("|")})(?![\\p{L}\\p{N}])`, "giu")
-  return (text) => spansOf(text, pattern).map(({ start, end }) => ({ start, end, by: "client-rule" }))
+  return (text) => spansOf(text, pattern).map((span) => ({ ...span, by: "client-rule" }))
 }
 
 /** For each place in a line, the bytes before it. */

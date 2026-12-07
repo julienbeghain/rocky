@@ -150,6 +150,8 @@ describe("a line", () => {
     ["backslashes", "\\".repeat(1_000_000)],
     ["token heads", "eyJ".repeat(330_000)],
     ["quotes", `x${"'".repeat(1_000_000)}x`],
+    ["open braces in a connection string", `server=a;user id=b;${"pwd={;".repeat(170_000)}`],
+    ["emails beside passwords", "a@b.co password=a1b2c3 ".repeat(43_000)],
   ])("of 1 MB of %s is scanned in seconds, not hours", (_case, text) => {
     const start = performance.now()
     marksIn({ text, api_key: text })
@@ -163,21 +165,19 @@ describe("a line", () => {
     expect(performance.now() - start).toBeLessThan(5000)
   })
 
+  it.each([
+    ["longer than any name", "n k".repeat(80_000)],
+    ["that repeats a credential's name", "api_key_".repeat(30_000)],
+    ["as long as a name can be", "api_key_".repeat(32)],
+  ])("with 100,000 values under a key %s is scanned in seconds, not hours", (_case, key) => {
+    const start = performance.now()
+    expect(marksIn({ [key]: Array(100_000).fill(1), to: "grace@hailmary.org" }).at(-1)).toBe("personal: grace@hailmary.org")
+    expect(performance.now() - start).toBeLessThan(5000)
+  })
+
   it("nested 100,000 deep is scanned", () => {
     const depth = 100_000
     expect(marksIn(`${'{"api":'.repeat(depth)}"grace@hailmary.org"${"}".repeat(depth)}`)).toEqual(["personal: grace@hailmary.org"])
-  })
-
-  it("that a detector cannot scan is marked whole, and the others as usual", () => {
-    const detect = detector([], [])
-    const failsOn = (bad: string) => (text: Parameters<typeof detect>[0]) => {
-      if (text.value === bad) throw new RangeError("Maximum call stack size exceeded")
-      return detect(text)
-    }
-    expect(findMarks(failsOn("bad"), ['{"é":"bad"}', '"grace@hailmary.org"'], 0)).toEqual([
-      { line: 1, start: 7, end: 10, kind: "secret", by: "unscanned" },
-      { line: 2, start: 1, end: 19, kind: "personal", by: "email" },
-    ])
   })
 })
 
@@ -201,4 +201,19 @@ describe("a very long text", () => {
     const marks = findMarks(detector([], []), [line], 0).map(({ start, end, kind }) => [kind, end - start])
     expect(marks).toEqual([...(head ? [] : [["secret", base64.length]]), ["personal", 18]])
   })
+
+  it("that the secret passes cannot read is a secret, whole, and keeps its other marks", () => {
+    const line = JSON.stringify({ é: `Blip-A for Tau Ceti. Authorization: Bearer ${"Ab1/cdE+".repeat(1_500_000)}`, to: "grace@hailmary.org" })
+    const end = Buffer.byteLength(line) - '","to":"grace@hailmary.org"}'.length
+    expect(findMarks(detector(["Tau Ceti"], [{ kind: "client", text: "Blip-A" }]), [line], 0)).toEqual([
+      { line: 1, start: 7, end, kind: "secret", by: "unscanned" },
+      { line: 1, start: 7, end: 13, kind: "client", by: "hand" },
+      { line: 1, start: 18, end: 26, kind: "client", by: "client-rule" },
+      { line: 1, start: end + 8, end: end + 26, kind: "personal", by: "email" },
+    ])
+  })
+
+  it("of 12 MB of assignments fits in memory", () => {
+    expect(inText(`${"x=".repeat(6_000_000)} grace@hailmary.org`)).toEqual(["personal: grace@hailmary.org"])
+  }, 30_000)
 })

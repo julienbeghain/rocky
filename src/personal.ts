@@ -31,7 +31,7 @@ import { type Found, merged, spansOf } from "./secrets.ts"
 
 const PERSONAL: [by: string, pattern: RegExp][] = [
   // Not a size in an image's name: logo@2x.png.
-  ["email", /\b[\w.%+-]{1,64}@(?!\dx\.)[a-zA-Z0-9.-]{1,255}\.[a-zA-Z]{2,}\b/g],
+  ["email", /\b[\w.%+-]{1,64}@(?!\dx\.)[a-zA-Z0-9.-]{1,255}\.[a-zA-Z]{2,63}\b/g],
   // International, with separators or none. In a diff, +2026-11-06 is a date: a country code has at most 3 digits.
   ["phone", /(?<![\w/+.-])\+(?:\d{9,15}|\d{4,6} \d{3} ?\d{3}|\d{1,3}(?:[ -]|[ -]?\(\d{1,4}\)[ -]?)\d{1,5}(?:[ -]\d{2,8}){1,5})(?![\w/]|[.-]\d)/g],
   // North American, and UK national.
@@ -49,6 +49,6 @@ const MACHINE_EMAIL = /^(?:no-?reply|actions|git)@|@(?:users\.)?noreply\.github\
 
 /** The personal data in `text`, as spans that do not overlap. */
 export function findPersonal(text: string): Found[] {
-  const found = PERSONAL.flatMap(([by, pattern]) => spansOf(text, pattern).map(({ start, end }) => ({ start, end, by })))
+  const found = PERSONAL.flatMap(([by, pattern]) => spansOf(text, pattern).map((span) => ({ ...span, by })))
   return merged(found.filter(({ start, end, by }) => by !== "email" || !MACHINE_EMAIL.test(text.slice(start, end))))
 }
