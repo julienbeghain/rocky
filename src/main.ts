@@ -1,0 +1,90 @@
+import { realpathSync } from "node:fs"
+
+import { addHooks, missingHooks, type SettingsEntry, settingsEntries } from "./claude-code.ts"
+import { hook } from "./hook.ts"
+import { voice } from "./voice.ts"
+
+type Io = {
+  stdin: AsyncIterable<string | Uint8Array>
+  env: Record<string, string | undefined>
+  cwd: string
+}
+
+type Result = { output: string; code: number }
+
+/** rocky's one entry: every command a user or agent runs enters here. */
+export async function main(argv: string[], io: Io): Promise<Result> {
+  const [command, event] = argv
+  switch (command) {
+    case "hook":
+      await hook(event, io.stdin, io.env.HOME)
+      return { output: "", code: 0 }
+    case "install":
+      return install(io.env)
+    case "doctor":
+      return doctor(io.env)
+    default:
+      return { output: voice.usage(command), code: 1 }
+  }
+}
+
+/** Adds rocky's hooks to every user-level Claude Code settings file in use. */
+function install(env: Io["env"]): Result {
+  const { entries, shown } = userSettings(env)
+  if (entries.length === 0) return { output: voice.noConfigFolder(), code: 1 }
+  let code = 0
+  const lines = entries.map((entry) => {
+    switch (entry.kind) {
+      case "file":
+        switch (addHooks(entry.file)) {
+          case "added":
+            return voice.hooksAdded(shown(entry.file))
+          case "unchanged":
+            return voice.hooksAlreadyThere(shown(entry.file))
+          case "unreadable":
+            code = 1
+            return voice.unreadableSettings(shown(entry.file))
+        }
+      case "link":
+        return voice.handledThroughTarget(shown(entry.link), shown(entry.file))
+      case "broken":
+        code = 1
+        return voice.brokenLink(shown(entry.link), shown(entry.target))
+    }
+  })
+  return { output: lines.join("\n"), code }
+}
+
+/** Says whether the install is whole, and names each problem with its fix. */
+function doctor(env: Io["env"]): Result {
+  const { entries, shown } = userSettings(env)
+  if (entries.length === 0) return { output: voice.noConfigFolder(), code: 1 }
+  const problems = entries.flatMap((entry) => {
+    switch (entry.kind) {
+      case "file": {
+        const missing = missingHooks(entry.file)
+        if (missing === null) return [voice.unreadableSettings(shown(entry.file))]
+        return missing.map((event) => voice.missingHook(shown(entry.file), event))
+      }
+      case "link":
+        return []
+      case "broken":
+        return [voice.brokenLink(shown(entry.link), shown(entry.target))]
+    }
+  })
+  if (problems.length > 0) return { output: problems.join("\n"), code: 1 }
+  const files = entries.flatMap((entry) => (entry.kind === "file" ? [entry.file] : []))
+  const links = (file: string) => entries.flatMap((entry) => (entry.kind === "link" && entry.file === file ? [shown(entry.link)] : []))
+  return { output: voice.wholeInstall(files.map((file) => ({ file: shown(file), links: links(file) }))), code: 0 }
+}
+
+/** The user's Claude Code settings files, and a way to show a path with HOME as `~`. */
+function userSettings(env: Io["env"]): { entries: SettingsEntry[]; shown: (path: string) => string } {
+  if (!env.HOME) return { entries: [], shown: (path) => path }
+  const home = realpathSync(env.HOME)
+  const shown = (path: string) => {
+    const prefix = [home, env.HOME].find((dir) => path.startsWith(`${dir}/`))
+    return prefix ? `~${path.slice(prefix.length)}` : path
+  }
+  return { entries: settingsEntries(home, env.CLAUDE_CONFIG_DIR), shown }
+}

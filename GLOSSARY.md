@@ -47,3 +47,7 @@ _Avoid_: Summary, journey
 **Anchor**:
 A **Snapshot**'s place in a **Repo**'s history: the commit it was taken on, its branch, and the last commit that branch shares with the default branch.
 _Avoid_: Empty commit, marker commit
+
+**Config folder**:
+A user-level Claude Code folder whose `settings.json` holds rocky's hooks: `~/.claude`, the folder `CLAUDE_CONFIG_DIR` names, or a `~/.claude-*` folder with its own settings. A **Repo**'s `.claude/` folder is never one.
+_Avoid_: Profile, Claude home
