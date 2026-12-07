@@ -40,7 +40,9 @@ export function fixtureSession(home: string, folders: Record<"repo" | "subagent"
  */
 export function transcript(home: string, cwd: string, id: string = randomUUID()) {
   const path = join(home, ".claude/projects", cwd.replaceAll(/[^A-Za-z0-9]/g, "-"), `${id}.jsonl`)
-  const main = lines(path, cwd, id, false)
+  // One clock for the main Transcript and its Subagent runs, so their lines are in the order the test wrote them.
+  const clock = { second: 0 }
+  const main = lines(path, cwd, id, false, clock)
   return {
     id,
     cwd,
@@ -51,16 +53,15 @@ export function transcript(home: string, cwd: string, id: string = randomUUID())
         status: "completed",
         agentId,
       })
-      return lines(join(dirname(path), id, "subagents", `agent-${agentId}.jsonl`), cwd, id, true)
+      return lines(join(dirname(path), id, "subagents", `agent-${agentId}.jsonl`), cwd, id, true, clock)
     },
   }
 }
 
-function lines(path: string, cwd: string, sessionId: string, isSidechain: boolean) {
-  let second = 0
+function lines(path: string, cwd: string, sessionId: string, isSidechain: boolean, clock: { second: number }) {
   const add = (line: Record<string, unknown>) => {
     mkdirSync(dirname(path), { recursive: true })
-    const timestamp = new Date(Date.UTC(2026, 11, 7, 12, 0, second++)).toISOString()
+    const timestamp = new Date(Date.UTC(2026, 11, 7, 12, 0, clock.second++)).toISOString()
     const common = { parentUuid: null, isSidechain, userType: "external", cwd, sessionId, version: "2.1.0", gitBranch: "main" }
     appendFileSync(path, `${JSON.stringify({ ...common, ...line, uuid: randomUUID(), timestamp })}\n`)
   }
