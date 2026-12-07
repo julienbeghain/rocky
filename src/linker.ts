@@ -17,20 +17,27 @@ const WORD = String.raw`"[^"]*"|'[^']*'|(?:\\.|[^\s;&|()\\])+`
 const GIT_OPTIONS = String.raw`(?:\s+-C\s+(?<folder>${WORD})|\s+-c\s+(?:${WORD})|\s+--?[\w-]+(?:=(?:${WORD}))?)*`
 const CD_OR_COMMIT = new RegExp(String.raw`(?:^|[\s;&|(])(?:cd\s+(?<cd>${WORD})|git${GIT_OPTIONS}\s+commit(?![\w-]))`, "g")
 
-/** The commit run a tool call made, or null when it ran no `git commit`. `home` is what `~` stands for. */
-export function commitRun({ at, ended, bash }: ToolCall, home: string): CommitRun | null {
-  if (!bash || !at || !ended) return null
-  let folder: string | null = bash.cwd
-  const folders: (string | null)[] = []
-  for (const { groups } of bash.command.matchAll(CD_OR_COMMIT)) {
-    if (groups?.cd) folder = goTo(folder, groups.cd, home)
-    else folders.push(groups?.folder ? goTo(folder, groups.folder, home) : folder)
-  }
+/** The commit run a tool call made, or null when it ran no `git commit`. `home` is what `~` stands for. A background call still at work ran until `now`. */
+export function commitRun({ at, ended, bash }: ToolCall, home: string, now: string): CommitRun | null {
+  const to = ended ?? (bash?.background ? now : null)
+  if (!bash || !at || !to) return null
+  const { cwd } = bash
+  const folders = commitFolders(bash.command, cwd, home)
   if (folders.length === 0) return null
   // Such as `[main 1a2b3c4] Say goodbye`, or `[main (root-commit) 1a2b3c4] Say hello`.
   const shas = [...bash.output.matchAll(/^\[[^\]\n]* ([0-9a-f]{4,64})\] /gm)].map((match) => match[1]!)
-  const { cwd } = bash
-  return { from: at, to: ended, folders: folders.map((known) => known ?? cwd), anywhere: folders.includes(null), shas, quiet: shas.length < folders.length }
+  return { from: at, to, folders: folders.map((known) => known ?? cwd), anywhere: folders.includes(null), shas, quiet: shas.length < folders.length }
+}
+
+/** The folder of each `git commit` in a command that starts in `cwd`, or null when only the shell knows it. */
+function commitFolders(command: string, cwd: string, home: string): (string | null)[] {
+  let folder: string | null = cwd
+  const folders: (string | null)[] = []
+  for (const { groups } of command.matchAll(CD_OR_COMMIT)) {
+    if (groups?.cd) folder = goTo(folder, groups.cd, home)
+    else folders.push(groups?.folder ? goTo(folder, groups.folder, home) : folder)
+  }
+  return folders
 }
 
 /** The folder a shell word leads to from `folder`, or null when only the shell knows, as with a variable. */

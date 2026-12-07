@@ -4,6 +4,7 @@ import { gunzipSync } from "node:zlib"
 
 import { describe, expect, it } from "vitest"
 
+import { tick } from "./testing/clock.ts"
 import { everythingIn, gitOn, hookFor, sandbox, storeOf } from "./testing/harness.ts"
 import { transcript } from "./testing/transcript.ts"
 
@@ -113,6 +114,62 @@ describe("a commit the agent makes", () => {
     await hookFor(box, agent)
 
     expect(await show(head())).toContain(`Session ${agent.id}`)
+  })
+
+  describe.each([
+    ["in a background Bash call", false, false],
+    ["in a Bash call moved to the background", false, true],
+    ["in a Subagent run's background Bash call", true, false],
+    ["in a Subagent run's Bash call moved to the background", true, true],
+  ])("%s", (_case, inSubagent, moved) => {
+    /** A Session whose background call made a commit, with the notice that the call is over still to come. */
+    async function committing() {
+      const world = await watched()
+      const agent = world.session()
+      agent.prompt("Make it say goodbye.")
+      const notify = (inSubagent ? agent.agent("a1") : agent).background("echo goodbye > README.md && git commit -qam 'Say goodbye'", moved)
+      return { ...world, agent, notify }
+    }
+
+    it("links to its Session once the call completed, and later ones do not", async () => {
+      const { box, dir, git, clock, agent, notify, show, head } = await committing()
+      const made = head()
+      notify(inSubagent ? "given" : "queued")
+      git(dir, "commit", "--allow-empty", "-m", "From a terminal")
+      notify("given")
+      agent.say("Done.")
+
+      await hookFor(box, agent, "stop", tick(clock))
+
+      expect(await show(made)).toContain(`Session ${agent.id}`)
+      expect(await show(head())).toMatch(/^No session behind commit/)
+    })
+
+    it("links to its Session while the call is still running", async () => {
+      const { box, dir, git, clock, agent, notify, show, head } = await committing()
+      const made = head()
+      notify("given", "")
+      git(dir, "commit", "--allow-empty", "-m", "The second one the call makes")
+      agent.say("It is at work.")
+
+      await hookFor(box, agent, "stop", tick(clock))
+
+      expect(await show(made)).toContain(`Session ${agent.id}`)
+      expect(await show(head())).toContain(`Session ${agent.id}`)
+    })
+  })
+
+  it("is not the one the owner makes after the agent's background call was refused", async () => {
+    const { box, dir, git, clock, session, edit, show, head } = await watched()
+    const agent = session()
+    agent.prompt("Write the notes.")
+    edit(agent, join(dir, "NOTES.md"), "notes\n")
+    agent.call("Bash", { command: "git commit -qam notes", run_in_background: true }, "The user doesn't want to proceed.", {}, { is_error: true })
+    git(dir, "commit", "--allow-empty", "-m", "From a terminal")
+
+    await hookFor(box, agent, "stop", tick(clock))
+
+    expect(await show(head())).toMatch(/^No session behind commit/)
   })
 
   it("records no Session that tried and made none, or only looked at one", async () => {

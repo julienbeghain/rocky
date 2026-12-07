@@ -49,7 +49,7 @@ export function handle(event: SessionStart | SessionEvent | RecordRequest, home:
   const files = transcriptFiles(event)
   const session = readSession(files)
   const opening = openingOf(session)
-  const changes = sessionChanges(session.turns.flatMap((turn) => turn.calls), home)
+  const changes = sessionChanges(session.turns.flatMap((turn) => turn.calls), home, now)
   const seen =
     "repo" in event
       ? [{ repo: findRepos([event.repo.folder, ...foldersOf(changes)])[0]!, recorded: true }]
@@ -104,9 +104,9 @@ function newId(): string {
 /** What a Session did that can change a Repo, the latest first: the folders it edited files in, and its `git commit` runs. */
 type Changes = { edited: string[]; runs: CommitRun[] }
 
-function sessionChanges(calls: ToolCall[], home: string): Changes {
+function sessionChanges(calls: ToolCall[], home: string, now: string): Changes {
   const latest = calls.sort((a, b) => (b.at ?? "").localeCompare(a.at ?? ""))
-  return { edited: latest.flatMap((call) => (call.file ? dirname(call.file) : [])), runs: latest.flatMap((call) => commitRun(call, home) ?? []) }
+  return { edited: latest.flatMap((call) => (call.file ? dirname(call.file) : [])), runs: latest.flatMap((call) => commitRun(call, home, now) ?? []) }
 }
 
 function foldersOf({ edited, runs }: Changes): string[] {

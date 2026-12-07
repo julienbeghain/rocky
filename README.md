@@ -80,12 +80,12 @@ rocky petrova [<repo folder>]   # the same
 
 rocky links each commit to the sessions behind it, with no git hook, trailer, note or ref. At each turn end and session start in a repo (and before compaction, at session end, and when a session is recorded on request), it reads the reflog of `HEAD` in each worktree of each clone it knows, and looks at the commits made since the last time. So a commit you make from a terminal is linked at the next turn end of an open session, or at the next session start. A commit links to:
 
-- the session that ran `git commit`, itself or through a subagent run. rocky knows the commit by the SHA git printed. After a quiet commit, it goes by the time and the worktree, or by the time alone when the command names its folder with a variable;
-- each recorded session with uncommitted edits, in that worktree, to the files the commit changed. An edit is uncommitted until the first commit after it that changes its file. It is uncommitted again when `git reset` undoes that commit and the next one makes the same change: it adds one of the same lines, or leaves the file the same.
+- the session that ran `git commit`, itself or through a subagent run. rocky knows the commit by the SHA git printed. After a quiet commit, or one made in a background call, it goes by the time and the worktree, or by the time alone when the command names its folder with a variable. A background call lasts until Claude Code says it is over;
+- each recorded session with uncommitted edits, in that worktree, to the files the commit changed. An edit is uncommitted until the first commit after it that changes its file. It is uncommitted again when `git reset` takes that commit off the branch, and the new commit puts back some of what the reset took out of the file: one of the lines, or the whole content.
 
 Each session linked gets a Snapshot at the commit. After `git commit --amend` or a rebase, the new commit has the links of the old one, and those sessions get no second Snapshot. The old commit keeps its links too. A fixup or a squash puts the links of both commits on the one they become.
 
-Three cases are not covered. A quiet commit in another repo that only a variable names is not linked. A worktree takes its reflog with it when it is removed, so a commit made in one that is gone before the next turn end is not linked. And amending or rebasing the repo's first commit makes a new repo for rocky, as a store is named by that commit.
+Four cases are not covered. A commit that a script makes is linked only by the edits it holds, when the command the agent ran does not say `git commit`; changes made through Bash are not edits. A quiet commit in another repo that only a variable names is not linked. A worktree takes its reflog with it when it is removed, so a commit made in one that is gone before the next turn end is not linked. And amending or rebasing the repo's first commit makes a new repo for rocky, as a store is named by that commit.
 
 ```sh
 rocky show <sha> [<repo folder>]   # the sessions behind a commit, with all their Snapshots and Notes

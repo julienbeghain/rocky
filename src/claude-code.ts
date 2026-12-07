@@ -257,13 +257,13 @@ function completeLines(file: string): Buffer {
 
 /**
  * A tool the agent called in a Turn: when it called it (`at`), when the result
- * came back (`ended`), the file it edited, if it edited one, and what it ran, if
- * it ran Bash.
+ * came back, or the notice that a background call is over (`ended`), the file it
+ * edited, if it edited one, and what it ran, if it ran Bash.
  */
 export type ToolCall = { id: string; at: string | null; ended: string | null; tool: string; file: string | null; bash: BashRun | null }
 
-/** A Bash call's command, the folder it started in, and what it printed. */
-type BashRun = { command: string; cwd: string; output: string }
+/** A Bash call's command, the folder it started in, what it printed, and whether it runs in the `background`, where its result comes before its end. */
+type BashRun = { command: string; cwd: string; output: string; background: boolean }
 
 /**
  * One prompt and the agent's work until it stops, with the text it wrote (`said`)
@@ -323,12 +323,14 @@ function titleOf(entries: Record<string, unknown>[]): string | null {
 }
 
 /** Calls waiting for their result, by tool call id, with the file that an Edit or Write call names. */
-type Waiting = Map<string, { call: ToolCall; file: string | null }>
+type Waiting = Map<string, WaitingCall>
+type WaitingCall = { call: ToolCall; file: string | null }
 
 const EDIT_TOOLS = new Set(["Edit", "Write"])
 
 /** Adds what one Transcript line holds: a prompt that starts a Turn, the agent's text, tool calls, or tool results. */
 function readEntry(entry: Record<string, unknown>, run: string | null, turns: Turn[], waiting: Waiting): void {
+  endBackground(entry, waiting)
   const content = isObject(entry.message) ? entry.message.content : undefined
   if (entry.type === "user" && isPrompt(entry, content)) {
     turns.push({ run, turn: (turns.at(-1)?.turn ?? 0) + 1, at: timestamp(entry), prompt: texts(content).join("\n"), said: [], calls: [] })
@@ -347,9 +349,9 @@ function addWork(entry: Record<string, unknown>, content: unknown, turn: () => T
 
 /** Adds a tool call to its Turn. It then waits for its result. */
 function addCall(block: ToolUse, turn: Turn, entry: Record<string, unknown>, waiting: Waiting): void {
-  const { file_path: file, command } = isObject(block.input) ? block.input : {}
+  const { file_path: file, command, run_in_background: background } = isObject(block.input) ? block.input : {}
   const cwd = cwdOf(entry)
-  const bash = block.name === "Bash" && typeof command === "string" ? { command, cwd, output: "" } : null
+  const bash = block.name === "Bash" && typeof command === "string" ? { command, cwd, output: "", background: background === true } : null
   const call: ToolCall = { id: block.id, at: timestamp(entry), ended: null, tool: block.name, file: null, bash }
   turn.calls.push(call)
   waiting.set(call.id, { call, file: EDIT_TOOLS.has(call.tool) && typeof file === "string" ? resolve(cwd, file) : null })
@@ -388,20 +390,50 @@ function toolUses(content: unknown): ToolUse[] {
   )
 }
 
-/**
- * Ends each call whose result came back: an Edit or Write call without an error
- * gets its file, and a Bash call what it printed, even when it failed.
- */
+/** Ends each call whose result came back. */
 function addResults(content: unknown, entry: Record<string, unknown>, waiting: Waiting): void {
   if (!Array.isArray(content)) return
   for (const block of content.filter(isObject)) {
     const waited = typeof block.tool_use_id === "string" ? waiting.get(block.tool_use_id) : undefined
-    if (!waited || block.type !== "tool_result") continue
-    const { call, file } = waited
-    call.ended = timestamp(entry)
-    if (block.is_error !== true) call.file = file
-    if (call.bash) call.bash.output = texts(block.content).join("\n")
+    if (waited && block.type === "tool_result") addResult(waited, block, entry)
   }
+}
+
+/**
+ * Ends a call with its result: an Edit or Write call without an error gets its
+ * file, and a Bash call what it printed, even when it failed. A background call
+ * goes on after its result, unless it failed.
+ */
+function addResult({ call, file }: WaitingCall, block: Record<string, unknown>, entry: Record<string, unknown>): void {
+  const { bash } = call
+  const failed = block.is_error === true
+  if (!failed) call.file = file
+  if (bash) {
+    bash.output = texts(block.content).join("\n")
+    bash.background = !failed && (bash.background || wasMoved(bash.output, entry))
+  }
+  if (!bash?.background) call.ended = timestamp(entry)
+}
+
+/** True for the result of a Bash call that went on in the background, such as at its timeout. A Subagent run's lines say so only in words. */
+function wasMoved(output: string, { toolUseResult }: Record<string, unknown>): boolean {
+  return (isObject(toolUseResult) && typeof toolUseResult.backgroundTaskId === "string") || /^Command .* was moved to the background \(ID: /m.test(output)
+}
+
+/** Ends each background call that a line says is over. The notice comes up to twice: queued, then given to the agent. */
+function endBackground(entry: Record<string, unknown>, waiting: Waiting): void {
+  for (const notice of noticesIn(entry)) {
+    const [, id = ""] = /<tool-use-id>(.*?)<\/tool-use-id>/.exec(notice) ?? []
+    const call = waiting.get(id)?.call
+    // One with no status only tells of its progress.
+    if (call?.bash?.background && notice.includes("<status>")) call.ended ??= timestamp(entry)
+  }
+}
+
+/** The notices on background work that a line holds. */
+function noticesIn({ type, content, message, attachment }: Record<string, unknown>): string[] {
+  const said = { "queue-operation": content, user: isObject(message) && message.content, attachment: isObject(attachment) && attachment.prompt }
+  return texts(said[type as keyof typeof said]).flatMap((text) => text.match(/<task-notification>.*?<\/task-notification>/gs) ?? [])
 }
 
 /** A Transcript line as an object, or none when it is empty or not a JSON object. */
