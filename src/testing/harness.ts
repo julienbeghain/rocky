@@ -32,20 +32,28 @@ export function sandbox() {
     return readFileSync(join(home, path), "utf8")
   }
 
-  /** A git repo under HOME with one commit. */
-  function repo(name: string): string {
+  /** A git repo under HOME with one commit (dated `date`, when given), or none when `empty`. */
+  function repo(name: string, { empty = false, date }: { empty?: boolean; date?: string } = {}): string {
     const dir = join(home, name)
     mkdirSync(dir, { recursive: true })
-    const git = (...args: string[]) =>
-      execFileSync("git", ["-c", "user.name=Test", "-c", "user.email=test@example.com", ...args], { cwd: dir })
-    git("init", "--quiet")
+    git(dir, "init", "--quiet")
+    if (empty) return dir
     writeFileSync(join(dir, "README.md"), "hello\n")
-    git("add", "README.md")
-    git("commit", "--quiet", "-m", "first")
+    git(dir, "add", "README.md")
+    git(dir, "commit", "--quiet", "-m", "first", ...(date ? ["--date", date] : []))
     return dir
   }
 
-  return { home, run, write, read, repo }
+  return { home, run, write, read, repo, git }
+}
+
+/** Runs git in `dir` as a test user, and returns its trimmed output. */
+function git(dir: string, ...args: string[]): string {
+  return execFileSync("git", ["-c", "user.name=Test", "-c", "user.email=test@example.com", ...args], {
+    cwd: dir,
+    encoding: "utf8",
+    stdio: ["ignore", "pipe", "ignore"],
+  }).trim()
 }
 
 /** The commands registered for each Claude Code hook event in a settings file. */

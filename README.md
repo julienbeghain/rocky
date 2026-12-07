@@ -21,9 +21,24 @@ A config folder is in use when it is `~/.claude`, the folder `CLAUDE_CONFIG_DIR`
 
 `rocky doctor` says "Fist my bump." when every hook is in place. Otherwise it names each missing hook, broken symlink or unreadable settings file, with its fix, and exits 1.
 
+## Watching
+
+At the first session in a repo, the agent asks you once: "Watch human-hum, question?" Answer it, or from a terminal:
+
+```sh
+rocky watch [<repo folder>]    # "You sleep. I watch. (human-hum)"
+rocky ignore [<repo folder>]   # never asked again
+```
+
+The folder defaults to the current one. With no answer, the question comes again at the next session in that repo. One answer covers every clone and worktree of the repo.
+
+## Store
+
+Each repo's store is `~/.local/share/rocky/blip-a/<root-sha>/`, named by the repo's root commit (the oldest, if it has several), so a re-clone, a worktree or a renamed remote finds the same store. `repo.json` holds the display name (the remote URL's last part, or the folder name), the remote URL and your watch answer. A repo with no commits is stored under `folder-<hash>/`, with its folder in `repo.json`; the next time rocky looks at the repo after its first commit, it moves the store to `<root-sha>/`.
+
 ## Hooks
 
-`rocky hook <event>` reads the hook payload from stdin. It does nothing with it yet. It always exits 0, so it never blocks the agent. Errors go to `~/.local/share/rocky/rocky.log`, without the payload, which can hold secrets.
+`rocky hook <event>` reads the hook payload from stdin. At SessionStart in a repo with no answer, it prints context that tells the agent to ask the watch question; it does nothing else with the payload yet. It always exits 0, so it never blocks the agent. Errors go to `~/.local/share/rocky/rocky.log`, without the payload, which can hold secrets.
 
 ## Develop
 
