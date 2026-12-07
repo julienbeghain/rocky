@@ -1,0 +1,140 @@
+// The detectors as an internal seam, for the shapes that are tedious through the
+// CLI. Every secret is made up, and put together from parts so that no scanner
+// takes this file for a leak.
+import { describe, expect, it } from "vitest"
+
+import { detector, findMarks } from "./marks.ts"
+
+const HEX = "0f1e2d3c4b5a69788796a5b4c3d2e1f0"
+const RANDOM = "q7Zt2LxV9bKf4RmC8wYp1HsD6nGj3TaE5uQ"
+const pem = (name: string) => `-----${name} RSA PRIVATE KEY-----`
+
+/** What the detectors mark in one Transcript line, each as its kind and the bytes it covers. */
+function marksIn(entry: unknown): string[] {
+  const line = typeof entry === "string" ? entry : JSON.stringify(entry)
+  const bytes = Buffer.from(line)
+  return findMarks(detector([], []), [line], 0).map(({ start, end, kind }) => `${kind}: ${bytes.subarray(start, end)}`)
+}
+
+const inText = (text: string) => marksIn({ type: "assistant", message: { content: [{ type: "text", text }] } })
+
+describe("a secret in a text", () => {
+  it.each([
+    ["a random token", `use ${RANDOM} now`, RANDOM],
+    ["base64 with slashes", "key wJ4lrXU/nFEMI7K3MDENG/bPx9RfiCYzEQ8KLs2v", "wJ4lrXU/nFEMI7K3MDENG/bPx9RfiCYzEQ8KLs2v"],
+    ["an AWS access key id", `id ${"AKIA"}Q3EG5XMZ7TBN2VKD.`, `${"AKIA"}Q3EG5XMZ7TBN2VKD`],
+    ["a Supabase secret", `${"sb_secret"}_aaaaaaaaaabbbbbbbbbbcc`, `${"sb_secret"}_aaaaaaaaaabbbbbbbbbbcc`],
+    ["a GitHub token", `${"ghp"}_${"a1".repeat(18)}`, `${"ghp"}_${"a1".repeat(18)}`],
+    ["a Stripe key", `${"sk_live"}_${"a1b2".repeat(6)}`, `${"sk_live"}_${"a1b2".repeat(6)}`],
+    ["a private key", `${pem("BEGIN")}\nMIIabc\n${pem("END")}`, `${pem("BEGIN")}\\nMIIabc\\n${pem("END")}`],
+    ["a URI with a password", "redis://:hunter2@cache:6379/0", "redis://:hunter2@cache:6379/0"],
+    ["a database URI with a slash in its password", "mysql://app:hunt/er2@db/app", "mysql://app:hunt/er2@db/app"],
+    ["a JDBC string", "jdbc:sqlserver://db;user=sa;password=hunter2", "jdbc:sqlserver://db;user=sa;password=hunter2"],
+    ["a keyword DSN", "host=db user=app password=hunter2", "host=db user=app password=hunter2"],
+    ["an ADO.NET string, without the words before it", "Use Server=db;User Id=sa;Password=hunter2", "Server=db;User Id=sa;Password=hunter2"],
+    ["an Oracle login", "sqlplus scott/tiger2@orcl", "scott/tiger2@orcl"],
+    ["an env assignment", "export DB_PASSWORD=hunter2", "hunter2"],
+    ["a quoted env assignment", "GITHUB_CLIENT_SECRET='$uper 2'", "$uper 2"],
+    ["an assignment after an escape left in the text", String.raw`"A=1\napi_key=hunter22"`, 'hunter22\\"'],
+    ["a hex key in YAML", `api_key: ${HEX}`, HEX],
+    ["a hex key in JSON inside the text", `{"apiKey": "${HEX}"}`, HEX],
+    ["a password in lower case", "login?user=app&password=hunter2&debug=1", "hunter2"],
+    ["a Go assignment", `apiKey := "${HEX}"`, HEX],
+    ["a bearer token", `curl -H "Authorization: Bearer ${HEX}"`, HEX],
+    ["a secret piped into a secret store", "printf 'hunter2' | npx wrangler secret put STRIPE_KEY", "hunter2"],
+    ["a default in a shell expansion", "DB_PASSWORD=${X:-hunter2}", "${X:-hunter2}"],
+  ])("is marked: %s", (_case, text, secret) => {
+    expect(inText(text)).toEqual([`secret: ${secret}`])
+  })
+
+  it.each([
+    ["prose", "The password is in the vault, and the token too."],
+    ["a commit and a session id", "0ab504771f154c2642914d0e508b9a8a46e59298 in 00000000-0000-4000-8000-000000000001"],
+    ["Claude's own ids", "toolu_01AbCdEfGhJkLmNpQrStUvWx in msg_01ZyXwVuTsRqPnMkJhGfEdCb"],
+    ["a lockfile digest", "integrity: sha512-aB3dE5gH7jK9mN1pQ3sT5vW7yZ9bC1eF3hJ5kL7nP9rS1uV3xY5zA7cD9fG1iJ3lM5oQ7rT9uW1yZ3bC5dE7fG=="],
+    ["a path", "/Users/grace/Library/Caches/node/corepack/v1/pnpm/10.28.0/dist/pnpm.cjs"],
+    ["placeholders", "DB_PASSWORD=changeme API_KEY=your-api-key TOKEN_SECRET=<your-token> postgres://app:${PASSWORD}@db/app"],
+    ["a reference in code", "const apiKey = process.env.API_KEY; const authToken = getToken()"],
+    ["a type in code", "type Login = { password: string; accessToken: string | null }"],
+    ["a page token", "next_page_token=abc123"],
+    ["the shell's own folder", "env: host=mac user=grace PWD=/Users/grace/app"],
+  ])("is not seen in %s", (_case, text) => {
+    expect(inText(text)).toEqual([])
+  })
+})
+
+describe("a secret known by its JSON key", () => {
+  it.each([
+    ["a credential key", { clientSecret: "hunter2" }, ["secret: hunter2"]],
+    ["a list under a header's key", { Authorization: [`Bearer ${HEX}`] }, [`secret: ${HEX}`]],
+    ["a password beside a host and a user", { db: { password: "hunter2", host: "db", user: "app" } }, ["secret: hunter2"]],
+    ["a password in a schema", { password: "string" }, []],
+    ["a signature and ids", { thinkingSignature: RANDOM, requestId: RANDOM, uuid: RANDOM }, []],
+    ["a key that only ends like an id", { android: RANDOM }, [`secret: ${RANDOM}`]],
+    ["an AWS access key id", { AccessKeyId: "hunter2" }, ["secret: hunter2"]],
+    ["an image", { data: `iVBORw0KGgo${RANDOM.repeat(4)}` }, []],
+  ])("%s", (_case, entry, marks) => {
+    expect(marksIn(entry)).toEqual(marks)
+  })
+})
+
+describe("personal data in a text", () => {
+  it.each([
+    ["an email", "Ask grace.o'neil+rocky@hail-mary.co.uk.", "neil+rocky@hail-mary.co.uk"],
+    ["an international phone number", "Call +44 20 7946 0958 today", "+44 20 7946 0958"],
+    ["a phone number with no separators", "Call +33199001234", "+33199001234"],
+    ["a UK mobile number", "Call 07700 900123", "07700 900123"],
+    ["a UK landline number", "Call 020 7946 0958", "020 7946 0958"],
+    ["a North American phone number", "Call (555) 123-4567", "(555) 123-4567"],
+    ["a street address", "Send it to 12 Petrova Line Road, Norwich", "12 Petrova Line Road"],
+    ["a National Insurance number", "NI: QQ 12 34 56 C", "QQ 12 34 56 C"],
+  ])("is marked: %s", (_case, text, personal) => {
+    expect(inText(text)).toEqual([`personal: ${personal}`])
+  })
+
+  it.each([
+    ["a git remote", "git clone git@github.com:julienbeghain/rocky.git"],
+    ["a no-reply address", "Co-Authored-By: Claude <noreply@anthropic.com>, 12+bot@users.noreply.github.com"],
+    ["an image at twice the size", "logo@2x.png"],
+    ["a package version", "vitest@5.0.5, typescript@7.0.2-beta.1"],
+    ["dates and numbers in a diff", "+2026-11-06 19:24\n+31/12/2024 23:59\n+48.8566140\n+1234"],
+    ["a timestamp", "2026-12-07T12:00:00.000Z 1765108800000"],
+  ])("is not seen in %s", (_case, text) => {
+    expect(inText(text)).toEqual([])
+  })
+})
+
+describe("a line", () => {
+  it("is marked by its bytes, past accents, emoji and escapes", () => {
+    expect(marksIn(String.raw`{"é🚀":"é🚀\n\"grace@hailmary.org\"","n":[1,{"to":"x stratt@hailmary.org"}]}`)).toEqual([
+      "personal: grace@hailmary.org",
+      "personal: stratt@hailmary.org",
+    ])
+  })
+
+  it("is scanned in its keys too", () => {
+    expect(marksIn({ "grace@hailmary.org": 1 })).toEqual(["personal: grace@hailmary.org"])
+  })
+
+  it("is scanned as it stands when it is not JSON", () => {
+    expect(marksIn('{"half": "grace@hailmary.org')).toEqual(["personal: grace@hailmary.org"])
+  })
+
+  it.each([
+    ["dots and dashes", "a.-_".repeat(250_000)],
+    ["key starts", "db_a_".repeat(200_000)],
+    ["words", "use the key ".repeat(80_000)],
+    ["database URIs", "postgres://a:".repeat(70_000)],
+    ["opening quotes", `a=" '`.repeat(150_000)],
+    ["digits", "+44 20 ".repeat(140_000)],
+    ["private key heads", `${pem("BEGIN")} `.repeat(30_000)],
+    ["assignments", "api_key=a".repeat(110_000)],
+    ["equals signs", "a=b;c ".repeat(160_000)],
+    ["backslashes", "\\".repeat(1_000_000)],
+    ["quotes", `x${"'".repeat(1_000_000)}x`],
+  ])("of 1 MB of %s is scanned in seconds, not hours", (_case, text) => {
+    const start = performance.now()
+    marksIn({ text, api_key: text })
+    expect(performance.now() - start).toBeLessThan(5000)
+  })
+})
