@@ -1,4 +1,4 @@
-import { existsSync, lstatSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs"
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 
 import { describe, expect, it } from "vitest"
@@ -57,7 +57,12 @@ describe("rocky install", () => {
 
     expect(result.code).toBe(0)
     expect(read(".claude/settings.json")).toBe(first)
-    expect(result.output).toBe(`Hooks already in ~/.claude/settings.json. Nothing to change.`)
+    expect(result.output).toBe(
+      [
+        "Hooks already in ~/.claude/settings.json. Nothing to change.",
+        "Command /rocky record already in ~/.claude/skills/rocky/SKILL.md. Nothing to change.",
+      ].join("\n")
+    )
   })
 
   it("adds the hooks to every config folder in use: ~/.claude, CLAUDE_CONFIG_DIR and each ~/.claude-* holding settings", async () => {
@@ -105,6 +110,8 @@ describe("rocky install", () => {
       [
         "Hooks added to ~/.claude/settings.json.",
         "~/.claude-work/settings.json links to ~/.claude/settings.json: handled there.",
+        "Command /rocky record written to ~/.claude/skills/rocky/SKILL.md.",
+        "Command /rocky record written to ~/.claude-work/skills/rocky/SKILL.md.",
       ].join("\n")
     )
   })
@@ -140,7 +147,69 @@ describe("rocky install", () => {
       [
         "Bad bad bad. ~/.claude/settings.json is not settings rocky can read. Fix: make it valid JSON with a hooks object of lists, then run rocky install.",
         "Bad bad bad. ~/.claude-work/settings.json is not settings rocky can read. Fix: make it valid JSON with a hooks object of lists, then run rocky install.",
+        "Command /rocky record written to ~/.claude/skills/rocky/SKILL.md.",
+        "Command /rocky record written to ~/.claude-work/skills/rocky/SKILL.md.",
       ].join("\n")
+    )
+  })
+
+  it("adds the /rocky record command at user level: a skill only the owner can call, which runs rocky record", async () => {
+    const { home, run, read, repo } = sandbox()
+    mkdirSync(join(home, ".claude"))
+    const dir = repo("app")
+
+    const result = await run(["install"], { cwd: dir })
+
+    expect(result.code).toBe(0)
+    const [, frontmatter, body] = read(".claude/skills/rocky/SKILL.md").split(/^---$/m)
+    expect(frontmatter).toContain("\nname: rocky\n")
+    expect(frontmatter).toContain("\ndisable-model-invocation: true\n")
+    expect(body).toContain("$ARGUMENTS")
+    expect(body).toMatch(/rocky record '<repo folder>' --note '/)
+    expect(readdirSync(dir).sort()).toEqual([".git", "README.md"])
+  })
+
+  it("replaces an older /rocky record command, and keeps every other skill", async () => {
+    const { run, write, read } = sandbox()
+    write(".claude/skills/rocky/SKILL.md", "an older version")
+    write(".claude/skills/other/SKILL.md", "not rocky's")
+
+    const result = await run(["install"])
+
+    expect(result.output).toContain("Command /rocky record written to ~/.claude/skills/rocky/SKILL.md.")
+    expect(read(".claude/skills/rocky/SKILL.md")).not.toContain("an older version")
+    expect(read(".claude/skills/other/SKILL.md")).toBe("not rocky's")
+  })
+
+  it("writes the command once through a skills folder that is a symlink to another", async () => {
+    const { home, run, write, read } = sandbox()
+    mkdirSync(join(home, ".claude/skills"), { recursive: true })
+    write(".claude-work/settings.json", "{}")
+    symlinkSync(join(home, ".claude/skills"), join(home, ".claude-work/skills"))
+
+    const result = await run(["install"])
+
+    expect(result.code).toBe(0)
+    expect(read(".claude/skills/rocky/SKILL.md")).toContain("name: rocky")
+    expect(lstatSync(join(home, ".claude-work/skills")).isSymbolicLink()).toBe(true)
+    expect(result.output.split("\n").slice(-2)).toEqual([
+      "Command /rocky record written to ~/.claude/skills/rocky/SKILL.md.",
+      "~/.claude-work/skills/rocky/SKILL.md links to ~/.claude/skills/rocky/SKILL.md: handled there.",
+    ])
+  })
+
+  it("leaves a broken skills symlink alone, and names it with its fix", async () => {
+    const { home, run } = sandbox()
+    mkdirSync(join(home, ".claude"))
+    symlinkSync(join(home, "gone"), join(home, ".claude/skills"))
+
+    const result = await run(["install"])
+
+    expect(result.code).toBe(1)
+    expect(existsSync(join(home, "gone"))).toBe(false)
+    expect(result.output).toContain(
+      "Bad bad bad. ~/.claude/skills links to ~/gone, which does not exist. " +
+        "Fix: point it at one that exists, or remove it; then run rocky install."
     )
   })
 })

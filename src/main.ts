@@ -3,12 +3,32 @@ import { resolve } from "node:path"
 import { text as readText } from "node:stream/consumers"
 import { parseArgs } from "node:util"
 
-import { addHooks, currentSession, missingHooks, type SettingsEntry, settingsEntries } from "./claude-code.ts"
+import {
+  addCommand,
+  addHooks,
+  COMMAND,
+  type ConfigEntry,
+  configEntries,
+  currentSession,
+  hasCommand,
+  missingHooks,
+  SETTINGS,
+} from "./claude-code.ts"
 import { hook } from "./hook.ts"
 import { KINDS } from "./marks.ts"
 import { handle, markByHand, rescan } from "./recorder.ts"
 import { findRepo, type Repo } from "./repo.ts"
-import { type Answer, reindex, setAnswer, storedSnapshots } from "./store.ts"
+import {
+  type Answer,
+  checkStores,
+  forget,
+  hasSession,
+  type ListedSession,
+  pendingSessions,
+  reindex,
+  setAnswer,
+  storedSnapshots,
+} from "./store.ts"
 import { voice } from "./voice.ts"
 
 type Io = {
@@ -34,11 +54,17 @@ export async function main(argv: string[], io: Io): Promise<Result> {
       return answerQuestion(command, arg, io)
     case "snapshot":
       return snapshot(argv.slice(1), io)
+    case "record":
+      return record(argv.slice(1), io)
+    case "pending":
+      return pending(argv.slice(1), io)
     case "log":
     case "petrova":
       return log(arg, io)
     case "reindex":
       return rebuildIndex(arg, io)
+    case "forget":
+      return forgetSession(argv.slice(1), io)
     case "mark":
       return mark(argv.slice(1), io)
     case "rescan":
@@ -53,31 +79,45 @@ function now(env: Io["env"]): string {
   return env.ROCKY_NOW ?? new Date().toISOString()
 }
 
-/** Adds rocky's hooks to every user-level Claude Code settings file in use. */
+/** Adds rocky's hooks and its `/rocky record` command to every user-level Claude Code config folder in use. */
 function install(env: Io["env"]): Result {
-  const { entries, shown } = userSettings(env)
-  if (entries.length === 0) return { output: voice.noConfigFolder(), code: 1 }
-  let code = 0
-  const lines = entries.map((entry) => {
-    switch (entry.kind) {
-      case "file":
-        switch (addHooks(entry.file)) {
-          case "added":
-            return voice.hooksAdded(shown(entry.file))
-          case "unchanged":
-            return voice.hooksAlreadyThere(shown(entry.file))
-          case "unreadable":
-            code = 1
-            return voice.unreadableSettings(shown(entry.file))
-        }
-      case "link":
-        return voice.handledThroughTarget(shown(entry.link), shown(entry.file))
-      case "broken":
-        code = 1
-        return voice.brokenLink(shown(entry.link), shown(entry.target))
-    }
-  })
-  return { output: lines.join("\n"), code }
+  const { settings, commands, shown } = userConfig(env)
+  if (settings.length === 0) return { output: voice.noConfigFolder(), code: 1 }
+  const steps = [
+    ...settings.map((entry) => installIn(entry, shown, installHooks, voice.brokenLink)),
+    ...commands.map((entry) => installIn(entry, shown, installCommand, voice.brokenSkillLink)),
+  ]
+  return { output: steps.map(({ output }) => output).join("\n"), code: Math.max(...steps.map(({ code }) => code)) }
+}
+
+type Shown = (path: string) => string
+
+/** Runs `add` on a real file. A link is handled through its target, and a broken one is left alone. */
+function installIn(entry: ConfigEntry, shown: Shown, add: (file: string, shown: Shown) => Result, brokenLink: typeof voice.brokenLink): Result {
+  switch (entry.kind) {
+    case "file":
+      return add(entry.file, shown)
+    case "link":
+      return { output: voice.handledThroughTarget(shown(entry.link), shown(entry.file)), code: 0 }
+    case "broken":
+      return { output: brokenLink(shown(entry.link), shown(entry.target)), code: 1 }
+  }
+}
+
+function installHooks(file: string, shown: Shown): Result {
+  switch (addHooks(file)) {
+    case "added":
+      return { output: voice.hooksAdded(shown(file)), code: 0 }
+    case "unchanged":
+      return { output: voice.hooksAlreadyThere(shown(file)), code: 0 }
+    case "unreadable":
+      return { output: voice.unreadableSettings(shown(file)), code: 1 }
+  }
+}
+
+function installCommand(file: string, shown: Shown): Result {
+  const line = addCommand(file) === "written" ? voice.commandWritten : voice.commandAlreadyThere
+  return { output: line(shown(file)), code: 0 }
 }
 
 /** Stores the owner's answer to the watch question for the Repo that holds `folder` (the cwd by default). */
@@ -90,17 +130,55 @@ function answerQuestion(answer: Answer, folder: string | undefined, io: Io): Res
 
 /** Takes a Snapshot of the current Session, with the agent's Note, in the Repo that holds `--repo` (the cwd by default). */
 function snapshot(args: string[], io: Io): Result {
-  // Not strict: a strict parse refuses a Note that starts with a dash, such as a Markdown list.
-  const { values, positionals } = parseArgs({ args, strict: false, options: { repo: { type: "string" }, note: { type: "string" } } })
-  const { repo, note, ...unknown } = values
-  const wrong = positionals.length > 0 || Object.keys(unknown).length > 0 || typeof repo === "boolean"
-  if (wrong || typeof note !== "string" || note.trim() === "") return { output: voice.snapshotUsage(), code: 1 }
-  const found = repoArgument("snapshot", repo, io)
+  const options = parse(args, ["repo", "note"])
+  if (options?.positionals.length !== 0) return { output: voice.snapshot.usage(), code: 1 }
+  return snapshotByHand("snapshot", options.values.repo, options.values.note, io)
+}
+
+/** Records the current Session in the Repo that holds the folder named (the cwd by default), with a Snapshot that carries the agent's Note. */
+function record(args: string[], io: Io): Result {
+  const options = parse(args, ["note"])
+  if (!options || options.positionals.length > 1) return { output: voice.record.usage(), code: 1 }
+  return snapshotByHand("record", options.positionals[0], options.values.note, io)
+}
+
+/** Takes a Snapshot by hand for `command`: it also records the current Session in the Repo that holds `folder`, from its first turn to its last. */
+function snapshotByHand(command: "snapshot" | "record", folder: string | undefined, note: string | undefined, io: Io): Result {
+  if (!note?.trim()) return { output: voice[command].usage(), code: 1 }
+  const found = repoArgument(command, folder, io)
   if ("code" in found) return found
   const session = currentSession(found.home, io.env)
-  if (!session) return { output: voice.noSession(), code: 1 }
+  if (!session) return { output: voice[command].noSession(), code: 1 }
   const [taken] = handle({ kind: "by-hand", ...session, repo: found.repo, note }, found.home, now(io.env))
-  return { output: voice.snapshotTaken(taken!.id, found.repo.name), code: 0 }
+  return { output: voice[command].taken(taken!.id, found.repo.name), code: 0 }
+}
+
+const PENDING_DAYS = 30
+
+/**
+ * Lists the unrecorded Sessions from the last 30 days of the Repo that holds the
+ * folder named (the cwd by default), or records the one `--record` picks.
+ */
+function pending(args: string[], io: Io): Result {
+  const options = parse(args, ["record"])
+  if (!options || options.positionals.length > 1) return { output: voice.pendingUsage(), code: 1 }
+  const found = repoArgument("pending", options.positionals[0], io)
+  if ("code" in found) return found
+  const since = new Date(Date.parse(now(io.env)) - PENDING_DAYS * 24 * 60 * 60 * 1000).toISOString()
+  const sessions = pendingSessions(found.home, found.repo, since)
+  if (options.values.record !== undefined) return recordPicked(options.values.record, sessions, found, io)
+  if (sessions.length === 0) return { output: voice.nothingPending(found.repo.name, PENDING_DAYS), code: 0 }
+  const how = sessions.some(({ gone }) => !gone) ? [voice.howToRecord(found.repo.folder)] : []
+  return { output: [...sessions.map(voice.pendingEntry), ...how].join("\n"), code: 0 }
+}
+
+/** Records the Session with this id, one of the unrecorded `sessions` of a Repo, in that Repo. */
+function recordPicked(id: string, sessions: ListedSession[], { home, repo }: { home: string; repo: Repo }, io: Io): Result {
+  const picked = sessions.find((session) => session.id === id)
+  if (!picked) return { output: voice.notPending(id, repo.name, repo.folder), code: 1 }
+  if (picked.gone) return { output: voice.transcriptGone(id, picked.transcript), code: 1 }
+  handle({ kind: "picked", session: id, transcript: picked.transcript, repo }, home, now(io.env))
+  return { output: voice.sessionRecorded(id, repo.name), code: 0 }
 }
 
 /** Lists the Snapshots of the Repo that holds `folder` (the cwd by default), in time order, with their Notes. */
@@ -140,6 +218,30 @@ async function mark([kindName, given, folder]: string[], io: Io): Promise<Result
   return { output: voice.marked(found.repo.name, kind, places, sessions), code: 0 }
 }
 
+/**
+ * Deletes a Session from the store of the Repo that holds the named folder (the
+ * cwd by default). Without `--yes`, only asks: the answer is to run it again with it.
+ */
+function forgetSession(args: string[], io: Io): Result {
+  const [session, folder] = args.filter((arg) => arg !== "--yes")
+  if (!session) return { output: voice.forgetWhich(), code: 1 }
+  const found = repoArgument("forget", folder, io)
+  if ("code" in found) return found
+  const { home, repo } = found
+  if (!hasSession(home, repo, session)) return { output: voice.noSuchSession(session, repo.name), code: 1 }
+  if (!args.includes("--yes")) return { output: voice.forgetQuestion(session, repo.name, repo.folder), code: 1 }
+  forget(home, repo, session)
+  return { output: voice.forgotten(session, repo.name), code: 0 }
+}
+
+/** A command's positional arguments and its options, each one of `names` with a text; null when an option is unknown or has no text. */
+function parse(args: string[], names: string[]): { positionals: string[]; values: Record<string, string | undefined> } | null {
+  // Not strict: a strict parse refuses a Note that starts with a dash, such as a Markdown list.
+  const { values, positionals } = parseArgs({ args, strict: false, options: Object.fromEntries(names.map((name) => [name, { type: "string" }])) })
+  const texts = Object.entries(values).flatMap(([name, value]) => (names.includes(name) && typeof value === "string" ? [[name, value]] : []))
+  return texts.length === Object.keys(values).length ? { positionals, values: Object.fromEntries(texts) } : null
+}
+
 /** The Repo that holds `folder` (the cwd by default), with HOME; or the failure `command` shows. */
 function repoArgument(command: string, folder: string | undefined, io: Io): { home: string; repo: Repo } | Result {
   if (!io.env.HOME) return { output: voice.noHome(), code: 1 }
@@ -151,34 +253,61 @@ function repoArgument(command: string, folder: string | undefined, io: Io): { ho
 
 /** Says whether the install is whole, and names each problem with its fix. */
 function doctor(env: Io["env"]): Result {
-  const { entries, shown } = userSettings(env)
-  if (entries.length === 0) return { output: voice.noConfigFolder(), code: 1 }
-  const problems = entries.flatMap((entry) => {
-    switch (entry.kind) {
-      case "file": {
-        const missing = missingHooks(entry.file)
-        if (missing === null) return [voice.unreadableSettings(shown(entry.file))]
-        return missing.map((event) => voice.missingHook(shown(entry.file), event))
-      }
-      case "link":
-        return []
-      case "broken":
-        return [voice.brokenLink(shown(entry.link), shown(entry.target))]
-    }
-  })
+  const { settings, commands, shown } = userConfig(env)
+  if (settings.length === 0) return { output: voice.noConfigFolder(), code: 1 }
+  const problems = [
+    ...settings.flatMap((entry) => problemsIn(entry, shown, hookProblems, voice.brokenLink)),
+    ...commands.flatMap((entry) => problemsIn(entry, shown, commandProblems, voice.brokenSkillLink)),
+  ]
+  if (env.HOME) problems.push(...storeProblems(env.HOME, shown))
   if (problems.length > 0) return { output: problems.join("\n"), code: 1 }
-  const files = entries.flatMap((entry) => (entry.kind === "file" ? [entry.file] : []))
-  const links = (file: string) => entries.flatMap((entry) => (entry.kind === "link" && entry.file === file ? [shown(entry.link)] : []))
-  return { output: voice.wholeInstall(files.map((file) => ({ file: shown(file), links: links(file) }))), code: 0 }
+  return { output: voice.wholeInstall(places(settings, shown), places(commands, shown)), code: 0 }
 }
 
-/** The user's Claude Code settings files, and a way to show a path with HOME as `~`. */
-function userSettings(env: Io["env"]): { entries: SettingsEntry[]; shown: (path: string) => string } {
-  if (!env.HOME) return { entries: [], shown: (path) => path }
+/** What `check` finds in a real file. A link is checked through its target, and a broken one is a problem. */
+function problemsIn(entry: ConfigEntry, shown: Shown, check: (file: string, shown: Shown) => string[], brokenLink: typeof voice.brokenLink): string[] {
+  switch (entry.kind) {
+    case "file":
+      return check(entry.file, shown)
+    case "link":
+      return []
+    case "broken":
+      return [brokenLink(shown(entry.link), shown(entry.target))]
+  }
+}
+
+function hookProblems(file: string, shown: Shown): string[] {
+  const missing = missingHooks(file)
+  if (missing === null) return [voice.unreadableSettings(shown(file))]
+  return missing.map((event) => voice.missingHook(shown(file), event))
+}
+
+function commandProblems(file: string, shown: Shown): string[] {
+  return hasCommand(file) ? [] : [voice.missingCommand(shown(file))]
+}
+
+/** Each store's Sessions that cannot be read, or else its drifted index: reindex works only once every Session can be read. */
+function storeProblems(home: string, shown: Shown): string[] {
+  return checkStores(home).flatMap(({ name, store, damaged, drifted }) => {
+    if (damaged.length > 0) return damaged.map((folder) => voice.damagedSession(name, shown(folder)))
+    return drifted ? [voice.driftedIndex(name, shown(store))] : []
+  })
+}
+
+/** Each real file in `entries`, with the links to it. */
+function places(entries: ConfigEntry[], shown: Shown): { file: string; links: string[] }[] {
+  const links = (file: string) => entries.flatMap((entry) => (entry.kind === "link" && entry.file === file ? [shown(entry.link)] : []))
+  return entries.flatMap((entry) => (entry.kind === "file" ? [{ file: shown(entry.file), links: links(entry.file) }] : []))
+}
+
+/** The user's Claude Code settings and `/rocky record` command files, and a way to show a path with HOME as `~`. */
+function userConfig(env: Io["env"]): { settings: ConfigEntry[]; commands: ConfigEntry[]; shown: Shown } {
+  if (!env.HOME) return { settings: [], commands: [], shown: (path) => path }
   const home = realpathSync(env.HOME)
   const shown = (path: string) => {
     const prefix = [home, env.HOME].find((dir) => path.startsWith(`${dir}/`))
     return prefix ? `~${path.slice(prefix.length)}` : path
   }
-  return { entries: settingsEntries(home, env.CLAUDE_CONFIG_DIR), shown }
+  const entries = (path: string) => configEntries(home, env.CLAUDE_CONFIG_DIR, path)
+  return { settings: entries(SETTINGS), commands: entries(COMMAND), shown }
 }
