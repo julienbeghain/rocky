@@ -1,8 +1,8 @@
 // Which Repo a folder belongs to. A Repo is known by its root commit, so every
 // clone and worktree of it, under any remote name, is the same Repo.
 import { execFileSync } from "node:child_process"
-import { realpathSync, statSync } from "node:fs"
-import { basename, dirname } from "node:path"
+import { existsSync, realpathSync, statSync } from "node:fs"
+import { basename, dirname, join } from "node:path"
 
 export type Repo = {
   /** The root commit SHA (the oldest root if there are several), or null before the first commit. */
@@ -26,9 +26,8 @@ export type Anchor = {
 
 /** The Repo that `cwd` is in, or null outside any git repo. */
 export function findRepo(cwd: string): Repo | null {
-  const top = git(cwd, "rev-parse", "--show-toplevel")
-  if (!top) return null
-  const folder = realpathSync(top)
+  const folder = topFolder(cwd)
+  if (!folder) return null
   const remote = remoteUrl(folder)
   const name = remote
     ? basename(remote.replace(/[/:]+$/, "").replace(/\.git$/, "").replaceAll(":", "/"))
@@ -36,20 +35,61 @@ export function findRepo(cwd: string): Repo | null {
   return { root: oldestRoot(folder), folder, name, remote }
 }
 
+/** A Repo found from several folders: `tops` gives the clone or worktree that holds each of them. */
+export type FoundRepo = Repo & { tops: Map<string, string> }
+
 /**
  * The Repos that hold `folders`, once each, even when the folders sit in several
  * clones or worktrees of one Repo: the first one's clone or worktree is kept. A
  * folder that no longer exists counts by the nearest one above it that does.
  */
-export function findRepos(folders: string[]): Repo[] {
-  const existing = new Set(folders.map(existingFolder))
-  const tops = new Set([...existing].flatMap((folder) => git(folder, "rev-parse", "--show-toplevel") ?? []))
-  const repos = new Map<string, Repo>()
-  for (const top of tops) {
-    const repo = findRepo(top)
-    if (repo && !repos.has(repo.root ?? repo.folder)) repos.set(repo.root ?? repo.folder, repo)
+export function findRepos(folders: string[]): FoundRepo[] {
+  const topOf = memo(topFolder)
+  const repoOf = memo(findRepo)
+  const found = new Map<string, FoundRepo>()
+  for (const folder of folders) {
+    const top = topOf(existingFolder(folder))
+    const repo = top && repoOf(top)
+    if (!repo) continue
+    const key = repo.root ?? repo.folder
+    if (!found.has(key)) found.set(key, { ...repo, tops: new Map() })
+    found.get(key)!.tops.set(folder, top)
   }
-  return [...repos.values()]
+  return [...found.values()]
+}
+
+/** `find`, called once for each key. */
+export function memo<T>(find: (key: string) => T): (key: string) => T {
+  const known = new Map<string, T>()
+  return (key) => {
+    if (!known.has(key)) known.set(key, find(key))
+    return known.get(key)!
+  }
+}
+
+/** The worktrees of the clones that hold `folders`: each one's top folder, once. */
+export function worktreesOf(folders: Iterable<string>): string[] {
+  const worktrees = new Set<string>()
+  for (const folder of folders) {
+    if (worktrees.has(folder)) continue
+    const lines = git(folder, "worktree", "list", "--porcelain")?.split("\n") ?? []
+    const listed = lines.flatMap((line) => (line.startsWith("worktree ") ? line.slice("worktree ".length) : []))
+    // A worktree whose folder was deleted stays listed until git prunes it.
+    for (const worktree of listed.filter((path) => existsSync(path))) worktrees.add(realpathSync(worktree))
+  }
+  return [...worktrees]
+}
+
+/** The top folder of the clone or worktree that holds `folder`. */
+function topFolder(folder: string): string | null {
+  const top = git(folder, "rev-parse", "--show-toplevel")
+  return top && realpathSync(top)
+}
+
+/** A path without symlinks, as git gives it, even when the file or its folders no longer exist. */
+export function realPath(path: string): string {
+  if (existsSync(path)) return realpathSync(path)
+  return dirname(path) === path ? path : join(realPath(dirname(path)), basename(path))
 }
 
 function existingFolder(path: string): string {
@@ -68,13 +108,23 @@ function oldestRoot(folder: string): string | null {
   return oldest?.[1] ?? null
 }
 
-/** Where a clone or worktree stands now. It only reads the repo. */
-export function anchorOf(folder: string): Anchor {
+/** Where a clone or worktree stands now, or stood at a `commit`. It only reads the repo. */
+export function anchorOf(folder: string, commit?: { sha: string; branch: string | null }): Anchor {
   return {
-    head: git(folder, "rev-parse", "--verify", "HEAD"),
-    branch: git(folder, "symbolic-ref", "HEAD")?.replace("refs/heads/", "") ?? null,
-    mergeBase: git(folder, "merge-base", "HEAD", ...defaultBranch(folder)),
+    head: commit ? commit.sha : git(folder, "rev-parse", "--verify", "HEAD"),
+    branch: commit ? commit.branch : branchOf(folder),
+    mergeBase: git(folder, "merge-base", commit?.sha ?? "HEAD", ...defaultBranch(folder)),
   }
+}
+
+/** The branch checked out in a clone or worktree, or null on a detached HEAD. */
+export function branchOf(folder: string): string | null {
+  return git(folder, "symbolic-ref", "HEAD")?.replace("refs/heads/", "") ?? null
+}
+
+/** The full SHA of the commit that `name` (a short SHA, a branch or a tag) stands for in a clone, or null when it has none. */
+export function commitNamed(folder: string, name: string): string | null {
+  return git(folder, "rev-parse", "--verify", "--quiet", "--end-of-options", `${name}^{commit}`)
 }
 
 /**
@@ -106,9 +156,14 @@ function remoteName(folder: string): string | undefined {
 }
 
 /** git's trimmed output, or null when git fails or prints nothing. */
-function git(cwd: string, ...args: string[]): string | null {
+export function git(cwd: string, ...args: string[]): string | null {
+  return gitWith("", cwd, ...args)
+}
+
+/** As `git`, with `input` on its stdin. */
+export function gitWith(input: string, cwd: string, ...args: string[]): string | null {
   try {
-    return execFileSync("git", args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim() || null
+    return execFileSync("git", args, { cwd, input, encoding: "utf8", maxBuffer: Infinity, stdio: ["pipe", "pipe", "ignore"] }).trim() || null
   } catch {
     return null
   }

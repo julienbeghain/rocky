@@ -1,0 +1,77 @@
+// The commit watcher: reads the reflog of each worktree's HEAD, which says every
+// move HEAD made, and finds the commits made since rocky last looked. It only
+// reads the repo.
+import { isRebaseStart, isRebaseStep, type Rewrite, rewritesOf } from "./rebase.ts"
+import { branchOf, git, gitWith } from "./repo.ts"
+
+/** One move of a worktree's HEAD: the commit it moved to, when, and why, such as `commit (amend)`, with git's `detail`. */
+export type Move = { sha: string; at: string; action: string; detail: string }
+
+/** A commit, with the worktree it was made in and the files it changed, by their path in the repo. */
+export type Commit = { sha: string; at: string; worktree: string; files: string[] }
+
+/**
+ * A commit the watcher found, with the branch it was made on and the commits it
+ * rewrites. It is not `made` when a rebase only copied it: it then holds no new work.
+ */
+export type SeenCommit = Commit & { made: boolean; branch: string | null; from: string[] }
+
+/** Every move of a worktree's HEAD that its reflog still holds, oldest first. */
+export function movesOf(worktree: string): Move[] {
+  const lines = git(worktree, "log", "-g", "--no-show-signature", "--date=unix", "--format=%H%x00%gd%x00%gs", "HEAD")?.split("\n") ?? []
+  return lines.reverse().map((line) => {
+    const [sha = "", selector = "", message = ""] = line.split("\0")
+    const [action = "", ...detail] = message.split(": ")
+    return { sha, at: new Date(Number(/\{(\d+)\}/.exec(selector)?.[1]) * 1000).toISOString(), action, detail: detail.join(": ") }
+  })
+}
+
+/** True when the move made a commit from work in the worktree: `git commit`, or a rebase that went on after a conflict. */
+export function madeCommit({ action }: Move): boolean {
+  return /^commit( \(|$)|\(continue\)$/.test(action)
+}
+
+/** The commits that the moves `isNew` accepts made in a worktree, oldest first. Those a rebase rewrites come when its steps end. */
+export function commitsSeen(worktree: string, moves: Move[], isNew: (move: Move, index: number) => boolean): SeenCommit[] {
+  const seen = moves.flatMap((move, i) => {
+    const { sha, at, action } = move
+    const from = action === "commit (amend)" ? moves.slice(i - 1, i).map((old) => old.sha) : []
+    const made = madeCommit(move) && isNew(move, i) ? [{ sha, at, made: true, branch: branchAfter(moves, i, worktree), from }] : []
+    return [...made, ...rebasedBy(worktree, moves, i, isNew).map((rewrite) => ({ ...rewrite, made: false, branch: null }))]
+  })
+  const files = filesOf(worktree, seen.map(({ sha }) => sha))
+  return seen.map((commit) => ({ ...commit, worktree, files: files.get(commit.sha) ?? [] }))
+}
+
+/** The commits rewritten by the rebase whose last step is the move at `last`, if it is one and any of its moves is new. */
+function rebasedBy(worktree: string, moves: Move[], last: number, isNew: (move: Move, index: number) => boolean): Rewrite[] {
+  const next = moves[last + 1]
+  if (!isRebaseStep(moves[last]!) || (next && isRebaseStep(next))) return []
+  const start = moves.findLastIndex((move, i) => i < last && !isRebaseStep(move))
+  if (start < 0 || !isRebaseStart(moves[start]!)) return []
+  if (!moves.slice(start, last + 2).some((move, i) => isNew(move, start + i))) return []
+  return rewritesOf(worktree, { before: moves[start - 1], start: moves[start]!, steps: moves.slice(start + 1, last + 1), finish: next })
+}
+
+/** The branch HEAD was on after a move: the one the next checkout left, else the one checked out now. */
+function branchAfter(moves: Move[], index: number, worktree: string): string | null {
+  for (const { action, detail } of moves.slice(index + 1)) {
+    const left = action === "checkout" && /^moving from (\S+) to /.exec(detail)?.[1]
+    // From a detached HEAD, it names the commit.
+    if (left) return /^[0-9a-f]{40,64}$/.test(left) ? null : left
+  }
+  return branchOf(worktree)
+}
+
+/** The files each commit changed. A merge changed only those that differ from all its parents. */
+function filesOf(worktree: string, shas: string[]): Map<string, string[]> {
+  const files = new Map<string, string[]>(shas.map((sha) => [sha, []]))
+  if (shas.length === 0) return files
+  const output = gitWith(`${shas.join("\n")}\n`, worktree, "diff-tree", "--stdin", "-r", "-c", "--root", "--name-only", "--no-renames", "-z")
+  let current: string[] = []
+  for (const name of output?.split("\0") ?? []) {
+    if (files.has(name)) current = files.get(name)!
+    else if (name) current.push(name)
+  }
+  return files
+}

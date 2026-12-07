@@ -1,10 +1,10 @@
-import { existsSync, readdirSync, readFileSync, renameSync, statSync } from "node:fs"
+import { existsSync, readdirSync, readFileSync, renameSync } from "node:fs"
 import { join, relative } from "node:path"
 import { gunzipSync } from "node:zlib"
 
 import { describe, expect, it } from "vitest"
 
-import { hookFor, type Sandbox, sandbox, storeOf } from "./testing/harness.ts"
+import { everythingIn, hookFor, type Sandbox, sandbox, storeOf } from "./testing/harness.ts"
 import { transcript } from "./testing/transcript.ts"
 
 /** The Snapshots stored in a Session for a Repo, in time order. */
@@ -297,12 +297,7 @@ describe("a Snapshot", () => {
     const session = transcript(box.home, dir)
     session.prompt("Make it say goodbye.")
     session.edit(join(dir, "README.md"), "hello", "goodbye")
-    /** Every path in the repo, `.git` included, with each file's content. */
-    const everything = () =>
-      readdirSync(dir, { recursive: true, encoding: "utf8" })
-        .sort()
-        .map((path) => [path, statSync(join(dir, path)).isFile() ? readFileSync(join(dir, path), "base64") : "folder"])
-    const before = everything()
+    const before = everythingIn(dir)
 
     await hookFor(box, session, "pre-compact")
     await box.run(["snapshot", "--note", "Decided: goodbye."], { cwd: dir, env: { CLAUDE_CODE_SESSION_ID: session.id } })
@@ -310,7 +305,7 @@ describe("a Snapshot", () => {
     await box.run(["log"], { cwd: dir })
 
     expect(snapshotsOf(box, dir, session)).toHaveLength(3)
-    expect(everything()).toEqual(before)
+    expect(everythingIn(dir)).toEqual(before)
   })
 })
 

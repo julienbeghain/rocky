@@ -1,7 +1,10 @@
+import { spawnSync } from "node:child_process"
 import { randomUUID } from "node:crypto"
 import { appendFileSync, mkdirSync, readFileSync, writeFileSync } from "node:fs"
 import { dirname, join } from "node:path"
 import { fileURLToPath } from "node:url"
+
+import { type Clock, gitEnv, tick } from "./clock.ts"
 
 const FIXTURES = fileURLToPath(new URL("./fixtures/claude-code/", import.meta.url))
 const FIXTURE_SESSION = "00000000-0000-4000-8000-000000000001"
@@ -38,10 +41,9 @@ export function fixtureSession(home: string, folders: Record<"repo" | "subagent"
  * shape of the fixtures, trimmed to a few fields; their content is made up.
  * For edge cases the fixtures do not hold, such as half-written lines.
  */
-export function transcript(home: string, cwd: string, id: string = randomUUID()) {
+export function transcript(home: string, cwd: string, id: string = randomUUID(), clock: Clock = { second: 0 }) {
   const path = join(home, ".claude/projects", cwd.replaceAll(/[^A-Za-z0-9]/g, "-"), `${id}.jsonl`)
   // One clock for the main Transcript and its Subagent runs, so their lines are in the order the test wrote them.
-  const clock = { second: 0 }
   const main = lines(path, cwd, id, false, clock)
   return {
     id,
@@ -58,23 +60,34 @@ export function transcript(home: string, cwd: string, id: string = randomUUID())
   }
 }
 
-function lines(path: string, cwd: string, sessionId: string, isSidechain: boolean, clock: { second: number }) {
+function lines(path: string, cwd: string, sessionId: string, isSidechain: boolean, clock: Clock) {
   const add = (line: Record<string, unknown>) => {
     mkdirSync(dirname(path), { recursive: true })
-    const timestamp = new Date(Date.UTC(2026, 11, 7, 12, 0, clock.second++)).toISOString()
     const common = { parentUuid: null, isSidechain, userType: "external", cwd, sessionId, version: "2.1.0", gitBranch: "main" }
-    appendFileSync(path, `${JSON.stringify({ ...common, ...line, uuid: randomUUID(), timestamp })}\n`)
+    appendFileSync(path, `${JSON.stringify({ ...common, ...line, uuid: randomUUID(), timestamp: tick(clock) })}\n`)
   }
-  const call = (name: string, input: Record<string, unknown>, result: string, toolUseResult: Record<string, unknown>) => {
+  const use = (name: string, input: Record<string, unknown>) => {
     const id = `toolu_${randomUUID().replaceAll("-", "")}`
     add({ type: "assistant", message: { role: "assistant", content: [{ type: "tool_use", id, name, input }] } })
+    return id
+  }
+  const result = (id: string, content: string, toolUseResult: Record<string, unknown>, error = {}) => {
     // As in real Transcripts, a Subagent run's tool results carry no `toolUseResult`.
     const record = isSidechain ? {} : { toolUseResult }
-    add({ type: "user", message: { role: "user", content: [{ type: "tool_result", tool_use_id: id, content: result }] }, ...record })
+    add({ type: "user", message: { role: "user", content: [{ type: "tool_result", tool_use_id: id, content, ...error }] }, ...record })
   }
+  const call = (name: string, input: Record<string, unknown>, content: string, toolUseResult: Record<string, unknown>) =>
+    result(use(name, input), content, toolUseResult)
   return {
     path,
     call,
+    /** Runs a command for real in the Session's folder, as the Bash tool does. */
+    bash: (command: string) => {
+      const id = use("Bash", { command, description: "Run it" })
+      const { status, stdout, stderr } = spawnSync("bash", ["-c", command], { cwd, encoding: "utf8", env: { ...process.env, ...gitEnv(clock) } })
+      const content = [...(status ? [`Exit code ${status}`] : []), stdout.trimEnd(), stderr.trimEnd()].filter(Boolean).join("\n")
+      result(id, content, { stdout, stderr, interrupted: false, isImage: false }, { is_error: status !== 0 })
+    },
     prompt: (text: string) => add({ type: "user", message: { role: "user", content: text } }),
     say: (text: string) => add({ type: "assistant", message: { role: "assistant", content: [{ type: "text", text }] } }),
     read: (file: string) =>

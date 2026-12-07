@@ -27,9 +27,12 @@ export function payloadCwd(payload: Record<string, unknown>): string | null {
 
 /**
  * A turn end (Stop), a compaction about to start (PreCompact) or a session end
- * (SessionEnd), with the Session's id and the path of its Transcript.
+ * (SessionEnd), with the Session's id, the path of its Transcript and the folder it runs in.
  */
-export type SessionEvent = { kind: "turn-end" | "pre-compact" | "session-end"; session: string; transcript: string }
+export type SessionEvent = { kind: "turn-end" | "pre-compact" | "session-end"; cwd: string | null } & SessionSource
+
+/** A Session's id, and where Claude Code keeps its Transcript. */
+type SessionSource = { session: string; transcript: string }
 
 /**
  * The rocky event a Stop, PreCompact or SessionEnd payload stands for, or null
@@ -40,7 +43,7 @@ export function sessionEvent(event: Exclude<RockyHookEvent, "session-start">, pa
   const { session_id: session, transcript_path: transcript } = payload
   if (!isSessionId(session)) return null
   if (typeof transcript !== "string" || !isAbsolute(transcript) || basename(transcript) !== `${session}.jsonl`) return null
-  return { kind: event === "stop" ? "turn-end" : event, session, transcript }
+  return { kind: event === "stop" ? "turn-end" : event, cwd: payloadCwd(payload), session, transcript }
 }
 
 function isSessionId(id: unknown): id is string {
@@ -53,7 +56,7 @@ function isSessionId(id: unknown): id is string {
  * Transcript's path, so this looks in each config folder, and takes the file
  * written last when a resumed Session left several.
  */
-export function currentSession(home: string, env: Record<string, string | undefined>): Omit<SessionEvent, "kind"> | null {
+export function currentSession(home: string, env: Record<string, string | undefined>): SessionSource | null {
   const session = env.CLAUDE_CODE_SESSION_ID
   if (!isSessionId(session)) return null
   const [transcript] = [...configFolders(home, env.CLAUDE_CONFIG_DIR)]
@@ -204,7 +207,7 @@ export function addHooks(file: string): "added" | "unchanged" | "unreadable" {
 export type TranscriptFile = { run: string | null; lines: Buffer }
 
 /** A Session's Transcript files: the main one, then each Subagent run in `<session>/subagents/`. */
-export function transcriptFiles(event: Omit<SessionEvent, "kind">): TranscriptFile[] {
+export function transcriptFiles(event: SessionSource): TranscriptFile[] {
   const folder = join(dirname(event.transcript), event.session, "subagents")
   const runs = isFolder(folder)
     ? readdirSync(folder, { withFileTypes: true })
@@ -223,8 +226,15 @@ function completeLines(file: string): Buffer {
   return bytes.subarray(0, bytes.lastIndexOf(0x0a) + 1)
 }
 
-/** A tool the agent called in a Turn, when it did, and the file it edited, if it edited one. */
-type ToolCall = { id: string; at: string | null; tool: string; file: string | null }
+/**
+ * A tool the agent called in a Turn: when it called it (`at`), when the result
+ * came back (`ended`), the file it edited, if it edited one, and what it ran, if
+ * it ran Bash.
+ */
+export type ToolCall = { id: string; at: string | null; ended: string | null; tool: string; file: string | null; bash: BashRun | null }
+
+/** A Bash call's command, the folder it started in, and what it printed. */
+type BashRun = { command: string; cwd: string; output: string }
 
 /** One prompt and the agent's work until it stops: in the main Transcript (`run` null) or in a Subagent run. */
 type Turn = { run: string | null; turn: number; at: string | null; prompt: string; calls: ToolCall[] }
@@ -247,37 +257,39 @@ export function readSession(files: TranscriptFile[]): Session {
 /** One Transcript file's Turns. The main file also gives the Session its folder and times. */
 function readTurns({ run, lines }: TranscriptFile, session: Session): Turn[] {
   const turns: Turn[] = []
-  const edits: Edits = new Map()
+  const waiting: Waiting = new Map()
   for (const entry of lines.toString("utf8").split("\n").flatMap(parseLine)) {
     if (run === null) noteSession(session, entry)
-    readEntry(entry, run, turns, edits)
+    readEntry(entry, run, turns, waiting)
   }
   return turns
 }
 
-/** Edit and Write calls waiting for their result, by tool call id, with the file each one names. */
-type Edits = Map<string, { call: ToolCall; file: string }>
+/** Calls waiting for their result, by tool call id, with the file that an Edit or Write call names. */
+type Waiting = Map<string, { call: ToolCall; file: string | null }>
 
 const EDIT_TOOLS = new Set(["Edit", "Write"])
 
 /** Adds what one Transcript line holds: a prompt that starts a Turn, tool calls, or tool results. */
-function readEntry(entry: Record<string, unknown>, run: string | null, turns: Turn[], edits: Edits): void {
+function readEntry(entry: Record<string, unknown>, run: string | null, turns: Turn[], waiting: Waiting): void {
   const content = isObject(entry.message) ? entry.message.content : undefined
   if (entry.type === "user" && isPrompt(entry, content)) {
-    turns.push({ run, turn: (turns.at(-1)?.turn ?? 0) + 1, at: timestamp(entry), prompt: promptText(content), calls: [] })
+    turns.push({ run, turn: (turns.at(-1)?.turn ?? 0) + 1, at: timestamp(entry), prompt: contentText(content), calls: [] })
   } else if (entry.type === "assistant") {
-    for (const block of toolUses(content)) addCall(block, lastTurn(turns, run, entry), entry, edits)
+    for (const block of toolUses(content)) addCall(block, lastTurn(turns, run, entry), entry, waiting)
   } else if (entry.type === "user") {
-    markEdits(content, edits)
+    addResults(content, entry, waiting)
   }
 }
 
-/** Adds a tool call to its Turn; an Edit or Write call also waits in `edits` for its result. */
-function addCall(block: ToolUse, turn: Turn, entry: Record<string, unknown>, edits: Edits): void {
-  const call: ToolCall = { id: block.id, at: timestamp(entry), tool: block.name, file: null }
+/** Adds a tool call to its Turn. It then waits for its result. */
+function addCall(block: ToolUse, turn: Turn, entry: Record<string, unknown>, waiting: Waiting): void {
+  const { file_path: file, command } = isObject(block.input) ? block.input : {}
+  const cwd = cwdOf(entry)
+  const bash = block.name === "Bash" && typeof command === "string" ? { command, cwd, output: "" } : null
+  const call: ToolCall = { id: block.id, at: timestamp(entry), ended: null, tool: block.name, file: null, bash }
   turn.calls.push(call)
-  const file = isObject(block.input) ? block.input.file_path : undefined
-  if (EDIT_TOOLS.has(call.tool) && typeof file === "string") edits.set(call.id, { call, file: resolve(cwdOf(entry), file) })
+  waiting.set(call.id, { call, file: EDIT_TOOLS.has(call.tool) && typeof file === "string" ? resolve(cwd, file) : null })
 }
 
 /** The Turn under way; tool calls before the first prompt go in a Turn 0 with no prompt. */
@@ -313,12 +325,19 @@ function toolUses(content: unknown): ToolUse[] {
   )
 }
 
-/** Sets the file on each Edit or Write call whose result came back without an error. */
-function markEdits(content: unknown, edits: Edits): void {
+/**
+ * Ends each call whose result came back: an Edit or Write call without an error
+ * gets its file, and a Bash call what it printed, even when it failed.
+ */
+function addResults(content: unknown, entry: Record<string, unknown>, waiting: Waiting): void {
   if (!Array.isArray(content)) return
   for (const block of content.filter(isObject)) {
-    const edit = typeof block.tool_use_id === "string" ? edits.get(block.tool_use_id) : undefined
-    if (edit && block.type === "tool_result" && block.is_error !== true) edit.call.file = edit.file
+    const waited = typeof block.tool_use_id === "string" ? waiting.get(block.tool_use_id) : undefined
+    if (!waited || block.type !== "tool_result") continue
+    const { call, file } = waited
+    call.ended = timestamp(entry)
+    if (block.is_error !== true) call.file = file
+    if (call.bash) call.bash.output = contentText(block.content)
   }
 }
 
@@ -338,9 +357,11 @@ function isPrompt(entry: Record<string, unknown>, content: unknown): boolean {
   return typeof content === "string" || (Array.isArray(content) && !content.some((block) => isObject(block) && block.type === "tool_result"))
 }
 
-function promptText(content: unknown): string {
+/** The text of a message's or a tool result's content. */
+function contentText(content: unknown): string {
   if (typeof content === "string") return content
-  return (content as unknown[])
+  if (!Array.isArray(content)) return ""
+  return content
     .flatMap((block) => (isObject(block) && block.type === "text" && typeof block.text === "string" ? [block.text] : []))
     .join("\n")
 }
