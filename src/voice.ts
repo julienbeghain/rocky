@@ -68,8 +68,8 @@ export const voice = {
     `Amaze! Index rebuilt for ${name}: ${sessions} ${sessions === 1 ? "session" : "sessions"}.`,
   forgetWhich: () => "Forget which session, question? Run: rocky forget <session> [<repo folder>] [--yes].",
   forgetQuestion: (session: string, name: string, folder: string) =>
-    `Forget session ${session} of ${name}, question? It deletes rocky's copy of its transcript for good. ` +
-    "If that session is still open, end it first, or its next turn end records it again. " +
+    `Forget session ${session} of ${name}, question? It deletes rocky's copy of its transcript, its Snapshots and their Notes for good. ` +
+    "If that session is still open, end it first, or its next turn end can record it again. " +
     `Nothing is deleted yet. To confirm, run: rocky forget ${session} ${quoted(folder)} --yes`,
   noSuchSession: (session: string, name: string) =>
     `${BAD} The store of ${name} holds no session ${session}. Fix: check the id, and name the repo that recorded it.`,

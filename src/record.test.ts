@@ -345,8 +345,8 @@ describe("rocky forget", () => {
 
     expect(await box.run(["forget", forgotten.id, dir])).toEqual({
       output:
-        `Forget session ${forgotten.id} of app, question? It deletes rocky's copy of its transcript for good. ` +
-        "If that session is still open, end it first, or its next turn end records it again. " +
+        `Forget session ${forgotten.id} of app, question? It deletes rocky's copy of its transcript, its Snapshots and their Notes for good. ` +
+        "If that session is still open, end it first, or its next turn end can record it again. " +
         `Nothing is deleted yet. To confirm, run: rocky forget ${forgotten.id} '${realpathSync(dir)}' --yes`,
       code: 1,
     })
