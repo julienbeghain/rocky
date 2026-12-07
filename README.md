@@ -36,7 +36,7 @@ The folder defaults to the current one. With no answer, the question comes again
 
 In a watched repo, rocky records every session that edits a file there, from the end of the first turn that edits one. At each turn end (the Stop hook) and at session end, it adds the transcript lines written since the last time, its subagent runs' included. A session that edits files in two watched repos is stored in full in each; a repo it only read gets nothing. A session in a repo you did not watch, or one that edits nothing, is not stored.
 
-An edit is a tool call whose result carries Claude Code's patch record: Edit and Write. A file changed through Bash does not count yet.
+An edit is an Edit or Write call whose result is not an error, in the session or in any of its subagent runs. A failed edit does not count, and nor does a file changed through Bash, yet.
 
 ## Store
 
@@ -68,10 +68,14 @@ rocky reindex [<repo folder>]   # "Amaze! Index rebuilt for human-hum: 12 sessio
 
 One real session, measured: 3.4 MB of transcript (with one subagent run) takes 0.8 MB in the store; a long one of 24.8 MB (14 subagent runs) takes 6.0 MB.
 
+## Hooks
+
+`rocky hook <event>` reads the hook payload from stdin. At SessionStart in a repo with no answer, it prints context that tells the agent to ask the watch question. At Stop and SessionEnd, it records the session as **Recording** describes. It always exits 0, so it never blocks the agent. Errors go to `~/.local/share/rocky/rocky.log`, without the payload, which can hold secrets.
+
 ## Develop
 
 ```sh
 pnpm check   # typecheck, tests, fallow
 ```
 
-The CLI enters through one function, `main(argv, { stdin, env, cwd })` in `src/main.ts`; `bin/rocky.ts` is a thin wrapper. `src/claude-code.ts` owns every Claude Code format, `src/recorder.ts` (`handle(event)`) is the only writer to the store, and `src/store.ts` owns every read and write of the store files and the index. Tests drive `main` against a temp HOME and temp git repos (`src/testing/harness.ts`), with made-up transcripts in Claude Code's shape (`src/testing/transcript.ts`). Every string rocky shows lives in `src/voice.ts`.
+The CLI enters through one function, `main(argv, { stdin, env, cwd })` in `src/main.ts`; `bin/rocky.ts` is a thin wrapper. `src/claude-code.ts` owns every Claude Code format, `src/recorder.ts` (`handle(event)`) is the only writer to the store, and `src/store.ts` owns every read and write of the store files and the index. Tests drive `main` against a temp HOME and temp git repos (`src/testing/harness.ts`), with a session trimmed from real transcripts and scrubbed (`src/testing/fixtures/claude-code/`, see its README), and made-up transcripts in the same shape for edge cases (`src/testing/transcript.ts`). Every string rocky shows lives in `src/voice.ts`.
