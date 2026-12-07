@@ -1,6 +1,8 @@
 // The detectors as an internal seam, for the shapes that are tedious through the
 // CLI. Every secret is made up, and put together from parts so that no scanner
 // takes this file for a leak.
+import { randomBytes } from "node:crypto"
+
 import { describe, expect, it } from "vitest"
 
 import { detector, findMarks } from "./marks.ts"
@@ -41,6 +43,15 @@ describe("a secret in a text", () => {
     ["a password in lower case", "login?user=app&password=hunter2&debug=1", "hunter2"],
     ["a Go assignment", `apiKey := "${HEX}"`, HEX],
     ["a bearer token", `curl -H "Authorization: Bearer ${HEX}"`, HEX],
+    ["a JSON Web Token after an escape left in the text", String.raw`"a\neyJhbGciOiJIUzI1.eyJzdWIiOiIxMjM0.c2ln"`, "eyJhbGciOiJIUzI1.eyJzdWIiOiIxMjM0.c2ln"],
+    ["a password under a prefixed key", "ADMIN_PASSWORD=Tr0ub4dor&3x", "Tr0ub4dor&3x"],
+    ["a password with no digit in an env file", "MAIL_PASSWORD=correcthorse", "correcthorse"],
+    ["a prefixed password in YAML", "smtp_password: Tr0ub4dor-3x", "Tr0ub4dor-3x"],
+    ["a password with an ampersand in lower case", "smtp_password=Tr0ub4dor&3x", "Tr0ub4dor&3x"],
+    ["a key after a quote that stays open", `note: 'tis apiKey: "${HEX}"`, HEX],
+    ["a short name for a password", "SMTP_PASS=hunter2", "hunter2"],
+    ["a passphrase", "passphrase=opensesame1", "opensesame1"],
+    ["a quoted password that holds the other quote", `userPassword: "it's 4 me"`, "it's 4 me"],
     ["a secret piped into a secret store", "printf 'hunter2' | npx wrangler secret put STRIPE_KEY", "hunter2"],
     ["a default in a shell expansion", "DB_PASSWORD=${X:-hunter2}", "${X:-hunter2}"],
   ])("is marked: %s", (_case, text, secret) => {
@@ -56,8 +67,9 @@ describe("a secret in a text", () => {
     ["placeholders", "DB_PASSWORD=changeme API_KEY=your-api-key TOKEN_SECRET=<your-token> postgres://app:${PASSWORD}@db/app"],
     ["a reference in code", "const apiKey = process.env.API_KEY; const authToken = getToken()"],
     ["a type in code", "type Login = { password: string; accessToken: string | null }"],
+    ["a count of tests and a word that ends like a password", "pass: 12, tests_pass = 128, bypass=release12"],
     ["a page token", "next_page_token=abc123"],
-    ["the shell's own folder", "env: host=mac user=grace PWD=/Users/grace/app"],
+    ["the shell's own folder", "env: host=mac user=grace PWD=/Users/grace/app7"],
   ])("is not seen in %s", (_case, text) => {
     expect(inText(text)).toEqual([])
   })
@@ -69,7 +81,10 @@ describe("a secret known by its JSON key", () => {
     ["a list under a header's key", { Authorization: [`Bearer ${HEX}`] }, [`secret: ${HEX}`]],
     ["a password beside a host and a user", { db: { password: "hunter2", host: "db", user: "app" } }, ["secret: hunter2"]],
     ["a password in a schema", { password: "string" }, []],
+    ["a password under a prefixed key", { env: { SMTP_PASSWORD: 'Tr0ub"4dor' } }, ['secret: Tr0ub\\"4dor']],
+    ["a test report", { pass: 12, PWD: "/Users/grace/app7" }, []],
     ["a signature and ids", { thinkingSignature: RANDOM, requestId: RANDOM, uuid: RANDOM }, []],
+    ["a known token under an id", { session_id: `${"ghp"}_${"a1".repeat(18)}` }, [`secret: ${"ghp"}_${"a1".repeat(18)}`]],
     ["a key that only ends like an id", { android: RANDOM }, [`secret: ${RANDOM}`]],
     ["an AWS access key id", { AccessKeyId: "hunter2" }, ["secret: hunter2"]],
     ["an image", { data: `iVBORw0KGgo${RANDOM.repeat(4)}` }, []],
@@ -131,10 +146,57 @@ describe("a line", () => {
     ["assignments", "api_key=a".repeat(110_000)],
     ["equals signs", "a=b;c ".repeat(160_000)],
     ["backslashes", "\\".repeat(1_000_000)],
+    ["token heads", "eyJ".repeat(330_000)],
     ["quotes", `x${"'".repeat(1_000_000)}x`],
   ])("of 1 MB of %s is scanned in seconds, not hours", (_case, text) => {
     const start = performance.now()
     marksIn({ text, api_key: text })
     expect(performance.now() - start).toBeLessThan(5000)
+  })
+
+  it("with thousands of keys that name credentials is scanned in seconds, not hours", () => {
+    const entry = Object.fromEntries(Array.from({ length: 8000 }, (_, i) => [`src/api/key${i}.ts`, "ok"]))
+    const start = performance.now()
+    expect(marksIn({ ...entry, password: "hunter", host: "db", user: "app" })).toEqual(["secret: hunter"])
+    expect(performance.now() - start).toBeLessThan(5000)
+  })
+
+  it("nested 100,000 deep is scanned", () => {
+    const depth = 100_000
+    expect(marksIn(`${'{"api":'.repeat(depth)}"grace@hailmary.org"${"}".repeat(depth)}`)).toEqual(["personal: grace@hailmary.org"])
+  })
+
+  it("that a detector cannot scan is marked whole, and the others as usual", () => {
+    const detect = detector([], [])
+    const failsOn = (bad: string) => (text: Parameters<typeof detect>[0]) => {
+      if (text.value === bad) throw new RangeError("Maximum call stack size exceeded")
+      return detect(text)
+    }
+    expect(findMarks(failsOn("bad"), ['{"é":"bad"}', '"grace@hailmary.org"'], 0)).toEqual([
+      { line: 1, start: 7, end: 10, kind: "secret", by: "unscanned" },
+      { line: 2, start: 1, end: 19, kind: "personal", by: "email" },
+    ])
+  })
+})
+
+describe("a very long text", () => {
+  /** Text with no spaces that no detector marks. */
+  const dull = (length: number) => "lorem.ipsum.".repeat(length / 12)
+
+  it("is marked once for a secret at any place in it", () => {
+    for (const before of [0, 30_000, 65_530, 100_000, 131_070]) {
+      const key = ["sk", "T3stK3yForR0ckyMarks01"].join("-")
+      expect(inText(`${dull(before)} ${key} ${dull(90_000)}`)).toEqual([`secret: ${key}`])
+    }
+  })
+
+  it.each([
+    ["a PDF", "JVBERi0"],
+    ["other base64", ""],
+  ])("is scanned when it is 12 MB of %s", (_case, head) => {
+    const base64 = head + randomBytes(9_000_000).toString("base64")
+    const line = JSON.stringify({ data: base64, to: "grace@hailmary.org" })
+    const marks = findMarks(detector([], []), [line], 0).map(({ start, end, kind }) => [kind, end - start])
+    expect(marks).toEqual([...(head ? [] : [["secret", base64.length]]), ["personal", 18]])
   })
 })

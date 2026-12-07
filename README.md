@@ -99,7 +99,7 @@ rocky rescan [<repo folder>]   # "Amaze! Scanned human-hum again: 4 new marks in
 
 `rocky rescan` scans every stored session of the repo again, with the current detectors and client rules: run it after you add a client rule or update rocky. It adds marks and removes none.
 
-The scan runs after the transcript is stored, so a scan that fails loses nothing; the next turn end scans those lines. It reads about 4 MB of transcript a second.
+The scan runs after the transcript is stored, so a scan that fails loses nothing; the next turn end scans those lines. A text the detectors cannot read, which takes one of many MB, is marked `secret` as a whole (`by` is `unscanned`). Only transcripts and Notes are scanned: `session.json`, `repo.json`, and the first prompt an unrecorded session keeps in `pending/` get no marks. The scan reads about 4 MB of transcript a second.
 
 ## Store
 

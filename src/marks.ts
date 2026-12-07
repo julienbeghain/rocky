@@ -71,7 +71,7 @@ function places(text: string, part: string): Found[] {
 /** The marks in a line, or in any JSON. Each text is scanned as it reads, then marked where the line writes it. */
 function jsonMarks(detect: Detector, line: string): Sensitive[] {
   const marks = textsIn(line).flatMap((text) => {
-    const found = detect(text).sort((a, b) => a.start - b.start)
+    const found = scanned(detect, text).sort((a, b) => a.start - b.start)
     if (found.length === 0) return []
     const place = placesInLine(text)
     return found.map((mark) => ({ ...mark, start: place(mark.start), end: place(mark.end) }))
@@ -81,12 +81,31 @@ function jsonMarks(detect: Detector, line: string): Sensitive[] {
   return marks.map((mark) => ({ ...mark, start: bytes[mark.start]!, end: bytes[mark.end]! }))
 }
 
+/** What `detect` finds. A text it fails on is a secret, whole, and costs the other texts nothing. */
+function scanned(detect: Detector, text: Text): Sensitive[] {
+  try {
+    return detect(text)
+  } catch {
+    return [{ start: 0, end: text.value.length, kind: "secret", by: "unscanned" }]
+  }
+}
+
 const as = (kind: Kind, found: Found[]): Sensitive[] => found.map(({ start, end, by }) => ({ start, end, kind, by }))
+
+/** The containers already looked at: an object can have thousands of texts, and thousands of keys. */
+const inCredentials = new WeakMap<Container, boolean>()
 
 /** True inside an object that names a host and a user, at any depth. */
 function isInCredentials(container: Container | null): boolean {
-  for (let box = container; box; box = box.in) if (isCredentialObject(box.keys)) return true
-  return false
+  const boxes: Container[] = []
+  let box = container
+  while (box && !inCredentials.has(box) && !isCredentialObject(box.keys)) {
+    boxes.push(box)
+    box = box.in
+  }
+  const answer = box !== null && (inCredentials.get(box) ?? true)
+  for (const seen of box ? [...boxes, box] : boxes) inCredentials.set(seen, answer)
+  return answer
 }
 
 const PERSONAL: [by: string, pattern: RegExp][] = [

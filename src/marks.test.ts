@@ -106,6 +106,28 @@ describe("a recorded Session", () => {
   })
 })
 
+describe("a Session with an attachment of 12 MB", () => {
+  // Base64 as Claude Code stores a PDF, and a header whose value is longer than its detector can read.
+  it.each([
+    ["a PDF", (base64: string) => `JVBERi0${base64}`, []],
+    ["a text no detector can read to its end", (base64: string) => `Authorization: Bearer ${base64}`, ["secret"]],
+  ])("gets its other marks when it is recorded, in a Snapshot and in a rescan: %s", async (_case, written, kinds) => {
+    const { box, dir, session } = await watched()
+    session.prompt(written("Ab1/cdE+".repeat(1_500_000)))
+    session.prompt("Mail grace@hailmary.org.")
+    const kindsMarked = () => marked(box, dir, session.id).map((mark) => (mark.length < 100 ? mark : mark.split(":")[0]))
+
+    await hookFor(box, session)
+    expect(kindsMarked()).toEqual([...kinds, "personal: grace@hailmary.org"])
+
+    box.write(".local/share/rocky/clients.txt", "Mail\n")
+    const asked = await box.run(["snapshot", "--note", "Ask stratt@hailmary.org."], { cwd: dir, env: { CLAUDE_CODE_SESSION_ID: session.id } })
+    expect(asked.code).toBe(0)
+    expect((await box.run(["rescan", dir])).code).toBe(0)
+    expect(kindsMarked()).toEqual([...kinds, "client: Mail", "personal: grace@hailmary.org"])
+  })
+})
+
 describe("rocky mark", () => {
   it("marks a text in every place it appears in the Repo's store, and in what is recorded later", async () => {
     const { box, dir, session } = await watched()

@@ -44,12 +44,13 @@ type Span = { start: number; end: number }
  * that names a host and a user, where a bare `password` key is a credential.
  */
 export function findSecrets(text: string, key: string | null, inCredentials: () => boolean): Found[] {
-  if ((key !== null && isStructuralKey(key)) || IMAGE.test(text)) return []
+  if (isImage(text)) return []
+  if (key !== null && isStructuralKey(key)) return merged(scan(text, KNOWN_SHAPES))
   if (key === null || !CREDENTIAL_KEY_WORD.test(key)) return merged(scan(text))
+  const whole = [{ start: 0, end: text.length, by: "credential-key" }]
+  if (text.length >= 6 && isLooseCredential(key, text)) return whole
   const found = [...scan(text), ...scanUnderKey(text, key)]
-  if (found.length === 0 && isCredentialKey(key, inCredentials()) && isRealValue(key, text)) {
-    return [{ start: 0, end: text.length, by: "credential-key" }]
-  }
+  if (found.length === 0 && isCredentialKey(key, isEnvPassword(key) || inCredentials()) && isRealValue(key, text)) return whole
   return merged(found)
 }
 
@@ -63,8 +64,9 @@ export function isCredentialObject(keys: string[]): boolean {
   )
 }
 
-const PASSES: [name: string, pass: (text: string) => Span[]][] = [
-  ["entropy", highEntropy],
+type Pass = [name: string, pass: (text: string) => Span[]]
+
+const KNOWN_SHAPES: Pass[] = [
   ["provider-token", providerTokens],
   ["vendor-token", vendorTokens],
   ["credentialed-uri", credentialedUris],
@@ -73,9 +75,10 @@ const PASSES: [name: string, pass: (text: string) => Span[]][] = [
   ["credential-value", credentialValues],
   ["credential-value", looseCredentials],
 ]
+const PASSES: Pass[] = [["entropy", highEntropy], ...KNOWN_SHAPES]
 
-function scan(text: string): Found[] {
-  return PASSES.flatMap(([by, pass]) => pass(text).map(({ start, end }) => ({ start, end, by })))
+function scan(text: string, passes = PASSES): Found[] {
+  return passes.flatMap(([by, pass]) => pass(text).map(({ start, end }) => ({ start, end, by })))
 }
 
 /** Scans a text as the `"key":"text"` it came from, so that a key such as Authorization counts. */
@@ -91,7 +94,7 @@ function scanUnderKey(text: string, key: string): Found[] {
 }
 
 /** Joins spans that touch or overlap; each keeps the pass of its first, largest span. */
-function merged(found: Found[]): Found[] {
+export function merged(found: Found[]): Found[] {
   const spans: Found[] = []
   for (const next of found.filter(({ start, end }) => start < end).sort((a, b) => a.start - b.start || b.end - a.end)) {
     const last = spans.at(-1)
@@ -113,7 +116,7 @@ function spansOf(text: string, pattern: RegExp, group?: string): (Span & { match
 // Keys
 
 /** Stems of the words that make a key worth scanning together with its value. */
-const CREDENTIAL_KEY_WORD = /access|api|auth|cred|key|secret|token|passw|psw|pw/i
+const CREDENTIAL_KEY_WORD = /access|api|auth|cred|key|secret|token|pass|psw|pw/i
 
 /**
  * Keys whose text reads as random but is no secret: signatures and ids. An AWS
@@ -124,8 +127,16 @@ function isStructuralKey(key: string): boolean {
   return /signature$/.test(form) || (/(?:^|_)(?:uu)?ids?$/.test(form) && !isAccessKeyId(form))
 }
 
-/** A whole text that is a base64 PNG, JPEG, GIF, WebP or PDF, as a tool result holds it. */
-const IMAGE = /^(?:data:[a-z]+\/[a-z]+;base64,)?(?:iVBORw0KGgo|\/9j\/|R0lGOD|UklGR|JVBERi0)[A-Za-z0-9+/]{100,}={0,2}$/
+const IMAGE_HEAD = /^(?:data:[a-z]{1,40}\/[a-z]{1,40};base64,)?(?:iVBORw0KGgo|\/9j\/|R0lGOD|UklGR|JVBERi0)[A-Za-z0-9+/]{100}/
+
+/** True for a whole text that is a base64 PNG, JPEG, GIF, WebP or PDF, as a tool result holds it. */
+function isImage(text: string): boolean {
+  const head = IMAGE_HEAD.exec(text)?.[0]
+  if (head === undefined) return false
+  const rest = text.slice(head.length)
+  const end = rest.search(/[^A-Za-z0-9+/]/)
+  return end === -1 || /^={1,2}$/.test(rest.slice(end))
+}
 
 const DB_PASSWORD_KEY =
   "(?:db|database|pg|postgres|postgresql|mysql|mariadb|redis|mongo|mongodb|sqlserver|mssql|jdbc)" +
@@ -137,7 +148,10 @@ const SECRET_KEY =
   "consumer[_-]*secret|secret[_-]*key|secret[_-]*access[_-]*key|private[_-]*key|ssh[_-]*key)|(?:[a-z0-9]+[_-]+)+(?:secret|token))"
 
 const SENSITIVE_KEY = new RegExp(`^(?:${DB_PASSWORD_KEY}|${SECRET_KEY})$`)
-const PASSWORD_KEY = /^(?:password|passwd|pwd)$/
+/** A password's key, with any prefix: `smtp_password`, `user_pass`. Entire knows only the bare names. */
+const PASSWORD_KEY = /(?:^|_)(?:password|passwd|pwd|pass|passphrase)$/
+/** Names an env file gives a password, whatever the value looks like. */
+const ENV_PASSWORD = /^(?:[A-Z0-9_]+_)?(?:PASSWORD|PASSWD|PASSPHRASE)$/
 const PASSWORD_WORD = /(?:^|_)(?:pass|passwd|password|pwd|passphrase)(?:_|$)/
 const ACCESS_KEY_STEM = /^(?:[a-z0-9]+_)*access_key_(?:id|account)$/
 /** `next_page_token` and the like: pagination and debug handles, not credentials. */
@@ -163,6 +177,8 @@ function isCredentialKey(key: string, passwordContext: boolean): boolean {
       !HARMLESS_TOKEN.test(form) && (SENSITIVE_KEY.test(form) || isAccessKeyId(form) || (passwordContext && PASSWORD_KEY.test(form)))
   )
 }
+
+const isEnvPassword = (key: string) => ENV_PASSWORD.test(key)
 
 function isAccessKeyId(form: string): boolean {
   return ACCESS_KEY_STEM.test(form)
@@ -267,6 +283,20 @@ function namesPassword(key: string): boolean {
 
 const TOKEN = /[A-Za-z0-9+_=-]{10,}/g
 
+/**
+ * The runs of at least `min` characters between matches of `other`. A pattern for
+ * the run itself, such as TOKEN, overflows the stack on a run of several MB.
+ */
+function runs(text: string, other: RegExp, min: number): Span[] {
+  const spans: Span[] = []
+  let start = 0
+  for (const { index } of text.matchAll(other)) {
+    if (index - start >= min) spans.push({ start, end: index })
+    start = index + 1
+  }
+  return text.length - start >= min ? [...spans, { start, end: text.length }] : spans
+}
+
 /** Above this many bits of Shannon entropy per character, a token reads as random. */
 const ENTROPY_THRESHOLD = 4.5
 
@@ -288,7 +318,7 @@ const CONTENT_DIGEST =
 /** Tokens, and base64 runs that contain a slash, that read as random. */
 function highEntropy(whole: string): Span[] {
   const text = whole.replace(CONTENT_DIGEST, (digest) => " ".repeat(digest.length))
-  const tokens = spansOf(text, TOKEN)
+  const tokens = runs(text, /[^A-Za-z0-9+_=-]/g, 10)
     .map(({ start, end }) => ({ start: afterEscape(text, start), end }))
     .filter(({ start, end }) => isRandomToken(text.slice(start, end)))
   return [...tokens, ...slashedBase64(text)]
@@ -318,13 +348,16 @@ function afterEscape(text: string, start: number): number {
 /** A path part that random base64 almost never holds: a word, a long hex name, or a version with a build suffix. */
 const PATH_PART = /^(?:[A-Z]?[a-z]{3,}|[0-9a-f]{16,}|[0-9]+\+[a-z]{3,})$/
 
+/** No path is longer than 4096 characters, and base64 that is has such a part by chance. */
+const isPath = (run: string) => run.length <= 4096 && run.split("/").some((part) => PATH_PART.test(part))
+
 /** Base64 runs scored whole across their slashes: the parts between slashes are often too short to score. */
 function slashedBase64(text: string): Span[] {
-  return spansOf(text, /[A-Za-z0-9+/]{18,}={0,2}/g)
-    .map(({ start, end }) => ({ start: afterEscape(text, start), end }))
+  return runs(text, /[^A-Za-z0-9+/]/g, 18)
+    .map(({ start, end }) => ({ start: afterEscape(text, start), end: end + /^={0,2}/.exec(text.slice(end, end + 2))![0].length }))
     .filter(({ start, end }) => {
       const run = text.slice(start, end)
-      return run.length >= 20 && run.includes("/") && !run.split("/").some((part) => PATH_PART.test(part)) && isRandom(run)
+      return run.length >= 20 && run.includes("/") && !isPath(run) && isRandom(run)
     })
 }
 
@@ -364,8 +397,8 @@ const VENDOR_TOKENS = [
   /(?:[sr]k_(?:live|test)|whsec)_[A-Za-z0-9]{16,}/g,
   /AIza[\w-]{35}/g,
   /npm_[A-Za-z0-9]{36}/g,
-  // JSON Web Tokens.
-  /eyJ[\w-]{8,}\.eyJ[\w-]{8,}\.[\w-]*/g,
+  // JSON Web Tokens. One starts only where a run of its characters does, or eyJeyJeyJ… goes quadratic.
+  /(?:(?<=\\[bfnrt])|(?<![\w-]))eyJ[\w-]{8,}\.eyJ[\w-]{8,}\.[\w-]*/g,
 ]
 
 function vendorTokens(text: string): Span[] {
@@ -492,7 +525,7 @@ function assignedCredentials(text: string): Span[] {
   for (const { end, match } of spansOf(text, ASSIGNMENT)) {
     const { key, separator } = match.groups!
     // A key inside the last value is already covered by it.
-    if (end <= (values.at(-1)?.end ?? 0) || !isCredentialKey(key!, /^PASSW(?:OR)?D$/.test(key!))) continue
+    if (end <= (values.at(-1)?.end ?? 0) || !isCredentialKey(key!, isEnvPassword(key!))) continue
     const value = assignedValue(text, key!, separator!, end)
     if (value) values.push(value)
   }
@@ -530,9 +563,10 @@ function isCodeExpression(value: string): boolean {
   return /^[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)+$/.test(value) && isCredentialKey(value.slice(value.lastIndexOf(".") + 1), false)
 }
 
+/** The value is only looked at, so that one value can hold the next key: `note: 'tis api_key: …`. */
 const LOOSE_PAIR = new RegExp(
   String.raw`${KEY_START}(?<key>[A-Za-z_][\w.-]{0,127})\\?["']?[ \t]{0,8}(?::=|=>|[:=])[ \t]{0,8}` +
-    String.raw`(?:\\?["'](?<quoted>[^"'\\\r\n]{6,1024})|(?<bare>[^\s,;&"'\x60{}()[\]\\]{6,1024}))`,
+    String.raw`(?=\\?(?<quote>["'])(?<quoted>(?:(?!\k<quote>)[^\\\r\n]){6,1024}(?=\k<quote>)|[^"'\\\r\n]{6,1024})|(?<bare>[^\s,;&"'\x60{}()[\]\\]{6,1024}))`,
   "dg"
 )
 
@@ -541,12 +575,15 @@ const LOOSE_PAIR = new RegExp(
  * text, and a plain `password=…`. The value must hold a digit, which keeps code out.
  */
 function looseCredentials(text: string): Span[] {
-  return ["quoted", "bare"].flatMap((group) =>
-    spansOf(text, LOOSE_PAIR, group).filter(({ match }) => {
-      const value = match.groups![group]!
-      return /\d/.test(value) && isCredentialKey(match.groups!.key!, true) && isRealValue(match.groups!.key!, value) && !isCodeExpression(value)
-    })
-  )
+  const found = (group: string) =>
+    spansOf(text, LOOSE_PAIR, group).filter(({ match }) => isLooseCredential(match.groups!.key!, match.groups![group]!))
+  // Only after `=`, where the next pair has one too and so ends the value.
+  const bare = found("bare").map(({ start, end }) => ({ start, end: text[start - 1] === "=" ? pastSeparators(text, end) : end }))
+  return [...found("quoted"), ...bare]
+}
+
+function isLooseCredential(key: string, value: string): boolean {
+  return /\d/.test(value) && isCredentialKey(key, true) && !isWorkingFolder(key, value) && isRealValue(key, value) && !isCodeExpression(value)
 }
 
 /** A literal piped into a command that stores a secret: `printf 'v' | cli secrets put KEY`. */
