@@ -17,9 +17,11 @@ rocky doctor
 
 `rocky install` adds four hooks (SessionStart, Stop, PreCompact, SessionEnd) to the user-level settings of each Claude Code config folder in use, and to no repo's settings. Each hook runs `rocky hook <event>`. Running it again changes nothing. It keeps every hook and setting already there.
 
-A config folder is in use when it is `~/.claude`, the folder `CLAUDE_CONFIG_DIR` names, or a `~/.claude-*` folder that holds a `settings.json`. A `settings.json` that is a symlink to another is handled once, through its target.
+It also writes the `/rocky record` command to `skills/rocky/SKILL.md` in each config folder. That file is rocky's: each install replaces any other version of it.
 
-`rocky doctor` says "Fist my bump." when every hook is in place. Otherwise it names each missing hook, broken symlink or unreadable settings file, with its fix, and exits 1.
+A config folder is in use when it is `~/.claude`, the folder `CLAUDE_CONFIG_DIR` names, or a `~/.claude-*` folder that holds a `settings.json`. A `settings.json` or `skills` folder that is a symlink to another is handled once, through its target.
+
+`rocky doctor` says "Fist my bump." when every hook and the `/rocky record` command are in place. Otherwise it names each missing hook, missing or outdated command, broken symlink or unreadable settings file, with its fix, and exits 1.
 
 ## Watching
 
@@ -34,11 +36,28 @@ The folder defaults to the current one. With no answer, the question comes again
 
 ## Recording
 
-In a watched repo, rocky records every session that edits a file there, from the end of the first turn that edits one. At each turn end (the Stop hook), before compaction (PreCompact) and at session end, it adds the transcript lines written since the last time, its subagent runs' included. A session that edits files in two watched repos is stored in full in each; a repo it only read gets nothing. A session in a repo you did not watch, or one that edits nothing, is not stored.
-
-The exception is a session whose agent takes a Snapshot by hand (see **Snapshots**). It is recorded in the repo the Snapshot names, watched or not and whatever it edits, and each later turn is added there too.
+In a watched repo, rocky records every session that edits a file there, from the end of the first turn that edits one. At each turn end (the Stop hook), before compaction (PreCompact) and at session end, it adds the transcript lines written since the last time, its subagent runs' included. A session that edits files in two watched repos is stored in full in each; a repo it only read gets nothing. A session in a repo you did not watch, or one that edits nothing, is not stored, unless you ask (see **Recording on request**).
 
 An edit is an Edit or Write call whose result is not an error, in the session or in any of its subagent runs. A failed edit does not count, and nor does a file changed through Bash, yet.
+
+## Recording on request
+
+To keep a session that rocky does not record by itself, such as a grilling, research or a review, type this in it:
+
+```
+/rocky record <repo>   # a folder, or a name the agent finds the folder of
+```
+
+The agent writes a Note and runs `rocky record [<repo folder>] --note "<note>"`. The whole session is then recorded in that repo, watched or not and whatever it edits: the turns so far, and each later one until it ends. The session can have started anywhere, outside any git repo too. The request also takes a Snapshot that carries the Note. So does `rocky snapshot`, which records the session in the same way (see **Snapshots**).
+
+For a session you forgot:
+
+```sh
+rocky pending [<repo folder>]                         # the unrecorded sessions of the last 30 days, oldest first
+rocky pending [<repo folder>] --record <session id>   # "Amaze! Session 3f2a… recorded in human-hum."
+```
+
+A repo's list holds each session that started in it or edited it, and that its store does not hold, from the end of the session's first turn. The repo can be watched, ignored or without an answer. Each line shows the start time, id, start folder and first prompt. rocky keeps no transcript of these sessions: once Claude Code deletes the source (after 30 days by default), the line says "no longer recordable". A session picked this way gets no Snapshot, because the repo has moved on since. A session that started outside any git repo and edited none is in no list.
 
 ## Snapshots
 
@@ -72,11 +91,12 @@ The store is part of rocky's interface: you and your agents can open and grep it
       transcript.jsonl.gz            the session's transcript, byte for byte
       subagents/agent-<id>.jsonl.gz  each subagent run's transcript, byte for byte
       snapshots/<snapshot-id>.json   id, at, kind (by-hand, pre-compact or session-end), anchor (head, branch, mergeBase), note
+    pending/<session-id>.json        an unrecorded session: id, folder, started, prompt (the first one), transcript (the source path)
 ```
 
 Each store is named by the repo's root commit (the oldest, if it has several), so a re-clone, a worktree or a renamed remote finds the same store. `repo.json` holds the display name (the remote URL's last part, or the folder name), the remote URL and your watch answer. A repo with no commits is stored under `folder-<hash>/`, with its folder in `repo.json`; the next time rocky looks at the repo after its first commit, it moves the store to `<root-sha>/`.
 
-A transcript is stored whole and unredacted, as Claude Code wrote it. Each turn end appends the new lines as one more gzip member, so `gzip -dc transcript.jsonl.gz` prints the exact source lines; a last line Claude Code is still writing waits for the next turn end. `session.json` counts, for each stored file, the source bytes copied (`source`) and the stored file's size after them (`stored`). `requested` is there only when a Snapshot made by hand asked to record the session: it is the clone or worktree that Snapshot named.
+A transcript is stored whole and unredacted, as Claude Code wrote it. Each turn end appends the new lines as one more gzip member, so `gzip -dc transcript.jsonl.gz` prints the exact source lines; a last line Claude Code is still writing waits for the next turn end. `session.json` counts, for each stored file, the source bytes copied (`source`) and the stored file's size after them (`stored`). `requested` is there only when the session was recorded on request: it is the clone or worktree the request named. A session's `pending/` file goes when the session is recorded.
 
 In a Snapshot's `anchor`, `head` is null before the first commit, `branch` is null on a detached `HEAD`, and `mergeBase` is null when rocky finds no default branch or no shared commit. Only a Snapshot made by hand has a `note`.
 
@@ -92,7 +112,7 @@ One real session, measured: 3.4 MB of transcript (with one subagent run) takes 0
 
 ## Hooks
 
-`rocky hook <event>` reads the hook payload from stdin. At SessionStart in a repo with no answer, it prints context that tells the agent to ask the watch question. At Stop, PreCompact and SessionEnd, it records the session as **Recording** describes; the last two also take a Snapshot. It always exits 0, so it never blocks the agent. Errors go to `~/.local/share/rocky/rocky.log`, without the payload, which can hold secrets.
+`rocky hook <event>` reads the hook payload from stdin. At SessionStart in a repo with no answer, it prints context that tells the agent to ask the watch question. At Stop, PreCompact and SessionEnd, it records the session as **Recording** describes, or lists it as unrecorded; the last two also take a Snapshot of a recorded one. It always exits 0, so it never blocks the agent. Errors go to `~/.local/share/rocky/rocky.log`, without the payload, which can hold secrets.
 
 ## Develop
 
@@ -100,4 +120,4 @@ One real session, measured: 3.4 MB of transcript (with one subagent run) takes 0
 pnpm check   # typecheck, tests, fallow
 ```
 
-The CLI enters through one function, `main(argv, { stdin, env, cwd })` in `src/main.ts`; `bin/rocky.ts` is a thin wrapper. `src/claude-code.ts` owns every Claude Code format, `src/recorder.ts` (`handle(event)`) is the only writer to the store, and `src/store.ts` owns every read and write of the store files and the index. Tests drive `main` against a temp HOME and temp git repos (`src/testing/harness.ts`), with the time set through `ROCKY_NOW`, with a session trimmed from real transcripts and scrubbed (`src/testing/fixtures/claude-code/`, see its README), and made-up transcripts in the same shape for edge cases (`src/testing/transcript.ts`). Every string rocky shows lives in `src/voice.ts`.
+The CLI enters through one function, `main(argv, { stdin, env, cwd })` in `src/main.ts`; `bin/rocky.ts` is a thin wrapper. `src/claude-code.ts` owns every Claude Code format, `src/recorder.ts` (`handle(event)`) is the only writer to the store, and `src/store.ts` owns every read and write of the store files and the index. Tests drive `main` against a temp HOME and temp git repos (`src/testing/harness.ts`), with the time set through `ROCKY_NOW`, with a session trimmed from real transcripts and scrubbed (`src/testing/fixtures/claude-code/`, see its README), and made-up transcripts in the same shape for edge cases (`src/testing/transcript.ts`). Every string rocky shows lives in `src/voice.ts`, and the `/rocky record` command in `skills/rocky/SKILL.md`.
