@@ -9,6 +9,8 @@ import { detector, findMarks } from "./marks.ts"
 
 const HEX = "0f1e2d3c4b5a69788796a5b4c3d2e1f0"
 const RANDOM = "q7Zt2LxV9bKf4RmC8wYp1HsD6nGj3TaE5uQ"
+/** The length of each text in the sweep for slow scans. */
+const SWEPT = 100_000
 const pem = (name: string) => `-----${name} RSA PRIVATE KEY-----`
 
 /** What the detectors mark in one Transcript line, each as its kind and the bytes it covers. */
@@ -159,6 +161,34 @@ describe("a line", () => {
     marksIn({ text, api_key: text })
     expect(performance.now() - start).toBeLessThan(5000)
   })
+
+  // A scan whose cost grows with the square of the text holds the Stop hook for
+  // minutes, and such a pattern often needs a head or a tail to run at all. So
+  // this tries every piece in every setting. Scans of this size take
+  // milliseconds; a quadratic one takes a second or more.
+  it.each([
+    ["alone", "", ""],
+    ["before a password", "", " password=x"],
+    ["after a connection string's head", "server=a;user id=b;", ""],
+    ["after an open quote", 'api_key="', ""],
+    ["between a URI and its host", "postgres://a:", "@db/x"],
+  ])("of any repeated piece, %s, is scanned in step with its length", (_case, head, tail) => {
+    const starts = ["a", "eyJ", "pwd", "password", "api_key", "server", "jdbc:a", "redis://a", "Bearer a", "a@b", "+44 20", "-----BEGIN"]
+    const ends = ["", " ", "=", "={;", "=\"", "='", ";", ":", "/", "@", ".", "-", "\\", "\n"]
+    const took = (text: string) => {
+      const start = performance.now()
+      inText(text)
+      return performance.now() - start
+    }
+    const slow = starts
+      .flatMap((start) => ends.map((end) => start + end))
+      .filter((piece) => {
+        const text = head + piece.repeat(SWEPT / piece.length) + tail
+        // Timed again when slow, so that a busy machine does not fail the test.
+        return took(text) > 400 && took(text) > 400
+      })
+    expect(slow).toEqual([])
+  }, 60_000)
 
   it("with thousands of keys that name credentials is scanned in seconds, not hours", () => {
     const entry = Object.fromEntries(Array.from({ length: 8000 }, (_, i) => [`src/api/key${i}.ts`, "ok"]))
