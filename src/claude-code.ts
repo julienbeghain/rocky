@@ -255,11 +255,14 @@ function completeLines(file: string): Buffer {
 /** A tool the agent called in a Turn, when it did, and the file it edited, if it edited one. */
 type ToolCall = { id: string; at: string | null; tool: string; file: string | null }
 
-/** One prompt and the agent's work until it stops: in the main Transcript (`run` null) or in a Subagent run. */
-type Turn = { run: string | null; turn: number; at: string | null; prompt: string; calls: ToolCall[] }
+/**
+ * One prompt and the agent's work until it stops, with the text it wrote (`said`)
+ * and its tool calls: in the main Transcript (`run` null) or in a Subagent run.
+ */
+type Turn = { run: string | null; turn: number; at: string | null; prompt: string; said: string[]; calls: ToolCall[] }
 
 /** What rocky reads from a Session's Transcript files. */
-export type Session = { cwd: string | null; started: string | null; ended: string | null; turns: Turn[] }
+export type Session = { title: string | null; cwd: string | null; started: string | null; ended: string | null; turns: Turn[] }
 
 /**
  * Reads a Session from its Transcript files. A Turn starts at each prompt the
@@ -268,7 +271,7 @@ export type Session = { cwd: string | null; started: string | null; ended: strin
  * comes from the call's own `file_path`.
  */
 export function readSession(files: TranscriptFile[]): Session {
-  const session: Session = { cwd: null, started: null, ended: null, turns: [] }
+  const session: Session = { title: null, cwd: null, started: null, ended: null, turns: [] }
   for (const file of files) session.turns.push(...readTurns(file, session))
   return session
 }
@@ -283,21 +286,30 @@ export function openingOf({ cwd, started, turns }: Session): Opening | null {
 }
 
 /** A prompt as the owner typed it: Claude Code wraps a slash command and its arguments in tags. */
-function typed(prompt: string): string {
+export function typed(prompt: string): string {
   const [, command] = /<command-name>(.*?)<\/command-name>/s.exec(prompt) ?? []
   const [, args] = /<command-args>(.*?)<\/command-args>/s.exec(prompt) ?? []
   return command && /^<command-(name|message)>/.test(prompt) ? `${command} ${args ?? ""}`.trim() : prompt
 }
 
-/** One Transcript file's Turns. The main file also gives the Session its folder and times. */
+/** One Transcript file's Turns. The main file also gives the Session its title, folder and times. */
 function readTurns({ run, lines }: TranscriptFile, session: Session): Turn[] {
   const turns: Turn[] = []
   const edits: Edits = new Map()
-  for (const entry of lines.toString("utf8").split("\n").flatMap(parseLine)) {
+  const entries = lines.toString("utf8").split("\n").flatMap(parseLine)
+  if (run === null) session.title = titleOf(entries)
+  for (const entry of entries) {
     if (run === null) noteSession(session, entry)
     readEntry(entry, run, turns, edits)
   }
   return turns
+}
+
+/** The last title the owner gave a Session, else the last one Claude Code made, or null when it has none. */
+function titleOf(entries: Record<string, unknown>[]): string | null {
+  const last = (type: string) => entries.findLast((entry) => entry.type === type)
+  const title = last("custom-title")?.customTitle ?? last("ai-title")?.aiTitle
+  return typeof title === "string" ? title : null
 }
 
 /** Edit and Write calls waiting for their result, by tool call id, with the file each one names. */
@@ -305,16 +317,22 @@ type Edits = Map<string, { call: ToolCall; file: string }>
 
 const EDIT_TOOLS = new Set(["Edit", "Write"])
 
-/** Adds what one Transcript line holds: a prompt that starts a Turn, tool calls, or tool results. */
+/** Adds what one Transcript line holds: a prompt that starts a Turn, the agent's text, tool calls, or tool results. */
 function readEntry(entry: Record<string, unknown>, run: string | null, turns: Turn[], edits: Edits): void {
   const content = isObject(entry.message) ? entry.message.content : undefined
   if (entry.type === "user" && isPrompt(entry, content)) {
-    turns.push({ run, turn: (turns.at(-1)?.turn ?? 0) + 1, at: timestamp(entry), prompt: promptText(content), calls: [] })
+    turns.push({ run, turn: (turns.at(-1)?.turn ?? 0) + 1, at: timestamp(entry), prompt: texts(content).join("\n"), said: [], calls: [] })
   } else if (entry.type === "assistant") {
-    for (const block of toolUses(content)) addCall(block, lastTurn(turns, run, entry), entry, edits)
+    addWork(entry, content, () => lastTurn(turns, run, entry), edits)
   } else if (entry.type === "user") {
     markEdits(content, edits)
   }
+}
+
+/** Adds the agent's text and tool calls in one line to their Turn. A line with neither, such as thinking, starts no Turn. */
+function addWork(entry: Record<string, unknown>, content: unknown, turn: () => Turn, edits: Edits): void {
+  for (const text of texts(content)) turn().said.push(text)
+  for (const block of toolUses(content)) addCall(block, turn(), entry, edits)
 }
 
 /** Adds a tool call to its Turn; an Edit or Write call also waits in `edits` for its result. */
@@ -325,9 +343,9 @@ function addCall(block: ToolUse, turn: Turn, entry: Record<string, unknown>, edi
   if (EDIT_TOOLS.has(call.tool) && typeof file === "string") edits.set(call.id, { call, file: resolve(cwdOf(entry), file) })
 }
 
-/** The Turn under way; tool calls before the first prompt go in a Turn 0 with no prompt. */
+/** The Turn under way; the agent's text and tool calls before the first prompt go in a Turn 0 with no prompt. */
 function lastTurn(turns: Turn[], run: string | null, entry: Record<string, unknown>): Turn {
-  if (turns.length === 0) turns.push({ run, turn: 0, at: timestamp(entry), prompt: "", calls: [] })
+  if (turns.length === 0) turns.push({ run, turn: 0, at: timestamp(entry), prompt: "", said: [], calls: [] })
   return turns.at(-1)!
 }
 
@@ -383,9 +401,9 @@ function isPrompt(entry: Record<string, unknown>, content: unknown): boolean {
   return typeof content === "string" || (Array.isArray(content) && !content.some((block) => isObject(block) && block.type === "tool_result"))
 }
 
-function promptText(content: unknown): string {
-  if (typeof content === "string") return content
-  return (content as unknown[])
-    .flatMap((block) => (isObject(block) && block.type === "text" && typeof block.text === "string" ? [block.text] : []))
-    .join("\n")
+/** The texts in a message: not its thinking, tool calls or tool results. */
+function texts(content: unknown): string[] {
+  if (typeof content === "string") return [content]
+  if (!Array.isArray(content)) return []
+  return content.flatMap((block) => (isObject(block) && block.type === "text" && typeof block.text === "string" ? [block.text] : []))
 }
