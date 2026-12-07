@@ -25,6 +25,7 @@ export function handle(event: SessionEvent | RecordRequest, home: string, now: s
   if ("repo" in event) return record(event, [event.repo], files, home, now)
   const session = readSession(files)
   const { session: id, transcript } = event
+  // A Repo is seen from the clone or worktree edited last, else from the one a request named.
   const repos = findRepos([...editedFolders(session), ...requestedFolders(home, id)])
   const belongs = (repo: Repo) => answerFor(home, repo) === "watch" || isRequested(home, repo, id)
   const snapshots = record(event, repos.filter(belongs), files, home, now)
@@ -46,10 +47,7 @@ function record(event: SessionEvent | RecordRequest, repos: Repo[], files: Trans
   })
 }
 
-/**
- * The folders a Session edited a file in, the last edit first, so that a Repo is
- * seen from the clone or worktree edited last. A folder it only read is not one.
- */
+/** The folders a Session edited a file in, the last edit first. A folder it only read is not one. */
 function editedFolders(session: Session): string[] {
   const calls = session.turns.flatMap((turn) => turn.calls)
   return calls.sort((a, b) => (b.at ?? "").localeCompare(a.at ?? "")).flatMap((call) => (call.file ? dirname(call.file) : []))

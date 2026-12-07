@@ -115,7 +115,7 @@ rocky forget <session-id> [<repo folder>]         # asks, and deletes nothing ye
 rocky forget <session-id> [<repo folder>] --yes   # "Session <session-id> is gone from human-hum. rocky forgets."
 ```
 
-It deletes the session's folder, with its Snapshots and their Notes, and its rows in the index (a damaged index is rebuilt). Only this repo's store changes: a session recorded in two repos has a copy in each. Claude Code's own transcript stays. End a session before you forget it: while it is open, its next turn end can record it again.
+It deletes the session's folder, with its Snapshots and their Notes, and its rows in the index (a damaged index is rebuilt). Only this repo's store changes: a session recorded in two repos has a copy in each. Claude Code's own transcript stays. End a session before you forget it: while it is open, its next turn end can record it again, or list it as unrecorded.
 
 One real session, measured: 3.4 MB of transcript (with one subagent run) takes 0.8 MB in the store; a long one of 24.8 MB (14 subagent runs) takes 6.0 MB.
 
