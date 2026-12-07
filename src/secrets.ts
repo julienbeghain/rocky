@@ -29,9 +29,12 @@
 //   `vendorTokens` and `looseCredentials` are rocky's own stand-in for it, for the
 //   formats that Entire's other passes miss.
 // - Entire leaves out texts under path keys and every key that ends in "id", so as
-//   not to damage them. A mark damages nothing, so fewer texts are left out here.
+//   not to damage them. A mark damages nothing: here an id or a signature is still
+//   scanned, for all but entropy.
 // - Go's regexes run in linear time and JavaScript's do not, so each repeat that
-//   could go quadratic on a long text has an upper bound here.
+//   could go quadratic on a long text has an upper bound here, and the runs that
+//   can be as long as the text (`runs`, `isImage`) are found without a repeat.
+// - Entire knows a password by its bare key or a database's. Here any prefix will do.
 
 /** A span of a text, and the name of the pass that found it. */
 export type Found = { start: number; end: number; by: string }
@@ -105,7 +108,7 @@ export function merged(found: Found[]): Found[] {
 }
 
 /** The spans of a pattern's matches, or of one named group in them. */
-function spansOf(text: string, pattern: RegExp, group?: string): (Span & { match: RegExpExecArray })[] {
+export function spansOf(text: string, pattern: RegExp, group?: string): (Span & { match: RegExpExecArray })[] {
   return [...text.matchAll(pattern)].flatMap((match) => {
     if (group === undefined) return [{ start: match.index, end: match.index + match[0].length, match }]
     const range = match.indices?.groups?.[group]
@@ -119,7 +122,7 @@ function spansOf(text: string, pattern: RegExp, group?: string): (Span & { match
 const CREDENTIAL_KEY_WORD = /access|api|auth|cred|key|secret|token|pass|psw|pw/i
 
 /**
- * Keys whose text reads as random but is no secret: signatures and ids. An AWS
+ * Keys whose text may read as random and be no secret: signatures and ids. An AWS
  * access key id is a credential in spite of its suffix.
  */
 function isStructuralKey(key: string): boolean {

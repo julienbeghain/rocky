@@ -33,7 +33,7 @@ describe("a secret in a text", () => {
     ["a database URI with a slash in its password", "mysql://app:hunt/er2@db/app", "mysql://app:hunt/er2@db/app"],
     ["a JDBC string", "jdbc:sqlserver://db;user=sa;password=hunter2", "jdbc:sqlserver://db;user=sa;password=hunter2"],
     ["a keyword DSN", "host=db user=app password=hunter2", "host=db user=app password=hunter2"],
-    ["an ADO.NET string, without the words before it", "Use Server=db;User Id=sa;Password=hunter2", "Server=db;User Id=sa;Password=hunter2"],
+    ["an ADO.NET string, without the words before it", "Use Server=blip;User Id=rocky;Password=hunter2", "Server=blip;User Id=rocky;Password=hunter2"],
     ["an Oracle login", "sqlplus scott/tiger2@orcl", "scott/tiger2@orcl"],
     ["an env assignment", "export DB_PASSWORD=hunter2", "hunter2"],
     ["a quoted env assignment", "GITHUB_CLIENT_SECRET='$uper 2'", "$uper 2"],
@@ -96,11 +96,13 @@ describe("a secret known by its JSON key", () => {
 describe("personal data in a text", () => {
   it.each([
     ["an email", "Ask grace.o'neil+rocky@hail-mary.co.uk.", "neil+rocky@hail-mary.co.uk"],
-    ["an international phone number", "Call +44 20 7946 0958 today", "+44 20 7946 0958"],
+    ["an international phone number", "Call +44 1632 960 417 today", "+44 1632 960 417"],
     ["a phone number with no separators", "Call +33199001234", "+33199001234"],
+    ["a UK mobile number behind its country code", "Call +447700 900417", "+447700 900417"],
+    ["a North American number behind its country code, once", "Call +1 (555) 010-4417", "+1 (555) 010-4417"],
     ["a UK mobile number", "Call 07700 900123", "07700 900123"],
-    ["a UK landline number", "Call 020 7946 0958", "020 7946 0958"],
-    ["a North American phone number", "Call (555) 123-4567", "(555) 123-4567"],
+    ["a UK landline number", "Call 01632 960417", "01632 960417"],
+    ["a North American phone number", "Call (555) 010-7788", "(555) 010-7788"],
     ["a street address", "Send it to 12 Petrova Line Road, Norwich", "12 Petrova Line Road"],
     ["a National Insurance number", "NI: QQ 12 34 56 C", "QQ 12 34 56 C"],
   ])("is marked: %s", (_case, text, personal) => {
@@ -112,7 +114,7 @@ describe("personal data in a text", () => {
     ["a no-reply address", "Co-Authored-By: Claude <noreply@anthropic.com>, 12+bot@users.noreply.github.com"],
     ["an image at twice the size", "logo@2x.png"],
     ["a package version", "vitest@5.0.5, typescript@7.0.2-beta.1"],
-    ["dates and numbers in a diff", "+2026-11-06 19:24\n+31/12/2024 23:59\n+48.8566140\n+1234"],
+    ["dates and numbers in a diff", "+2031-05-17 08:42\n+17/05/2031 08:42\n+12.3456789\n+9876"],
     ["a timestamp", "2026-12-07T12:00:00.000Z 1765108800000"],
   ])("is not seen in %s", (_case, text) => {
     expect(inText(text)).toEqual([])

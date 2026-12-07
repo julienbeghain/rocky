@@ -2,7 +2,8 @@
 // data. Pure logic: it reads text and returns Sensitive marks, and the
 // Transcript stays as it is.
 import { type Container, placesInLine, type Text, textsIn } from "./json-texts.ts"
-import { findSecrets, type Found, isCredentialObject } from "./secrets.ts"
+import { findPersonal } from "./personal.ts"
+import { findSecrets, type Found, isCredentialObject, spansOf } from "./secrets.ts"
 
 export const KINDS = ["secret", "personal", "client"] as const
 export type Kind = (typeof KINDS)[number]
@@ -108,30 +109,6 @@ function isInCredentials(container: Container | null): boolean {
   return answer
 }
 
-const PERSONAL: [by: string, pattern: RegExp][] = [
-  // Not a size in an image's name: logo@2x.png.
-  ["email", /\b[\w.%+-]{1,64}@(?!\dx\.)[a-zA-Z0-9.-]{1,255}\.[a-zA-Z]{2,}\b/g],
-  // International, with separators or none. In a diff, +2026-11-06 is a date: a country code has at most 3 digits.
-  ["phone", /(?<![\w/+.-])\+(?:\d{9,15}|\d{1,3}(?:[ -]|[ -]?\(\d{1,4}\)[ -]?)\d{1,5}(?:[ -]\d{2,8}){1,5})(?![\w/]|[.-]\d)/g],
-  // North American, and UK national.
-  ["phone", /(?<![\w/+.-])(?:\(\d{3}\) ?|\d{3}[ -])\d{3}[ -]\d{4}(?![\w/]|[.-]\d)/g],
-  ["phone", /(?<![\w/+.-])(?:07\d{3} ?\d{3} ?\d{3}|\(?0[1-3]\d{1,3}\)? \d{3,4} ?\d{3,4})(?![\w/]|[.-]\d)/g],
-  [
-    "street-address",
-    /\b\d{1,5}[A-Za-z]? (?:[A-Z][a-zA-Z'-]{1,30} ){1,4}(?:Street|St|Road|Rd|Avenue|Ave|Lane|Ln|Drive|Dr|Close|Court|Ct|Place|Way|Crescent|Terrace|Gardens|Square|Boulevard|Blvd)\b/g,
-  ],
-  ["national-insurance-number", /\b[A-Z]{2} ?\d{2} ?\d{2} ?\d{2} ?[A-D]\b/g],
-]
-
-/** Addresses of machines, not people: no-reply senders, and the git login of a remote. */
-const MACHINE_EMAIL = /^(?:no-?reply|actions|git)@|@(?:users\.)?noreply\.github\.com$/i
-
-function findPersonal(text: string): Found[] {
-  return PERSONAL.flatMap(([by, pattern]) => matches(text, pattern, by)).filter(
-    ({ start, end, by }) => by !== "email" || !MACHINE_EMAIL.test(text.slice(start, end))
-  )
-}
-
 /**
  * Finds client names as whole words, in any case. A space in a name also stands
  * for a hyphen or an underscore, so that `Tau Ceti` covers `tau-ceti`.
@@ -143,11 +120,7 @@ function clientFinder(clients: string[]): (text: string) => Found[] {
   if (names.length === 0) return () => []
   // The letter of a JSON escape left in the text, as in `\nAdrian`, does not continue a word.
   const pattern = new RegExp(`(?:(?<=\\\\[bfnrt])|(?<![\\p{L}\\p{N}]))(?:${names.join("|")})(?![\\p{L}\\p{N}])`, "giu")
-  return (text) => matches(text, pattern, "client-rule")
-}
-
-function matches(text: string, pattern: RegExp, by: string): Found[] {
-  return [...text.matchAll(pattern)].map((match) => ({ start: match.index, end: match.index + match[0].length, by }))
+  return (text) => spansOf(text, pattern).map(({ start, end }) => ({ start, end, by: "client-rule" }))
 }
 
 /** For each place in a line, the bytes before it. */
