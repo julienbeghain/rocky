@@ -202,8 +202,9 @@ export type Session = { cwd: string | null; started: string | null; ended: strin
 
 /**
  * Reads a Session from its Transcript files. A Turn starts at each prompt the
- * owner typed; an edit is a tool call whose result carries Claude Code's patch
- * record (`structuredPatch`, which Edit and Write both write).
+ * owner typed. An edit is an Edit or Write call whose result is not an error:
+ * a Subagent run's lines carry no patch record (`toolUseResult`), so the file
+ * comes from the call's own `file_path`.
  */
 export function readSession(files: TranscriptFile[]): Session {
   const session: Session = { cwd: null, started: null, ended: null, turns: [] }
@@ -214,27 +215,37 @@ export function readSession(files: TranscriptFile[]): Session {
 /** One Transcript file's Turns. The main file also gives the Session its folder and times. */
 function readTurns({ run, lines }: TranscriptFile, session: Session): Turn[] {
   const turns: Turn[] = []
-  const calls = new Map<string, ToolCall>()
+  const edits: Edits = new Map()
   for (const entry of lines.toString("utf8").split("\n").flatMap(parseLine)) {
     if (run === null) noteSession(session, entry)
-    readEntry(entry, run, turns, calls)
+    readEntry(entry, run, turns, edits)
   }
   return turns
 }
 
-/** Adds what one Transcript line holds: a prompt that starts a Turn, tool calls, or the patch record of an edit. */
-function readEntry(entry: Record<string, unknown>, run: string | null, turns: Turn[], calls: Map<string, ToolCall>): void {
+/** Edit and Write calls waiting for their result, by tool call id, with the file each one names. */
+type Edits = Map<string, { call: ToolCall; file: string }>
+
+const EDIT_TOOLS = new Set(["Edit", "Write"])
+
+/** Adds what one Transcript line holds: a prompt that starts a Turn, tool calls, or tool results. */
+function readEntry(entry: Record<string, unknown>, run: string | null, turns: Turn[], edits: Edits): void {
   const content = isObject(entry.message) ? entry.message.content : undefined
   if (entry.type === "user" && isPrompt(entry, content)) {
     turns.push({ run, turn: (turns.at(-1)?.turn ?? 0) + 1, at: timestamp(entry), prompt: promptText(content), calls: [] })
   } else if (entry.type === "assistant") {
-    for (const call of toolUses(content)) {
-      calls.set(call.id, call)
-      lastTurn(turns, run, entry).calls.push(call)
-    }
+    for (const block of toolUses(content)) addCall(block, lastTurn(turns, run, entry), entry, edits)
   } else if (entry.type === "user") {
-    markEdit(entry, content, calls)
+    markEdits(content, edits)
   }
+}
+
+/** Adds a tool call to its Turn; an Edit or Write call also waits in `edits` for its result. */
+function addCall(block: ToolUse, turn: Turn, entry: Record<string, unknown>, edits: Edits): void {
+  const call: ToolCall = { id: block.id, tool: block.name, file: null }
+  turn.calls.push(call)
+  const file = isObject(block.input) ? block.input.file_path : undefined
+  if (EDIT_TOOLS.has(call.tool) && typeof file === "string") edits.set(call.id, { call, file: resolve(cwdOf(entry), file) })
 }
 
 /** The Turn under way; tool calls before the first prompt go in a Turn 0 with no prompt. */
@@ -256,25 +267,26 @@ function noteSession(session: Session, entry: Record<string, unknown>): void {
   if (typeof entry.cwd === "string") session.cwd ??= entry.cwd
 }
 
-function toolUses(content: unknown): ToolCall[] {
-  if (!Array.isArray(content)) return []
-  return content
-    .filter(isObject)
-    .flatMap((block) =>
-      block.type === "tool_use" && typeof block.id === "string" && typeof block.name === "string"
-        ? [{ id: block.id, tool: block.name, file: null }]
-        : []
-    )
+function cwdOf(entry: Record<string, unknown>): string {
+  return typeof entry.cwd === "string" ? entry.cwd : "/"
 }
 
-/** Sets the edited file on the tool call whose result carries Claude Code's patch record. */
-function markEdit(entry: Record<string, unknown>, content: unknown, calls: Map<string, ToolCall>): void {
-  const result = entry.toolUseResult
-  if (!isObject(result) || typeof result.filePath !== "string" || !Array.isArray(result.structuredPatch) || !Array.isArray(content)) return
-  const file = resolve(typeof entry.cwd === "string" ? entry.cwd : "/", result.filePath)
+type ToolUse = Record<string, unknown> & { id: string; name: string }
+
+function toolUses(content: unknown): ToolUse[] {
+  if (!Array.isArray(content)) return []
+  return content.filter(
+    (block): block is ToolUse =>
+      isObject(block) && block.type === "tool_use" && typeof block.id === "string" && typeof block.name === "string"
+  )
+}
+
+/** Sets the file on each Edit or Write call whose result came back without an error. */
+function markEdits(content: unknown, edits: Edits): void {
+  if (!Array.isArray(content)) return
   for (const block of content.filter(isObject)) {
-    const call = typeof block.tool_use_id === "string" ? calls.get(block.tool_use_id) : undefined
-    if (call) call.file = file
+    const edit = typeof block.tool_use_id === "string" ? edits.get(block.tool_use_id) : undefined
+    if (edit && block.type === "tool_result" && block.is_error !== true) edit.call.file = edit.file
   }
 }
 

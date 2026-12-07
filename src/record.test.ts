@@ -6,7 +6,7 @@ import { gunzipSync } from "node:zlib"
 import { describe, expect, it } from "vitest"
 
 import { sandbox } from "./testing/harness.ts"
-import { transcript } from "./testing/transcript.ts"
+import { fixtureSession, transcript } from "./testing/transcript.ts"
 
 const STORES = ".local/share/rocky/blip-a"
 const LOG = ".local/share/rocky/rocky.log"
@@ -185,6 +185,56 @@ describe("a Session that changes a Watched repo", () => {
 
     const folder = join(storeOf(box, dir), "sessions", session.id)
     expect(unzipped(join(folder, "subagents/agent-e5f6.jsonl.gz"))).toBe(readFileSync(helper.path, "utf8"))
+  })
+})
+
+describe("a real Session (trimmed, scrubbed fixtures)", () => {
+  /** Four repos, one per placeholder in the fixtures, all watched. */
+  async function watchedRepos(box: Sandbox) {
+    const folders = { repo: "", subagent: "", failed: "", read: "" }
+    for (const [i, role] of (["repo", "subagent", "failed", "read"] as const).entries()) {
+      folders[role] = box.repo(role, { date: `200${i}-01-01T00:00:00Z` })
+      await box.run(["watch", folders[role]])
+    }
+    return folders
+  }
+
+  it("is stored at Stop in each Repo it or its Subagent run edited, and not where an Edit failed or where it only read", async () => {
+    const box = sandbox()
+    const folders = await watchedRepos(box)
+    const session = fixtureSession(box.home, folders)
+
+    expect(await box.run(["hook", "stop"], { stdin: session.payload("stop") })).toEqual({ output: "", code: 0 })
+
+    expect(existsSync(join(box.home, LOG))).toBe(false)
+    for (const dir of [folders.repo, folders.subagent]) {
+      const folder = join(storeOf(box, dir), "sessions", session.id)
+      expect(sessionsOf(box, dir)).toEqual([session.id])
+      expect(unzipped(join(folder, "transcript.jsonl.gz"))).toBe(readFileSync(session.path, "utf8"))
+      expect(unzipped(join(folder, "subagents/agent-afixture00000001.jsonl.gz"))).toBe(readFileSync(session.subagent, "utf8"))
+    }
+    expect(sessionsOf(box, folders.failed)).toEqual([])
+    expect(sessionsOf(box, folders.read)).toEqual([])
+  })
+
+  it("is stored at SessionEnd too, and indexes its prompts and edits", async () => {
+    const box = sandbox()
+    const folders = await watchedRepos(box)
+    const session = fixtureSession(box.home, folders)
+
+    expect(await box.run(["hook", "session-end"], { stdin: session.payload("session-end") })).toEqual({ output: "", code: 0 })
+
+    const index = join(storeOf(box, folders.subagent), "index.sqlite")
+    const rows = indexRows(index)
+    const turns = rows.turns!.map((row) => JSON.parse(row))
+    expect(turns.map(({ run, turn }) => `${run || "main"} ${turn}`).sort()).toEqual(["agent-afixture00000001 1", "main 1", "main 2"])
+    const edited = rows.tool_calls!.flatMap((row) => JSON.parse(row).file ?? [])
+    expect(edited.sort()).toEqual(
+      [join(folders.repo, "README.md"), join(folders.repo, "src/new.ts"), join(folders.subagent, "README.md"), join(folders.subagent, "src/new.ts")].sort()
+    )
+    rmSync(index)
+    await box.run(["reindex", folders.subagent])
+    expect(indexRows(index)).toEqual(rows)
   })
 })
 
