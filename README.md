@@ -66,6 +66,15 @@ Every folder in the store is readable only by you (700), and every file too (600
 rocky reindex [<repo folder>]   # "Amaze! Index rebuilt for human-hum: 12 sessions."
 ```
 
+Sessions are kept until you delete one:
+
+```sh
+rocky forget <session-id> [<repo folder>]         # asks, and deletes nothing yet
+rocky forget <session-id> [<repo folder>] --yes   # "Session <session-id> is gone from human-hum. rocky forgets."
+```
+
+It deletes the session's folder and its rows in the index, from this repo's store only: a session that changed two watched repos has a copy in each. Claude Code's own transcript stays. End a session before you forget it: while it is open, its next turn end records it again.
+
 One real session, measured: 3.4 MB of transcript (with one subagent run) takes 0.8 MB in the store; a long one of 24.8 MB (14 subagent runs) takes 6.0 MB.
 
 ## Hooks

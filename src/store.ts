@@ -83,6 +83,20 @@ export function reindex(home: string, repo: Repo): number {
   return storedSessions(store).length
 }
 
+/** True when a Repo's store holds the Session with this id. */
+export function hasSession(home: string, repo: Repo, session: string): boolean {
+  return storedSessions(storeOf(home, repo)).includes(session)
+}
+
+/** Deletes a Session that a Repo's store holds: its folder, then its rows in the index. */
+export function forget(home: string, repo: Repo, session: string): void {
+  const store = storeOf(home, repo)
+  withIndex(store, (db) => {
+    rmSync(join(store, "sessions", session), { recursive: true })
+    indexSession(db, store, session)
+  })
+}
+
 const MAIN_TRANSCRIPT = "transcript.jsonl.gz"
 
 /** Appends the source `lines` a stored file lacks, and returns what it then holds. */
@@ -124,6 +138,8 @@ function withIndex(store: string, write: (db: DatabaseSync) => void): void {
   writeFileSync(file, "", { flag: "a", mode: 0o600 })
   const db = new DatabaseSync(file, { timeout: 5000 })
   try {
+    // Overwrite deleted rows, so that a forgotten Session's prompts do not stay readable in the file.
+    db.exec("PRAGMA secure_delete = ON")
     db.exec("BEGIN IMMEDIATE")
     try {
       if (db.prepare("PRAGMA user_version").get()?.user_version !== INDEX_VERSION) {

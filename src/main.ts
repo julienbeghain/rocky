@@ -4,7 +4,7 @@ import { resolve } from "node:path"
 import { addHooks, missingHooks, type SettingsEntry, settingsEntries } from "./claude-code.ts"
 import { hook } from "./hook.ts"
 import { findRepo, type Repo } from "./repo.ts"
-import { type Answer, reindex, setAnswer } from "./store.ts"
+import { type Answer, forget, hasSession, reindex, setAnswer } from "./store.ts"
 import { voice } from "./voice.ts"
 
 type Io = {
@@ -30,6 +30,8 @@ export async function main(argv: string[], io: Io): Promise<Result> {
       return answerQuestion(command, arg, io)
     case "reindex":
       return rebuildIndex(arg, io)
+    case "forget":
+      return forgetSession(argv.slice(1), io)
     default:
       return { output: voice.usage(command), code: 1 }
   }
@@ -75,6 +77,22 @@ function rebuildIndex(folder: string | undefined, io: Io): Result {
   const found = repoArgument("reindex", folder, io)
   if ("code" in found) return found
   return { output: voice.reindexed(found.repo.name, reindex(found.home, found.repo)), code: 0 }
+}
+
+/**
+ * Deletes a Session from the store of the Repo that holds the named folder (the
+ * cwd by default). Without `--yes`, only asks: the answer is to run it again with it.
+ */
+function forgetSession(args: string[], io: Io): Result {
+  const [session, folder] = args.filter((arg) => arg !== "--yes")
+  if (!session) return { output: voice.forgetWhich(), code: 1 }
+  const found = repoArgument("forget", folder, io)
+  if ("code" in found) return found
+  const { home, repo } = found
+  if (!hasSession(home, repo, session)) return { output: voice.noSuchSession(session, repo.name), code: 1 }
+  if (!args.includes("--yes")) return { output: voice.forgetQuestion(session, repo.name, repo.folder), code: 1 }
+  forget(home, repo, session)
+  return { output: voice.forgotten(session, repo.name), code: 0 }
 }
 
 /** The Repo that holds `folder` (the cwd by default), with HOME; or the failure `command` shows. */

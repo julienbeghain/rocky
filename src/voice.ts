@@ -10,7 +10,7 @@ export const voice = {
   usage: (command: string | undefined) =>
     `${command === undefined ? "Command, question?" : `Unknown command ${command}, question?`} ` +
     "Commands: rocky install, rocky doctor, rocky watch [<repo folder>], rocky ignore [<repo folder>], " +
-    "rocky reindex [<repo folder>], rocky hook <event>.",
+    "rocky reindex [<repo folder>], rocky forget <session> [<repo folder>] [--yes], rocky hook <event>.",
 
   hooksAdded: (file: string) => `Hooks added to ${file}.`,
   hooksAlreadyThere: (file: string) => `Hooks already in ${file}. Nothing to change.`,
@@ -42,6 +42,14 @@ export const voice = {
     `${BAD} ${path} is not in a git repo. Fix: run rocky ${command} inside the repo, or name a folder in it.`,
   reindexed: (name: string, sessions: number) =>
     `Amaze! Index rebuilt for ${name}: ${sessions} ${sessions === 1 ? "session" : "sessions"}.`,
+  forgetWhich: () => "Forget which session, question? Run: rocky forget <session> [<repo folder>] [--yes].",
+  forgetQuestion: (session: string, name: string, folder: string) =>
+    `Forget session ${session} of ${name}, question? It deletes rocky's copy of its transcript for good. ` +
+    "If that session is still open, end it first, or its next turn end records it again. " +
+    `Nothing is deleted yet. To confirm, run: rocky forget ${session} ${quoted(folder)} --yes`,
+  noSuchSession: (session: string, name: string) =>
+    `${BAD} The store of ${name} holds no session ${session}. Fix: check the id, and name the repo that recorded it.`,
+  forgotten: (session: string, name: string) => `Session ${session} is gone from ${name}. rocky forgets.`,
   noHome: () => `${BAD} HOME is not set, so rocky has nowhere to keep its store. Fix: set HOME, then run it again.`,
 
   // Lines in rocky's log, one per hook error. They never quote the payload, which may hold secrets.

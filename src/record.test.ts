@@ -1,4 +1,4 @@
-import { existsSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs"
+import { existsSync, readdirSync, readFileSync, realpathSync, rmSync, statSync } from "node:fs"
 import { join } from "node:path"
 import { DatabaseSync } from "node:sqlite"
 import { gunzipSync } from "node:zlib"
@@ -323,6 +323,84 @@ describe("rocky reindex", () => {
 
     expect(await run(["reindex", home])).toEqual({
       output: `Bad bad bad. ${home} is not in a git repo. Fix: run rocky reindex inside the repo, or name a folder in it.`,
+      code: 1,
+    })
+  })
+})
+
+describe("rocky forget", () => {
+  /** A Watched repo whose store holds two Sessions. */
+  async function twoSessions() {
+    const box = sandbox()
+    const dir = box.repo("app")
+    await box.run(["watch", dir])
+    const [kept, forgotten] = [transcript(box.home, dir), transcript(box.home, dir)]
+    kept.prompt("Make it say goodbye.")
+    kept.edit(join(dir, "README.md"), "hello", "goodbye")
+    await hookFor(box, kept)
+    const index = join(storeOf(box, dir), "index.sqlite")
+    const before = indexRows(index)
+    forgotten.prompt("Have a helper write the launch code 4815162342.")
+    const helper = forgotten.agent("c8")
+    helper.prompt("Write the launch code.")
+    helper.write(join(dir, "CODE.md"), "4815162342\n")
+    await hookFor(box, forgotten)
+    return { box, dir, kept, forgotten, index, before }
+  }
+
+  it("deletes one Session from the files and the index, and keeps the others", async () => {
+    const { box, dir, kept, forgotten, index, before } = await twoSessions()
+    const transcripts = readFileSync(forgotten.path, "utf8")
+
+    expect(await box.run(["forget", forgotten.id, "--yes"], { cwd: dir })).toEqual({
+      output: `Session ${forgotten.id} is gone from app. rocky forgets.`,
+      code: 0,
+    })
+
+    expect(sessionsOf(box, dir)).toEqual([kept.id])
+    expect(indexRows(index)).toEqual(before)
+    // SQLite can leave a deleted row's text in the file.
+    expect(readFileSync(index).includes("4815162342")).toBe(false)
+    expect(readFileSync(forgotten.path, "utf8")).toBe(transcripts)
+  })
+
+  it("asks first, and deletes nothing, without --yes", async () => {
+    const { box, dir, kept, forgotten, index } = await twoSessions()
+    const before = indexRows(index)
+
+    expect(await box.run(["forget", forgotten.id, dir])).toEqual({
+      output:
+        `Forget session ${forgotten.id} of app, question? It deletes rocky's copy of its transcript for good. ` +
+        "If that session is still open, end it first, or its next turn end records it again. " +
+        `Nothing is deleted yet. To confirm, run: rocky forget ${forgotten.id} '${realpathSync(dir)}' --yes`,
+      code: 1,
+    })
+
+    expect(sessionsOf(box, dir).sort()).toEqual([kept.id, forgotten.id].sort())
+    expect(indexRows(index)).toEqual(before)
+  })
+
+  it.each([
+    ["an unknown session", "11111111-1111-4111-8111-111111111111"],
+    ["a path out of the sessions folder", ".."],
+  ])("fails and deletes nothing for %s, even with --yes", async (_case, id) => {
+    const { box, dir, kept, forgotten, index } = await twoSessions()
+    const before = indexRows(index)
+
+    expect(await box.run(["forget", id, "--yes"], { cwd: dir })).toEqual({
+      output: `Bad bad bad. The store of app holds no session ${id}. Fix: check the id, and name the repo that recorded it.`,
+      code: 1,
+    })
+
+    expect(sessionsOf(box, dir).sort()).toEqual([kept.id, forgotten.id].sort())
+    expect(indexRows(index)).toEqual(before)
+  })
+
+  it("asks which session when none is named", async () => {
+    const { run } = sandbox()
+
+    expect(await run(["forget", "--yes"])).toEqual({
+      output: "Forget which session, question? Run: rocky forget <session> [<repo folder>] [--yes].",
       code: 1,
     })
   })
