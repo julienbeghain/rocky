@@ -50,6 +50,11 @@ export const voice = {
   noSuchSession: (session: string, name: string) =>
     `${BAD} The store of ${name} holds no session ${session}. Fix: check the id, and name the repo that recorded it.`,
   forgotten: (session: string, name: string) => `Session ${session} is gone from ${name}. rocky forgets.`,
+  damagedSession: (name: string, folder: string) =>
+    `${BAD} rocky cannot read the files of a session of ${name} (${folder}). ` +
+    `Fix: restore that folder from a backup, or delete it; then run rocky reindex in a clone of ${name}.`,
+  driftedIndex: (name: string, store: string) =>
+    `${BAD} The index of ${name} (${store}) does not match its files. Fix: run rocky reindex in a clone of ${name}.`,
   noHome: () => `${BAD} HOME is not set, so rocky has nowhere to keep its store. Fix: set HOME, then run it again.`,
 
   // Lines in rocky's log, one per hook error. They never quote the payload, which may hold secrets.

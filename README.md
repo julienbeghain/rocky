@@ -19,7 +19,7 @@ rocky doctor
 
 A config folder is in use when it is `~/.claude`, the folder `CLAUDE_CONFIG_DIR` names, or a `~/.claude-*` folder that holds a `settings.json`. A `settings.json` that is a symlink to another is handled once, through its target.
 
-`rocky doctor` says "Fist my bump." when every hook is in place. Otherwise it names each missing hook, broken symlink or unreadable settings file, with its fix, and exits 1.
+`rocky doctor` says "Fist my bump." when every hook is in place and every repo's index matches its store files. Otherwise it names each problem with its fix, and exits 1: a missing hook, a broken symlink, an unreadable settings file, a stored session it cannot read, or an index that has drifted from the files (or is missing), which `rocky reindex` rebuilds. It reads every stored transcript to compare, and changes nothing.
 
 ## Watching
 

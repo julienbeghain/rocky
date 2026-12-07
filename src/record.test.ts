@@ -1,4 +1,4 @@
-import { existsSync, readdirSync, readFileSync, realpathSync, rmSync, statSync } from "node:fs"
+import { existsSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 import { DatabaseSync } from "node:sqlite"
 import { gunzipSync } from "node:zlib"
@@ -405,3 +405,84 @@ describe("rocky forget", () => {
     })
   })
 })
+
+describe("rocky doctor, on the stores", () => {
+  const WHOLE = { output: "Fist my bump. rocky's hooks are in ~/.claude/settings.json.", code: 0 }
+
+  /** A whole install with two Watched repos: `app`, whose store holds two Sessions, and `empty`, whose store holds none. */
+  async function recorded() {
+    const box = sandbox()
+    box.write(".claude/settings.json", "{}")
+    await box.run(["install"])
+    const dir = box.repo("app")
+    await box.run(["watch", dir])
+    await box.run(["watch", box.repo("empty", { date: "2001-01-01T00:00:00Z" })])
+    const sessions = [transcript(box.home, dir), transcript(box.home, dir)] as const
+    for (const session of sessions) {
+      session.prompt("Make it say goodbye.")
+      session.edit(join(dir, "README.md"), "hello", "goodbye")
+      await hookFor(box, session)
+    }
+    return { box, dir, store: storeOf(box, dir), sessions }
+  }
+
+  it("passes when each index matches its files, after later turns and after rocky forget too", async () => {
+    const { box, dir, sessions } = await recorded()
+    expect(await box.run(["doctor"])).toEqual(WHOLE)
+
+    sessions[0].prompt("Thanks.")
+    await hookFor(box, sessions[0])
+    expect(await box.run(["doctor"])).toEqual(WHOLE)
+
+    await box.run(["forget", sessions[0].id, dir, "--yes"])
+    expect(await box.run(["doctor"])).toEqual(WHOLE)
+  })
+
+  it.each<[string, (store: string, session: string) => void]>([
+    ["a Session's files were deleted by hand", (store, session) => rmSync(join(store, "sessions", session), { recursive: true })],
+    ["the index lost a Turn", (store, session) => edit(store, `DELETE FROM turns WHERE session = '${session}'`)],
+    ["the index holds other text than the files", (store) => edit(store, "UPDATE turns SET prompt = 'Say nothing.'")],
+    ["the index is of another version", (store) => edit(store, "PRAGMA user_version = 99")],
+    ["the index is missing", (store) => rmSync(join(store, "index.sqlite"))],
+    ["the index is damaged", (store) => writeFileSync(join(store, "index.sqlite"), "not a database, not at all")],
+  ])("reports drift when %s, and passes again after rocky reindex", async (_case, drift) => {
+    const { box, dir, store, sessions } = await recorded()
+    drift(store, sessions[0].id)
+
+    expect(await box.run(["doctor"])).toEqual({
+      output: `Bad bad bad. The index of app (~${store.slice(box.home.length)}) does not match its files. Fix: run rocky reindex in a clone of app.`,
+      code: 1,
+    })
+
+    await box.run(["reindex", dir])
+    expect(await box.run(["doctor"])).toEqual(WHOLE)
+  })
+
+  it.each<[string, (folder: string) => void]>([
+    ["its Transcript is damaged", (folder) => writeFileSync(join(folder, "transcript.jsonl.gz"), "not gzip")],
+    ["its Transcript is gone", (folder) => rmSync(join(folder, "transcript.jsonl.gz"))],
+    ["its session.json is damaged", (folder) => writeFileSync(join(folder, "session.json"), "not json")],
+  ])("names a Session whose files it cannot read: %s", async (_case, damage) => {
+    const { box, dir, store, sessions } = await recorded()
+    const folder = join(store, "sessions", sessions[0].id)
+    damage(folder)
+
+    expect(await box.run(["doctor"])).toEqual({
+      output:
+        `Bad bad bad. rocky cannot read the files of a session of app (~${folder.slice(box.home.length)}). ` +
+        "Fix: restore that folder from a backup, or delete it; then run rocky reindex in a clone of app.",
+      code: 1,
+    })
+
+    rmSync(folder, { recursive: true })
+    await box.run(["reindex", dir])
+    expect(await box.run(["doctor"])).toEqual(WHOLE)
+  })
+})
+
+/** Changes a store's index behind rocky's back. */
+function edit(store: string, sql: string): void {
+  const db = new DatabaseSync(join(store, "index.sqlite"))
+  db.exec(sql)
+  db.close()
+}

@@ -18,10 +18,14 @@ import {
 } from "node:fs"
 import { basename, dirname, join } from "node:path"
 import { DatabaseSync } from "node:sqlite"
+import { isDeepStrictEqual } from "node:util"
 import { gunzipSync, gzipSync } from "node:zlib"
 
 import { readSession, type TranscriptFile } from "./claude-code.ts"
 import type { Repo } from "./repo.ts"
+
+/** Where the stores are, under HOME. */
+const STORES = ".local/share/rocky/blip-a"
 
 /** The owner's answer to the watch question. */
 export type Answer = "watch" | "ignore"
@@ -95,6 +99,63 @@ export function forget(home: string, repo: Repo, session: string): void {
     rmSync(join(store, "sessions", session), { recursive: true })
     indexSession(db, store, session)
   })
+}
+
+/** A Repo's store as `rocky doctor` finds it: the folders of Sessions with unreadable files, and whether its index has drifted. */
+type StoreCheck = { name: string; store: string; damaged: string[]; drifted: boolean }
+
+/** Compares the index of every Repo's store with one built in memory from its files. Changes nothing in the stores. */
+export function checkStores(home: string): StoreCheck[] {
+  const stores = join(home, STORES)
+  if (!existsSync(stores)) return []
+  return readdirSync(stores).map((key) => {
+    const store = join(stores, key)
+    const name = readJson<RepoFile>(join(store, "repo.json"))?.name ?? key
+    const built = new DatabaseSync(":memory:")
+    try {
+      built.exec(INDEX_TABLES)
+      const ids = storedSessions(store)
+      const damaged = ids.filter((id) => !canIndex(built, store, id)).map((id) => join(store, "sessions", id))
+      const index = join(store, "index.sqlite")
+      // Before its first Session, a store has no index.
+      const drifted = existsSync(index) ? !isDeepStrictEqual(indexContent(index), contentOf(built)) : ids.length > 0
+      return { name, store, damaged, drifted }
+    } finally {
+      built.close()
+    }
+  })
+}
+
+/** Indexes a Session, and says whether its files could be read. */
+function canIndex(db: DatabaseSync, store: string, id: string): boolean {
+  try {
+    indexSession(db, store, id)
+    return true
+  } catch {
+    return false
+  }
+}
+
+/** What an index file holds, or null when SQLite cannot read it or its tables. */
+function indexContent(file: string): unknown {
+  try {
+    const db = new DatabaseSync(file, { readOnly: true, timeout: 5000 })
+    try {
+      return contentOf(db)
+    } finally {
+      db.close()
+    }
+  } catch {
+    return null
+  }
+}
+
+/** An index's version and rows, whatever the order they were added in. */
+function contentOf(db: DatabaseSync): unknown {
+  const rows = ["sessions", "turns", "tool_calls"].map((table) =>
+    db.prepare(`SELECT * FROM ${table}`).all().map((row) => JSON.stringify(row)).sort()
+  )
+  return [db.prepare("PRAGMA user_version").get(), ...rows]
 }
 
 const MAIN_TRANSCRIPT = "transcript.jsonl.gz"
@@ -192,7 +253,7 @@ function storedSessions(store: string): string[] {
  * to the root SHA here, unless a store under that SHA already exists.
  */
 function storeOf(home: string, repo: Repo): string {
-  const stores = join(home, ".local/share/rocky/blip-a")
+  const stores = join(home, STORES)
   const byFolder = join(stores, `folder-${createHash("sha256").update(repo.folder).digest("hex").slice(0, 16)}`)
   if (!repo.root) return byFolder
   const byRoot = join(stores, repo.root)

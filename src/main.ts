@@ -4,7 +4,7 @@ import { resolve } from "node:path"
 import { addHooks, missingHooks, type SettingsEntry, settingsEntries } from "./claude-code.ts"
 import { hook } from "./hook.ts"
 import { findRepo, type Repo } from "./repo.ts"
-import { type Answer, forget, hasSession, reindex, setAnswer } from "./store.ts"
+import { type Answer, checkStores, forget, hasSession, reindex, setAnswer } from "./store.ts"
 import { voice } from "./voice.ts"
 
 type Io = {
@@ -121,10 +121,19 @@ function doctor(env: Io["env"]): Result {
         return [voice.brokenLink(shown(entry.link), shown(entry.target))]
     }
   })
+  if (env.HOME) problems.push(...storeProblems(env.HOME, shown))
   if (problems.length > 0) return { output: problems.join("\n"), code: 1 }
   const files = entries.flatMap((entry) => (entry.kind === "file" ? [entry.file] : []))
   const links = (file: string) => entries.flatMap((entry) => (entry.kind === "link" && entry.file === file ? [shown(entry.link)] : []))
   return { output: voice.wholeInstall(files.map((file) => ({ file: shown(file), links: links(file) }))), code: 0 }
+}
+
+/** Each store's Sessions that cannot be read, or else its drifted index: reindex works only once every Session can be read. */
+function storeProblems(home: string, shown: (path: string) => string): string[] {
+  return checkStores(home).flatMap(({ name, store, damaged, drifted }) => {
+    if (damaged.length > 0) return damaged.map((folder) => voice.damagedSession(name, shown(folder)))
+    return drifted ? [voice.driftedIndex(name, shown(store))] : []
+  })
 }
 
 /** The user's Claude Code settings files, and a way to show a path with HOME as `~`. */
