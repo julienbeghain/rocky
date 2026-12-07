@@ -26,7 +26,7 @@ export const voice = {
     `${command === undefined ? "Command, question?" : `Unknown command ${command}, question?`} ` +
     "Commands: rocky install, rocky doctor, rocky watch [<repo folder>], rocky ignore [<repo folder>], " +
     'rocky snapshot [--repo <repo folder>] --note "<note>", rocky log [<repo folder>], ' +
-    "rocky reindex [<repo folder>], rocky hook <event>.",
+    "rocky reindex [<repo folder>], rocky forget <session> [<repo folder>] [--yes], rocky hook <event>.",
 
   hooksAdded: (file: string) => `Hooks added to ${file}.`,
   hooksAlreadyThere: (file: string) => `Hooks already in ${file}. Nothing to change.`,
@@ -66,6 +66,19 @@ export const voice = {
   noSnapshots: (name: string) => `No Snapshots of ${name} yet. The Petrova line is dark.`,
   reindexed: (name: string, sessions: number) =>
     `Amaze! Index rebuilt for ${name}: ${sessions} ${sessions === 1 ? "session" : "sessions"}.`,
+  forgetWhich: () => "Forget which session, question? Run: rocky forget <session> [<repo folder>] [--yes].",
+  forgetQuestion: (session: string, name: string, folder: string) =>
+    `Forget session ${session} of ${name}, question? It deletes rocky's copy of its transcript, its Snapshots and their Notes for good. ` +
+    "If that session is still open, end it first, or its next turn end can record it again. " +
+    `Nothing is deleted yet. To confirm, run: rocky forget ${session} ${quoted(folder)} --yes`,
+  noSuchSession: (session: string, name: string) =>
+    `${BAD} The store of ${name} holds no session ${session}. Fix: check the id, and name the repo that recorded it.`,
+  forgotten: (session: string, name: string) => `Session ${session} is gone from ${name}. rocky forgets.`,
+  damagedSession: (name: string, folder: string) =>
+    `${BAD} rocky cannot read the files of a session of ${name} (${folder}). ` +
+    `Fix: restore that folder from a backup, or delete it; then run rocky reindex in a clone of ${name}.`,
+  driftedIndex: (name: string, store: string) =>
+    `${BAD} The index of ${name} (${store}) does not match its files. Fix: run rocky reindex in a clone of ${name}.`,
   noHome: () => `${BAD} HOME is not set, so rocky has nowhere to keep its store. Fix: set HOME, then run it again.`,
 
   // Lines in rocky's log, one per hook error. They never quote the payload, which may hold secrets.
