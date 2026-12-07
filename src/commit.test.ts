@@ -321,11 +321,11 @@ describe("linking commits", () => {
 
 describe("a commit made from a terminal", () => {
   /** A Session whose last turn left an uncommitted edit to the README. */
-  async function withUncommittedEdit() {
+  async function withUncommittedEdit(content = "goodbye\n") {
     const world = await watched()
     const agent = world.session()
     agent.prompt("Make it say goodbye.")
-    world.edit(agent, join(world.dir, "README.md"), "goodbye\n")
+    world.edit(agent, join(world.dir, "README.md"), content)
     await hookFor(world.box, agent)
     return { ...world, agent }
   }
@@ -390,6 +390,65 @@ describe("a commit made from a terminal", () => {
     await hookFor(box, other)
     expect(await show(head())).toContain(agent.id)
     expect(await show(head())).not.toContain(other.id)
+  })
+
+  it.each([
+    ["--soft", "and made again as it was", "goodbye\n", "goodbye\n"],
+    ["--mixed", "and made again as it was", "goodbye\n", "goodbye\n"],
+    ["--mixed", "and made again with more in it", "goodbye\n", "goodbye\nand thanks\n"],
+    ["--mixed", "when it only removed lines", "", ""],
+  ])("links again to the Session whose commit was undone with git reset %s %s", async (mode, _case, edited, redone) => {
+    const { box, dir, git, agent, session, show, head } = await withUncommittedEdit(edited)
+    agent.bash("git commit -qam 'Say goodbye' && git commit -q --amend -m 'Say goodbye, politely'")
+    await hookFor(box, agent)
+    git(dir, "reset", mode, "HEAD~1")
+    await hookFor(box, session(), "session-start")
+    writeFileSync(join(dir, "README.md"), redone)
+    git(dir, "commit", "-am", "Say goodbye, from a terminal")
+
+    await hookFor(box, session(), "session-start")
+    expect(await show(head())).toContain(`Session ${agent.id}`)
+
+    writeFileSync(join(dir, "README.md"), "farewell\n")
+    git(dir, "commit", "-am", "Say farewell")
+    await hookFor(box, session(), "session-start")
+    expect(await show(head())).toMatch(/^No session behind commit/)
+  })
+
+  it("links to every Session whose commits were squashed with git reset --soft", async () => {
+    const { box, dir, git, agent, session, edit, show, head } = await withUncommittedEdit()
+    edit(agent, join(dir, "new.md"), "one\n")
+    agent.bash("git add . && git commit -qm one")
+    await hookFor(box, agent)
+    const other = session()
+    other.prompt("Write it again.")
+    edit(other, join(dir, "new.md"), "two\n")
+    other.bash("git commit -qam two")
+    await hookFor(box, other)
+    git(dir, "reset", "--soft", "HEAD~1")
+    git(dir, "reset", "--soft", "HEAD~1")
+    git(dir, "commit", "-m", "Both")
+
+    await hookFor(box, session(), "session-start")
+
+    expect(await show(head())).toContain(agent.id)
+    expect(await show(head())).toContain(other.id)
+  })
+
+  it.each([
+    ["whose commit was thrown away with git reset --hard", "HEAD~1", "farewell\n"],
+    ["whose commit is still there after a git reset", "HEAD", "goodbye\ngoodbye\n"],
+  ])("does not link a Session %s", async (_case, target, content) => {
+    const { box, dir, git, agent, session, show, head } = await withUncommittedEdit()
+    agent.bash("git commit -qam 'Say goodbye'")
+    await hookFor(box, agent)
+    git(dir, "reset", "--hard", target)
+    writeFileSync(join(dir, "README.md"), content)
+    git(dir, "commit", "-am", "Say something else")
+
+    await hookFor(box, session(), "session-start")
+
+    expect(await show(head())).toMatch(/^No session behind commit/)
   })
 
   it("links a commit made in another clone at the next session start in any clone", async () => {

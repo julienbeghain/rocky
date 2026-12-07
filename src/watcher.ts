@@ -13,8 +13,9 @@ export type Commit = { sha: string; at: string; worktree: string; files: string[
 /**
  * A commit the watcher found, with the branch it was made on and the commits it
  * rewrites. It is not `made` when a rebase only copied it: it then holds no new work.
+ * `reset` is when the last `git reset` before it moved HEAD, if any did.
  */
-export type SeenCommit = Commit & { made: boolean; branch: string | null; from: string[] }
+export type SeenCommit = Commit & { made: boolean; branch: string | null; from: string[]; reset?: string }
 
 /** Every move of a worktree's HEAD that its reflog still holds, oldest first. */
 export function movesOf(worktree: string): Move[] {
@@ -36,7 +37,8 @@ export function commitsSeen(worktree: string, moves: Move[], isNew: (move: Move,
   const seen = moves.flatMap((move, i) => {
     const { sha, at, action } = move
     const from = action === "commit (amend)" ? moves.slice(i - 1, i).map((old) => old.sha) : []
-    const made = madeCommit(move) && isNew(move, i) ? [{ sha, at, made: true, branch: branchAfter(moves, i, worktree), from }] : []
+    const reset = moves.findLast((earlier, j) => j < i && earlier.action === "reset")?.at
+    const made = madeCommit(move) && isNew(move, i) ? [{ sha, at, made: true, branch: branchAfter(moves, i, worktree), from, reset }] : []
     return [...made, ...rebasedBy(worktree, moves, i, isNew).map((rewrite) => ({ ...rewrite, made: false, branch: null }))]
   })
   const files = filesOf(worktree, seen.map(({ sha }) => sha))
@@ -54,6 +56,32 @@ export function inOneOrder(seen: SeenCommit[][]): SeenCommit[] {
   }
   for (const queue of queues) while (queue.length > 0) take(queue)
   return ordered
+}
+
+/**
+ * The files whose edits a commit made earlier still holds at `commit`: all of
+ * them, unless a `git reset` undid it. The reflog does not say whether the reset
+ * kept the edits in the worktree, so a file is let go when `commit` makes the same change to it again.
+ */
+export function filesHeld(earlier: Commit, commit: SeenCommit): string[] {
+  const { sha, worktree, files, reset } = commit
+  const again = earlier.files.filter((file) => files.includes(file))
+  if (earlier.worktree !== worktree || !reset || earlier.at > reset || again.length === 0) return earlier.files
+  if (git(worktree, "merge-base", earlier.sha, sha) === earlier.sha) return earlier.files
+  return earlier.files.filter((file) => {
+    if (!again.includes(file)) return true
+    const before = contentPut(worktree, earlier.sha, file)
+    return !contentPut(worktree, sha, file).some((content) => before.includes(content))
+  })
+}
+
+/** What a commit put in a file: the lines it added that hold a word, and the id of the whole content. */
+function contentPut(worktree: string, sha: string, file: string): string[] {
+  const options = ["-r", "--root", "--no-commit-id", "-p", "-U0", "--full-index", "--no-renames", "--no-ext-diff", "--no-textconv"]
+  const patch = git(worktree, "--literal-pathspecs", "diff-tree", ...options, sha, "--", file) ?? ""
+  const [header = "", ...hunks] = patch.split(/^(?=@@ )/m)
+  const id = /^index \w+\.\.(\w+)/m.exec(header)?.[1]
+  return [...(id ? [id] : []), ...hunks.join("").split("\n").filter((line) => /^\+.*\w/.test(line))]
 }
 
 /** The commits rewritten by the rebase whose last step is the move at `last`, if it is one and any of its moves is new. */

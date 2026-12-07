@@ -22,7 +22,7 @@ import {
   storedEdits,
   storeSession,
 } from "./store.ts"
-import { commitsSeen, inOneOrder, madeCommit, type Move, movesOf, type SeenCommit } from "./watcher.ts"
+import { commitsSeen, filesHeld, inOneOrder, madeCommit, type Move, movesOf, type SeenCommit } from "./watcher.ts"
 
 /** A Session starting in `cwd`. */
 type SessionStart = { kind: "session-start"; cwd: string }
@@ -200,6 +200,8 @@ function linkSessions(home: string, repo: FoundRepo, commit: SeenCommit, edits: 
   linkCommit(home, repo, { ...commit, at }, old.flatMap(({ sessions }) => sessions))
   if (!made) return
   const ran = current?.runs.some((run) => ranCommit(run, commit, worktree, repo.tops)) ? [current.id] : []
-  const uncommitted = withUncommittedEdits(commit, edits, (session) => commitsLinkedTo(home, repo, session))
+  const uncommitted = withUncommittedEdits(commit, edits, (session) =>
+    commitsLinkedTo(home, repo, session).map((earlier) => ({ ...earlier, files: filesHeld(earlier, commit) }))
+  )
   linkCommit(home, repo, commit, [...ran, ...uncommitted], () => ({ id: newId(), at: commit.at, kind: "commit", anchor: anchorOf(worktree, commit) }))
 }
