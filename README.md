@@ -34,9 +34,28 @@ The folder defaults to the current one. With no answer, the question comes again
 
 ## Recording
 
-In a watched repo, rocky records every session that edits a file there, from the end of the first turn that edits one. At each turn end (the Stop hook) and at session end, it adds the transcript lines written since the last time, its subagent runs' included. A session that edits files in two watched repos is stored in full in each; a repo it only read gets nothing. A session in a repo you did not watch, or one that edits nothing, is not stored.
+In a watched repo, rocky records every session that edits a file there, from the end of the first turn that edits one. At each turn end (the Stop hook), before compaction (PreCompact) and at session end, it adds the transcript lines written since the last time, its subagent runs' included. A session that edits files in two watched repos is stored in full in each; a repo it only read gets nothing. A session in a repo you did not watch, or one that edits nothing, is not stored.
+
+The exception is a session whose agent takes a Snapshot by hand (see **Snapshots**). It is recorded in the repo the Snapshot names, watched or not and whatever it edits, and each later turn is added there too.
 
 An edit is an Edit or Write call whose result is not an error, in the session or in any of its subagent runs. A failed edit does not count, and nor does a file changed through Bash, yet.
+
+## Snapshots
+
+A Snapshot marks a point in a recorded session. rocky takes one before each compaction and at session end. An agent takes one by hand, with a Note on what was decided, rejected, left open and verified:
+
+```sh
+rocky snapshot [--repo <repo folder>] --note "<note>"   # "Fist my bump. Snapshot 3fa9c1d2e4b5 taken in human-hum."
+```
+
+It marks the Claude Code session that runs the command (`CLAUDE_CODE_SESSION_ID`), so it fails in a plain terminal. The folder defaults to the current one.
+
+Each Snapshot has an Anchor, its place in the repo's history: the commit at `HEAD`, the branch, and the merge-base, which is the last commit shared with the default branch. On the default branch, the merge-base is `HEAD`. An automatic Snapshot reads them in the clone or worktree the session edited last; one made by hand, in the folder it names. The default branch is the remote's `HEAD`, else `main` or `master`, else the only local branch. rocky only reads the repo: a Snapshot makes no commit, ref or file there.
+
+```sh
+rocky log [<repo folder>]       # the repo's Snapshots, oldest first, with their Notes
+rocky petrova [<repo folder>]   # the same
+```
 
 ## Store
 
@@ -49,14 +68,17 @@ The store is part of rocky's interface: you and your agents can open and grep it
     repo.json                        display name, remote URL, watch answer
     index.sqlite                     a cache of the files below; rocky reindex rebuilds it
     sessions/<session-id>/
-      session.json                   id, agent, transcript (the source path), copied (how much of each file is stored)
+      session.json                   id, agent, transcript (the source path), requested (see below), copied (how much of each file is stored)
       transcript.jsonl.gz            the session's transcript, byte for byte
       subagents/agent-<id>.jsonl.gz  each subagent run's transcript, byte for byte
+      snapshots/<snapshot-id>.json   id, at, kind (by-hand, pre-compact or session-end), anchor (head, branch, mergeBase), note
 ```
 
 Each store is named by the repo's root commit (the oldest, if it has several), so a re-clone, a worktree or a renamed remote finds the same store. `repo.json` holds the display name (the remote URL's last part, or the folder name), the remote URL and your watch answer. A repo with no commits is stored under `folder-<hash>/`, with its folder in `repo.json`; the next time rocky looks at the repo after its first commit, it moves the store to `<root-sha>/`.
 
-A transcript is stored whole and unredacted, as Claude Code wrote it. Each turn end appends the new lines as one more gzip member, so `gzip -dc transcript.jsonl.gz` prints the exact source lines; a last line Claude Code is still writing waits for the next turn end. `session.json` counts, for each stored file, the source bytes copied (`source`) and the stored file's size after them (`stored`).
+A transcript is stored whole and unredacted, as Claude Code wrote it. Each turn end appends the new lines as one more gzip member, so `gzip -dc transcript.jsonl.gz` prints the exact source lines; a last line Claude Code is still writing waits for the next turn end. `session.json` counts, for each stored file, the source bytes copied (`source`) and the stored file's size after them (`stored`). `requested` is there only when a Snapshot made by hand asked to record the session: it is the clone or worktree that Snapshot named.
+
+In a Snapshot's `anchor`, `head` is null before the first commit, `branch` is null on a detached `HEAD`, and `mergeBase` is null when rocky finds no default branch or no shared commit. Only a Snapshot made by hand has a `note`.
 
 Every folder in the store is readable only by you (700), and every file too (600).
 
@@ -70,7 +92,7 @@ One real session, measured: 3.4 MB of transcript (with one subagent run) takes 0
 
 ## Hooks
 
-`rocky hook <event>` reads the hook payload from stdin. At SessionStart in a repo with no answer, it prints context that tells the agent to ask the watch question. At Stop and SessionEnd, it records the session as **Recording** describes. It always exits 0, so it never blocks the agent. Errors go to `~/.local/share/rocky/rocky.log`, without the payload, which can hold secrets.
+`rocky hook <event>` reads the hook payload from stdin. At SessionStart in a repo with no answer, it prints context that tells the agent to ask the watch question. At Stop, PreCompact and SessionEnd, it records the session as **Recording** describes; the last two also take a Snapshot. It always exits 0, so it never blocks the agent. Errors go to `~/.local/share/rocky/rocky.log`, without the payload, which can hold secrets.
 
 ## Develop
 
@@ -78,4 +100,4 @@ One real session, measured: 3.4 MB of transcript (with one subagent run) takes 0
 pnpm check   # typecheck, tests, fallow
 ```
 
-The CLI enters through one function, `main(argv, { stdin, env, cwd })` in `src/main.ts`; `bin/rocky.ts` is a thin wrapper. `src/claude-code.ts` owns every Claude Code format, `src/recorder.ts` (`handle(event)`) is the only writer to the store, and `src/store.ts` owns every read and write of the store files and the index. Tests drive `main` against a temp HOME and temp git repos (`src/testing/harness.ts`), with a session trimmed from real transcripts and scrubbed (`src/testing/fixtures/claude-code/`, see its README), and made-up transcripts in the same shape for edge cases (`src/testing/transcript.ts`). Every string rocky shows lives in `src/voice.ts`.
+The CLI enters through one function, `main(argv, { stdin, env, cwd })` in `src/main.ts`; `bin/rocky.ts` is a thin wrapper. `src/claude-code.ts` owns every Claude Code format, `src/recorder.ts` (`handle(event)`) is the only writer to the store, and `src/store.ts` owns every read and write of the store files and the index. Tests drive `main` against a temp HOME and temp git repos (`src/testing/harness.ts`), with the time set through `ROCKY_NOW`, with a session trimmed from real transcripts and scrubbed (`src/testing/fixtures/claude-code/`, see its README), and made-up transcripts in the same shape for edge cases (`src/testing/transcript.ts`). Every string rocky shows lives in `src/voice.ts`.
