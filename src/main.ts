@@ -6,7 +6,7 @@ import { addHooks, currentSession, missingHooks, type SettingsEntry, settingsEnt
 import { hook } from "./hook.ts"
 import { handle } from "./recorder.ts"
 import { findRepo, type Repo } from "./repo.ts"
-import { type Answer, reindex, setAnswer, storedSnapshots } from "./store.ts"
+import { type Answer, type ListedSession, pendingSessions, reindex, setAnswer, storedSnapshots } from "./store.ts"
 import { voice } from "./voice.ts"
 
 type Io = {
@@ -32,6 +32,10 @@ export async function main(argv: string[], io: Io): Promise<Result> {
       return answerQuestion(command, arg, io)
     case "snapshot":
       return snapshot(argv.slice(1), io)
+    case "record":
+      return record(argv.slice(1), io)
+    case "pending":
+      return pending(argv.slice(1), io)
     case "log":
     case "petrova":
       return log(arg, io)
@@ -84,17 +88,55 @@ function answerQuestion(answer: Answer, folder: string | undefined, io: Io): Res
 
 /** Takes a Snapshot of the current Session, with the agent's Note, in the Repo that holds `--repo` (the cwd by default). */
 function snapshot(args: string[], io: Io): Result {
-  // Not strict: a strict parse refuses a Note that starts with a dash, such as a Markdown list.
-  const { values, positionals } = parseArgs({ args, strict: false, options: { repo: { type: "string" }, note: { type: "string" } } })
-  const { repo, note, ...unknown } = values
-  const wrong = positionals.length > 0 || Object.keys(unknown).length > 0 || typeof repo === "boolean"
-  if (wrong || typeof note !== "string" || note.trim() === "") return { output: voice.snapshotUsage(), code: 1 }
-  const found = repoArgument("snapshot", repo, io)
+  const options = parse(args, ["repo", "note"])
+  if (options?.positionals.length !== 0) return { output: voice.snapshot.usage(), code: 1 }
+  return snapshotByHand("snapshot", options.values.repo, options.values.note, io)
+}
+
+/** Records the current Session in the Repo that holds the folder named (the cwd by default), with a Snapshot that carries the agent's Note. */
+function record(args: string[], io: Io): Result {
+  const options = parse(args, ["note"])
+  if (!options || options.positionals.length > 1) return { output: voice.record.usage(), code: 1 }
+  return snapshotByHand("record", options.positionals[0], options.values.note, io)
+}
+
+/** Takes a Snapshot by hand for `command`: it also records the current Session in the Repo that holds `folder`, from its first turn to its last. */
+function snapshotByHand(command: "snapshot" | "record", folder: string | undefined, note: string | undefined, io: Io): Result {
+  if (!note?.trim()) return { output: voice[command].usage(), code: 1 }
+  const found = repoArgument(command, folder, io)
   if ("code" in found) return found
   const session = currentSession(found.home, io.env)
-  if (!session) return { output: voice.noSession(), code: 1 }
+  if (!session) return { output: voice[command].noSession(), code: 1 }
   const [taken] = handle({ kind: "by-hand", ...session, repo: found.repo, note }, found.home, now(io.env))
-  return { output: voice.snapshotTaken(taken!.id, found.repo.name), code: 0 }
+  return { output: voice[command].taken(taken!.id, found.repo.name), code: 0 }
+}
+
+const PENDING_DAYS = 30
+
+/**
+ * Lists the unrecorded Sessions from the last 30 days of the Repo that holds the
+ * folder named (the cwd by default), or records the one `--record` picks.
+ */
+function pending(args: string[], io: Io): Result {
+  const options = parse(args, ["record"])
+  if (!options || options.positionals.length > 1) return { output: voice.pendingUsage(), code: 1 }
+  const found = repoArgument("pending", options.positionals[0], io)
+  if ("code" in found) return found
+  const since = new Date(Date.parse(now(io.env)) - PENDING_DAYS * 24 * 60 * 60 * 1000).toISOString()
+  const sessions = pendingSessions(found.home, found.repo, since)
+  if (options.values.record !== undefined) return recordPicked(options.values.record, sessions, found, io)
+  if (sessions.length === 0) return { output: voice.nothingPending(found.repo.name, PENDING_DAYS), code: 0 }
+  const how = sessions.some(({ gone }) => !gone) ? [voice.howToRecord(found.repo.folder)] : []
+  return { output: [...sessions.map(voice.pendingEntry), ...how].join("\n"), code: 0 }
+}
+
+/** Records the Session with this id, one of the unrecorded `sessions` of a Repo, in that Repo. */
+function recordPicked(id: string, sessions: ListedSession[], { home, repo }: { home: string; repo: Repo }, io: Io): Result {
+  const picked = sessions.find((session) => session.id === id)
+  if (!picked) return { output: voice.notPending(id, repo.name, repo.folder), code: 1 }
+  if (picked.gone) return { output: voice.transcriptGone(id, picked.transcript), code: 1 }
+  handle({ kind: "picked", session: id, transcript: picked.transcript, repo }, home, now(io.env))
+  return { output: voice.sessionRecorded(id, repo.name), code: 0 }
 }
 
 /** Lists the Snapshots of the Repo that holds `folder` (the cwd by default), in time order, with their Notes. */
@@ -110,6 +152,14 @@ function rebuildIndex(folder: string | undefined, io: Io): Result {
   const found = repoArgument("reindex", folder, io)
   if ("code" in found) return found
   return { output: voice.reindexed(found.repo.name, reindex(found.home, found.repo)), code: 0 }
+}
+
+/** A command's positional arguments and its options, each one of `names` with a text; null when an option is unknown or has no text. */
+function parse(args: string[], names: string[]): { positionals: string[]; values: Record<string, string | undefined> } | null {
+  // Not strict: a strict parse refuses a Note that starts with a dash, such as a Markdown list.
+  const { values, positionals } = parseArgs({ args, strict: false, options: Object.fromEntries(names.map((name) => [name, { type: "string" }])) })
+  const texts = Object.entries(values).flatMap(([name, value]) => (names.includes(name) && typeof value === "string" ? [[name, value]] : []))
+  return texts.length === Object.keys(values).length ? { positionals, values: Object.fromEntries(texts) } : null
 }
 
 /** The Repo that holds `folder` (the cwd by default), with HOME; or the failure `command` shows. */

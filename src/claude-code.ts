@@ -244,6 +244,22 @@ export function readSession(files: TranscriptFile[]): Session {
   return session
 }
 
+/** How a Session opened: the folder and time it started, and its first prompt. */
+export type Opening = { folder: string; started: string; prompt: string }
+
+/** How a Session opened, or null before its first prompt. */
+export function openingOf({ cwd, started, turns }: Session): Opening | null {
+  const first = turns.find((turn) => turn.run === null && turn.prompt !== "")
+  return cwd && started && first ? { folder: cwd, started, prompt: typed(first.prompt) } : null
+}
+
+/** A prompt as the owner typed it: Claude Code wraps a slash command and its arguments in tags. */
+function typed(prompt: string): string {
+  const [, command] = /<command-name>(.*?)<\/command-name>/s.exec(prompt) ?? []
+  const [, args] = /<command-args>(.*?)<\/command-args>/s.exec(prompt) ?? []
+  return command && /^<command-(name|message)>/.test(prompt) ? `${command} ${args ?? ""}`.trim() : prompt
+}
+
 /** One Transcript file's Turns. The main file also gives the Session its folder and times. */
 function readTurns({ run, lines }: TranscriptFile, session: Session): Turn[] {
   const turns: Turn[] = []

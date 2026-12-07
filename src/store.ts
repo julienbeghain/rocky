@@ -20,7 +20,7 @@ import { basename, dirname, join } from "node:path"
 import { DatabaseSync } from "node:sqlite"
 import { gunzipSync, gzipSync } from "node:zlib"
 
-import { readSession, type TranscriptFile } from "./claude-code.ts"
+import { type Opening, readSession, type TranscriptFile } from "./claude-code.ts"
 import type { Anchor, Repo } from "./repo.ts"
 
 /** The owner's answer to the watch question. */
@@ -79,7 +79,8 @@ export type Snapshot = { id: string; at: string; kind: "by-hand" | "pre-compact"
  * Transcript file compressed, the main one as `transcript.jsonl.gz` and each
  * Subagent run's in `subagents/`. Each write adds only the lines new since the
  * last one, as one more gzip member, so the file still unzips to the source.
- * A `snapshot` marks the point the Session is at after that write.
+ * A `snapshot` marks the point the Session is at after that write. The Session
+ * then leaves the Repo's list of unrecorded ones.
  */
 export function storeSession(
   home: string,
@@ -103,7 +104,38 @@ export function storeSession(
       indexSession(db, store, session.id)
     }
     if (snapshot) writeJson(join(folder, "snapshots", `${snapshot.id}.json`), snapshot)
+    rmSync(pendingFile(store, session.id), { force: true })
   })
+}
+
+/** A Session a Repo's store does not hold: how it opened, and where its Transcript is. */
+type PendingSession = Opening & { id: string; transcript: string }
+
+/** Lists a Session in a Repo's store as unrecorded, in `pending/<id>.json`, unless the store holds it. */
+export function listUnrecorded(home: string, repo: Repo, session: PendingSession): void {
+  const store = storeOf(home, repo)
+  if (sessionFile(store, session.id)) return
+  if (!existsSync(join(store, "repo.json"))) writeRepoFile(store, repo, {})
+  writeJson(pendingFile(store, session.id), session)
+}
+
+/** An unrecorded Session, `gone` when its source Transcript is, so that rocky can no longer record it. */
+export type ListedSession = PendingSession & { gone: boolean }
+
+/** The unrecorded Sessions a Repo's store lists that started at `since` or later, in time order. */
+export function pendingSessions(home: string, repo: Repo, since: string): ListedSession[] {
+  const folder = join(storeOf(home, repo), "pending")
+  if (!existsSync(folder)) return []
+  const files = readdirSync(folder).filter((name) => name.endsWith(".json"))
+  const sessions = files.map((name) => readJson<PendingSession>(join(folder, name))!)
+  return sessions
+    .filter(({ started }) => started >= since)
+    .sort((a, b) => a.started.localeCompare(b.started))
+    .map((session) => ({ ...session, gone: !existsSync(session.transcript) }))
+}
+
+function pendingFile(store: string, session: string): string {
+  return join(store, "pending", `${session}.json`)
 }
 
 /** Every Snapshot in a Repo's store, with the id of its Session, in time order. */
