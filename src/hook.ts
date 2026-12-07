@@ -35,7 +35,12 @@ export async function hook(
     if (!isObject(payload)) return fail(home, voice.hookNotObject(event))
     if (event === "session-start") {
       const cwd = payloadCwd(payload)
-      if (cwd && home) handle({ kind: "session-start", cwd }, home, now)
+      try {
+        if (cwd && home) handle({ kind: "session-start", cwd }, home, now)
+      } catch (error) {
+        // The watch question does not need the index that linking does.
+        log(home, voice.hookFailed(event, error))
+      }
       return watchQuestion(cwd, home)
     }
     const session = sessionEvent(event, payload)

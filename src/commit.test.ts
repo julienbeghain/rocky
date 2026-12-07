@@ -551,6 +551,22 @@ describe("a commit rewritten in another worktree before the turn's end", () => {
 })
 
 describe("a Repo whose index is damaged", () => {
+  it("still asks the watch question at session start", async () => {
+    const box = sandbox()
+    const dir = box.repo("app")
+    const agent = transcript(box.home, dir)
+    agent.prompt("Plan it.")
+    await box.run(["record", dir, "--note", "Planned."], { env: { CLAUDE_CODE_SESSION_ID: agent.id } })
+    const start = () => box.run(["hook", "session-start"], { stdin: JSON.stringify({ cwd: dir, hook_event_name: "SessionStart" }) })
+    const question = await start()
+    expect(question.output).toContain("additionalContext")
+    writeFileSync(join(storeOf(box, dir), "index.sqlite"), "not a database, not at all")
+
+    expect(await start()).toEqual(question)
+
+    expect(box.read(".local/share/rocky/rocky.log")).toMatch(/rocky hook session-start: Error\.\n$/)
+  })
+
   it("does not stop the Session from being stored and linked in another", async () => {
     const { box, dir, session, edit, show, head } = await watched()
     const other = box.repo("other", { date: "2001-01-01T00:00:00Z" })
