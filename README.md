@@ -101,6 +101,21 @@ rocky rescan [<repo folder>]   # "Amaze! Scanned human-hum again: 4 new marks in
 
 The scan runs after the transcript is stored, so a scan that fails loses nothing; the next turn end scans those lines. A text the detectors cannot read, which takes one of many MB, is marked `secret` as a whole (`by` is `unscanned`). Only transcripts and Notes are scanned: `session.json`, `repo.json`, and the first prompt an unrecorded session keeps in `pending/` get no marks. The scan reads about 4 MB of transcript a second.
 
+## Search
+
+```sh
+rocky search "<text>" [--repo <repo folder>]   # the 20 best matches, best first
+```
+
+It finds the repo's recorded sessions by their title, their turns by the prompt and the agent's own text (subagent runs included), and Notes by their text. Thinking, tool calls and tool results are not searched. A match holds at least one of the words, whole and in any case; rarer words count more, and so do texts that repeat a word or are short. It looks only in the repo of the current folder, or in the one `--repo` names.
+
+```
+2026-12-07T12:01:00.000Z  Note  session 3f2a…, turn 2  snapshot 3fa9c1d2e4b5  main at 086b11eb1a, merge-base 086b11eb1a
+    Decided: teal. Rejected: salmon, too loud.
+```
+
+Each match shows its time, what it is (Session, Turn or Note), its session and turn, a Snapshot with its Anchor, and the words around the match. A Note has its own Snapshot, and the turn it was taken in. A turn has the first Snapshot after it started, or else the session's last one; a session has its last one.
+
 ## Store
 
 The store is part of rocky's interface: you and your agents can open and grep it without rocky, and a change to its layout comes with a migration.
@@ -132,7 +147,7 @@ In a Snapshot's `anchor`, `head` is null before the first commit, `branch` is nu
 
 Every folder in the store is readable only by you (700), and every file too (600).
 
-`index.sqlite` has three tables, rebuilt from the files at any time: `sessions` (id, agent, cwd, started, ended), `turns` (session, run, turn, at, prompt) and `tool_calls` (session, run, turn, id, tool, file). `run` is empty for the main transcript and `agent-<id>` for a subagent run; `file` is the file a tool call edited. Delete the index whenever you like:
+`index.sqlite` has four tables, rebuilt from the files at any time: `sessions` (id, agent, cwd, started, ended), `turns` (session, run, turn, at, prompt), `tool_calls` (session, run, turn, id, tool, file) and `texts`, the full-text table behind `rocky search` (text, kind, session, run, turn, snapshot, at). `run` is empty for the main transcript and `agent-<id>` for a subagent run; `file` is the file a tool call edited. Delete the index whenever you like:
 
 ```sh
 rocky reindex [<repo folder>]   # "Amaze! Index rebuilt for human-hum: 12 sessions."

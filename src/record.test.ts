@@ -248,11 +248,11 @@ describe("a Stop payload that does not hold together", () => {
   })
 })
 
-/** Every row of every table in a Repo's index, in a stable order. */
+/** Every row of every table in a Repo's index, in a stable order. FTS5's own tables behind `texts` depend on the order of past writes, so they are left out. */
 function indexRows(file: string): Record<string, string[]> {
   const db = new DatabaseSync(file, { readOnly: true })
   try {
-    const tables = db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name").all()
+    const tables = db.prepare("SELECT name FROM pragma_table_list WHERE type IN ('table', 'virtual') AND name NOT LIKE 'sqlite_%' ORDER BY name").all()
     return Object.fromEntries(
       tables.map(({ name }) => [String(name), db.prepare(`SELECT * FROM "${String(name)}"`).all().map((row) => JSON.stringify(row)).sort()])
     )
@@ -433,6 +433,7 @@ describe("rocky doctor, on the stores", () => {
     ["a Session's files were deleted by hand", (store, session) => rmSync(join(store, "sessions", session), { recursive: true })],
     ["the index lost a Turn", (store, session) => edit(store, `DELETE FROM turns WHERE session = '${session}'`)],
     ["the index holds other text than the files", (store) => edit(store, "UPDATE turns SET prompt = 'Say nothing.'")],
+    ["the index lost a text to search", (store, session) => edit(store, `DELETE FROM texts WHERE session = '${session}'`)],
     ["the index is of another version", (store) => edit(store, "PRAGMA user_version = 99")],
     ["the index is missing", (store) => rmSync(join(store, "index.sqlite"))],
     ["the index is damaged", (store) => writeFileSync(join(store, "index.sqlite"), "not a database, not at all")],
