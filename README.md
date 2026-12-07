@@ -21,7 +21,7 @@ It also writes the `/rocky record` command to `skills/rocky/SKILL.md` in each co
 
 A config folder is in use when it is `~/.claude`, the folder `CLAUDE_CONFIG_DIR` names, or a `~/.claude-*` folder that holds a `settings.json`. A `settings.json` or `skills` folder that is a symlink to another is handled once, through its target.
 
-`rocky doctor` says "Fist my bump." when every hook and the `/rocky record` command are in place. Otherwise it names each missing hook, missing or outdated command, broken symlink or unreadable settings file, with its fix, and exits 1.
+`rocky doctor` says "Fist my bump." when every hook and the `/rocky record` command are in place and every repo's index matches its store files. Otherwise it names each problem with its fix, and exits 1: a missing hook, a missing or outdated command, a broken symlink, an unreadable settings file, a stored session it cannot read, or an index that has drifted from the files (or is missing), which `rocky reindex` rebuilds. It reads every stored transcript to compare, and changes nothing.
 
 ## Watching
 
@@ -107,6 +107,15 @@ Every folder in the store is readable only by you (700), and every file too (600
 ```sh
 rocky reindex [<repo folder>]   # "Amaze! Index rebuilt for human-hum: 12 sessions."
 ```
+
+Sessions are kept until you delete one:
+
+```sh
+rocky forget <session-id> [<repo folder>]         # asks, and deletes nothing yet
+rocky forget <session-id> [<repo folder>] --yes   # "Session <session-id> is gone from human-hum. rocky forgets."
+```
+
+It deletes the session's folder, with its Snapshots and their Notes, and its rows in the index (a damaged index is rebuilt). Only this repo's store changes: a session recorded in two repos has a copy in each. Claude Code's own transcript stays. End a session before you forget it: while it is open, its next turn end can record it again.
 
 One real session, measured: 3.4 MB of transcript (with one subagent run) takes 0.8 MB in the store; a long one of 24.8 MB (14 subagent runs) takes 6.0 MB.
 
