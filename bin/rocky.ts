@@ -1,0 +1,7 @@
+#!/usr/bin/env node
+// The rocky binary: a thin wrapper around main.
+import { main } from "../src/main.ts"
+
+const { output, code } = await main(process.argv.slice(2), { stdin: process.stdin, env: process.env, cwd: process.cwd() })
+if (output) (code === 0 ? process.stdout : process.stderr).write(`${output}\n`)
+process.exitCode = code
