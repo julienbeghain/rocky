@@ -14,6 +14,16 @@ export type Repo = {
   remote: string | null
 }
 
+/** A Snapshot's place in a Repo's history. */
+export type Anchor = {
+  /** The commit checked out, or null before the first commit. */
+  head: string | null
+  /** The branch checked out, or null on a detached HEAD. */
+  branch: string | null
+  /** The last commit HEAD shares with the default branch, or null when there is none. */
+  mergeBase: string | null
+}
+
 /** The Repo that `cwd` is in, or null outside any git repo. */
 export function findRepo(cwd: string): Repo | null {
   const top = git(cwd, "rev-parse", "--show-toplevel")
@@ -27,13 +37,13 @@ export function findRepo(cwd: string): Repo | null {
 }
 
 /**
- * The Repos that hold `files`, once each, even when the files sit in several
- * clones or worktrees of one Repo. A file that no longer exists counts by the
- * nearest folder above it that does.
+ * The Repos that hold `folders`, once each, even when the folders sit in several
+ * clones or worktrees of one Repo: the first one's clone or worktree is kept. A
+ * folder that no longer exists counts by the nearest one above it that does.
  */
-export function findRepos(files: string[]): Repo[] {
-  const folders = new Set(files.map((file) => existingFolder(dirname(file))))
-  const tops = new Set([...folders].flatMap((folder) => git(folder, "rev-parse", "--show-toplevel") ?? []))
+export function findRepos(folders: string[]): Repo[] {
+  const existing = new Set(folders.map(existingFolder))
+  const tops = new Set([...existing].flatMap((folder) => git(folder, "rev-parse", "--show-toplevel") ?? []))
   const repos = new Map<string, Repo>()
   for (const top of tops) {
     const repo = findRepo(top)
@@ -58,11 +68,41 @@ function oldestRoot(folder: string): string | null {
   return oldest?.[1] ?? null
 }
 
+/** Where a clone or worktree stands now. It only reads the repo. */
+export function anchorOf(folder: string): Anchor {
+  return {
+    head: git(folder, "rev-parse", "--verify", "HEAD"),
+    branch: git(folder, "symbolic-ref", "HEAD")?.replace("refs/heads/", "") ?? null,
+    mergeBase: git(folder, "merge-base", "HEAD", ...defaultBranch(folder)),
+  }
+}
+
+/**
+ * The refs of the default branch: the local one and the remote's, as either can
+ * be ahead, and `git merge-base` takes both. Its name is the remote's HEAD, else
+ * `main` or `master`, else the only local branch.
+ */
+function defaultBranch(folder: string): string[] {
+  const local = "refs/heads/"
+  const remote = `refs/remotes/${remoteName(folder) ?? "origin"}/`
+  const refs = git(folder, "for-each-ref", "--format=%(refname)", local, remote)?.split("\n") ?? []
+  const refsOf = (name: string | undefined) => refs.filter((ref) => ref === `${local}${name}` || ref === `${remote}${name}`)
+  const remoteHead = git(folder, "symbolic-ref", `${remote}HEAD`)?.replace(remote, "")
+  const known = [remoteHead, "main", "master"].map(refsOf).find((found) => found.length > 0)
+  if (known) return known
+  const locals = refs.filter((ref) => ref.startsWith(local))
+  return locals.length === 1 ? locals : []
+}
+
 /** The URL of `origin`, or of the first remote when there is no `origin`. */
 function remoteUrl(folder: string): string | null {
-  const remotes = git(folder, "remote")?.split("\n") ?? []
-  const remote = remotes.includes("origin") ? "origin" : remotes[0]
+  const remote = remoteName(folder)
   return remote ? git(folder, "remote", "get-url", remote) : null
+}
+
+function remoteName(folder: string): string | undefined {
+  const remotes = git(folder, "remote")?.split("\n") ?? []
+  return remotes.includes("origin") ? "origin" : remotes[0]
 }
 
 /** git's trimmed output, or null when git fails or prints nothing. */

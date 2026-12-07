@@ -13,9 +13,10 @@ const ROCKY_HOOKS = {
 } as const
 
 type HookEvent = keyof typeof ROCKY_HOOKS
+type RockyHookEvent = (typeof ROCKY_HOOKS)[HookEvent]
 
 /** True when `event` is one `rocky hook` handles. */
-export function isRockyHookEvent(event: string | undefined): event is string {
+export function isRockyHookEvent(event: string | undefined): event is RockyHookEvent {
   return Object.values<string | undefined>(ROCKY_HOOKS).includes(event)
 }
 
@@ -24,19 +25,44 @@ export function payloadCwd(payload: Record<string, unknown>): string | null {
   return typeof payload.cwd === "string" ? payload.cwd : null
 }
 
-/** A turn end (Stop) or a session end (SessionEnd), with the Session's id and the path of its Transcript. */
-export type SessionEvent = { kind: "turn-end" | "session-end"; session: string; transcript: string }
+/**
+ * A turn end (Stop), a compaction about to start (PreCompact) or a session end
+ * (SessionEnd), with the Session's id and the path of its Transcript.
+ */
+export type SessionEvent = { kind: "turn-end" | "pre-compact" | "session-end"; session: string; transcript: string }
 
 /**
- * The rocky event a Stop or SessionEnd payload stands for, or null when the
- * payload lacks a session id and a Transcript path that belong together. The id
- * becomes a folder name in the store, so it must be a plain name.
+ * The rocky event a Stop, PreCompact or SessionEnd payload stands for, or null
+ * when the payload lacks a session id and a Transcript path that belong together.
+ * The id becomes a folder name in the store, so it must be a plain name.
  */
-export function sessionEvent(event: "stop" | "session-end", payload: Record<string, unknown>): SessionEvent | null {
+export function sessionEvent(event: Exclude<RockyHookEvent, "session-start">, payload: Record<string, unknown>): SessionEvent | null {
   const { session_id: session, transcript_path: transcript } = payload
-  if (typeof session !== "string" || !/^[\w-]+$/.test(session)) return null
+  if (!isSessionId(session)) return null
   if (typeof transcript !== "string" || !isAbsolute(transcript) || basename(transcript) !== `${session}.jsonl`) return null
-  return { kind: event === "stop" ? "turn-end" : "session-end", session, transcript }
+  return { kind: event === "stop" ? "turn-end" : event, session, transcript }
+}
+
+function isSessionId(id: unknown): id is string {
+  return typeof id === "string" && /^[\w-]+$/.test(id)
+}
+
+/**
+ * The Session whose agent runs rocky, with its Transcript, or null when no agent
+ * does. Claude Code gives the id to the commands its agent runs, and not the
+ * Transcript's path, so this looks in each config folder, and takes the file
+ * written last when a resumed Session left several.
+ */
+export function currentSession(home: string, env: Record<string, string | undefined>): Omit<SessionEvent, "kind"> | null {
+  const session = env.CLAUDE_CODE_SESSION_ID
+  if (!isSessionId(session)) return null
+  const [transcript] = [...configFolders(home, env.CLAUDE_CONFIG_DIR)]
+    .map((folder) => join(folder, "projects"))
+    .filter(isFolder)
+    .flatMap((projects) => readdirSync(projects).map((project) => join(projects, project, `${session}.jsonl`)))
+    .filter((file) => exists(file, statSync))
+    .sort((a, b) => statSync(b).mtimeMs - statSync(a).mtimeMs)
+  return transcript ? { session, transcript } : null
 }
 
 /** What a SessionStart hook prints to add `context` to the agent's context. */
@@ -59,14 +85,12 @@ export type SettingsEntry =
   | { kind: "broken"; link: string; target: string }
 
 /**
- * The settings files of the user-level Claude Code config folders in use:
- * `~/.claude`, the folder `CLAUDE_CONFIG_DIR` names, and each `~/.claude-*`
- * folder that holds a settings.json (such as `~/.claude-work`, used through an
- * alias). A repo's own `.claude/` is never one of them. Settings files that
- * resolve to the same real file are listed once, as a file, then as links.
- * `home` must be a real path, so that only a real symlink reads as a link.
+ * The user-level Claude Code config folders in use: `~/.claude`, the folder
+ * `CLAUDE_CONFIG_DIR` names, and each `~/.claude-*` folder that holds a
+ * settings.json (such as `~/.claude-work`, used through an alias). A repo's own
+ * `.claude/` is never one of them.
  */
-export function settingsEntries(home: string, configDir: string | undefined): SettingsEntry[] {
+function configFolders(home: string, configDir: string | undefined): Set<string> {
   const named = [join(home, ".claude"), ...(configDir ? [resolve(home, configDir)] : [])]
     .filter(isFolder)
     .map((folder) => realpathSync(folder))
@@ -74,12 +98,20 @@ export function settingsEntries(home: string, configDir: string | undefined): Se
     .filter((name) => name.startsWith(".claude-"))
     .map((name) => join(home, name))
     .filter((folder) => isFolder(folder) && exists(join(folder, "settings.json")))
+  return new Set([...named, ...others])
+}
 
+/**
+ * The settings files of the config folders in use. Settings files that resolve
+ * to the same real file are listed once, as a file, then as links. `home` must
+ * be a real path, so that only a real symlink reads as a link.
+ */
+export function settingsEntries(home: string, configDir: string | undefined): SettingsEntry[] {
   const files: SettingsEntry[] = []
   const links: SettingsEntry[] = []
   const broken: SettingsEntry[] = []
   const seen = new Set<string>()
-  for (const folder of new Set([...named, ...others])) {
+  for (const folder of configFolders(home, configDir)) {
     const path = join(folder, "settings.json")
     const file = realFile(path)
     if (file === null) {
@@ -172,7 +204,7 @@ export function addHooks(file: string): "added" | "unchanged" | "unreadable" {
 export type TranscriptFile = { run: string | null; lines: Buffer }
 
 /** A Session's Transcript files: the main one, then each Subagent run in `<session>/subagents/`. */
-export function transcriptFiles(event: SessionEvent): TranscriptFile[] {
+export function transcriptFiles(event: Omit<SessionEvent, "kind">): TranscriptFile[] {
   const folder = join(dirname(event.transcript), event.session, "subagents")
   const runs = isFolder(folder)
     ? readdirSync(folder, { withFileTypes: true })
@@ -191,8 +223,8 @@ function completeLines(file: string): Buffer {
   return bytes.subarray(0, bytes.lastIndexOf(0x0a) + 1)
 }
 
-/** A tool the agent called in a Turn, with the file it edited, if it edited one. */
-type ToolCall = { id: string; tool: string; file: string | null }
+/** A tool the agent called in a Turn, when it did, and the file it edited, if it edited one. */
+type ToolCall = { id: string; at: string | null; tool: string; file: string | null }
 
 /** One prompt and the agent's work until it stops: in the main Transcript (`run` null) or in a Subagent run. */
 type Turn = { run: string | null; turn: number; at: string | null; prompt: string; calls: ToolCall[] }
@@ -242,7 +274,7 @@ function readEntry(entry: Record<string, unknown>, run: string | null, turns: Tu
 
 /** Adds a tool call to its Turn; an Edit or Write call also waits in `edits` for its result. */
 function addCall(block: ToolUse, turn: Turn, entry: Record<string, unknown>, edits: Edits): void {
-  const call: ToolCall = { id: block.id, tool: block.name, file: null }
+  const call: ToolCall = { id: block.id, at: timestamp(entry), tool: block.name, file: null }
   turn.calls.push(call)
   const file = isObject(block.input) ? block.input.file_path : undefined
   if (EDIT_TOOLS.has(call.tool) && typeof file === "string") edits.set(call.id, { call, file: resolve(cwdOf(entry), file) })

@@ -22,10 +22,7 @@ import { isDeepStrictEqual } from "node:util"
 import { gunzipSync, gzipSync } from "node:zlib"
 
 import { readSession, type TranscriptFile } from "./claude-code.ts"
-import type { Repo } from "./repo.ts"
-
-/** Where the stores are, under HOME. */
-const STORES = ".local/share/rocky/blip-a"
+import type { Anchor, Repo } from "./repo.ts"
 
 /** The owner's answer to the watch question. */
 export type Answer = "watch" | "ignore"
@@ -39,43 +36,87 @@ export function answerFor(home: string, repo: Repo): Answer | null {
 
 /** Stores the owner's answer for a Repo, with its display name. */
 export function setAnswer(home: string, repo: Repo, answer: Answer): void {
-  const file = join(storeOf(home, repo), "repo.json")
+  writeRepoFile(storeOf(home, repo), repo, { answer })
+}
+
+function writeRepoFile(store: string, repo: Repo, answer: { answer?: Answer }): void {
+  const file = join(store, "repo.json")
   writeJson(file, {
     ...readJson<RepoFile>(file),
     name: repo.name,
     ...(repo.remote ? { remote: repo.remote } : {}),
     ...(repo.root ? {} : { folder: repo.folder }),
-    answer,
+    ...answer,
   })
 }
 
 /** How much of one Transcript file a store holds: the source bytes copied, and the stored file's size after them. */
 type Copied = { source: number; stored: number }
 
-type SessionFile = { id: string; agent: "claude-code"; transcript: string; copied: Record<string, Copied> }
+/** `requested` is the clone or worktree a request to record the Session named: it is then recorded there whatever it edits. */
+type SessionFile = { id: string; agent: "claude-code"; transcript: string; requested?: string; copied: Record<string, Copied> }
+
+/** The clones and worktrees that requests to record a Session named, in every Repo's store. */
+export function requestedFolders(home: string, session: string): string[] {
+  const stores = storesOf(home)
+  if (!existsSync(stores)) return []
+  return readdirSync(stores).flatMap((store) => sessionFile(join(stores, store), session)?.requested ?? [])
+}
+
+/** True when a request asked to record a Session in a Repo. */
+export function isRequested(home: string, repo: Repo, session: string): boolean {
+  return sessionFile(storeOf(home, repo), session)?.requested !== undefined
+}
+
+function sessionFile(store: string, session: string): SessionFile | null {
+  return readJson<SessionFile>(join(store, "sessions", session, "session.json"))
+}
+
+/** A marked point in a Session, kept in the Session's `snapshots/<id>.json`. One made by hand carries the agent's Note. */
+export type Snapshot = { id: string; at: string; kind: "by-hand" | "pre-compact" | "session-end"; anchor: Anchor; note?: string }
 
 /**
  * Stores a Session in a Repo's store: its metadata in `session.json`, and each
  * Transcript file compressed, the main one as `transcript.jsonl.gz` and each
  * Subagent run's in `subagents/`. Each write adds only the lines new since the
  * last one, as one more gzip member, so the file still unzips to the source.
+ * A `snapshot` marks the point the Session is at after that write.
  */
-export function storeSession(home: string, repo: Repo, session: { id: string; transcript: string }, files: TranscriptFile[]): void {
+export function storeSession(
+  home: string,
+  repo: Repo,
+  session: Omit<SessionFile, "agent" | "copied">,
+  files: TranscriptFile[],
+  snapshot: Snapshot | null
+): void {
   const store = storeOf(home, repo)
   const folder = join(store, "sessions", session.id)
-  const meta = join(folder, "session.json")
+  if (!existsSync(join(store, "repo.json"))) writeRepoFile(store, repo, {})
   // The index's write lock also keeps two hooks, such as a Stop and the SessionEnd after it, from appending at once.
   withIndex(store, (db) => {
-    const before = readJson<SessionFile>(meta)?.copied ?? {}
-    const copied = { ...before }
-    for (const { run, lines } of files) {
-      const name = run === null ? MAIN_TRANSCRIPT : `subagents/${run}.jsonl.gz`
-      copied[name] = append(join(folder, name), lines, copied[name])
+    const before = sessionFile(store, session.id)
+    const copied = appendAll(folder, files, before?.copied)
+    const requested = session.requested ?? before?.requested
+    const grew = Object.entries(copied).some(([name, { source }]) => before?.copied[name]?.source !== source)
+    if (grew || requested !== before?.requested) {
+      const { id, transcript } = session
+      writeJson(join(folder, "session.json"), { id, agent: "claude-code", transcript, requested, copied } satisfies SessionFile)
+      indexSession(db, store, session.id)
     }
-    if (Object.entries(copied).every(([name, { source }]) => before[name]?.source === source)) return
-    writeJson(meta, { id: session.id, agent: "claude-code", transcript: session.transcript, copied } satisfies SessionFile)
-    indexSession(db, store, session.id)
+    if (snapshot) writeJson(join(folder, "snapshots", `${snapshot.id}.json`), snapshot)
   })
+}
+
+/** Every Snapshot in a Repo's store, with the id of its Session, in time order. */
+export function storedSnapshots(home: string, repo: Repo): (Snapshot & { session: string })[] {
+  const store = storeOf(home, repo)
+  const snapshots = storedSessions(store).flatMap((session) => {
+    const folder = join(store, "sessions", session, "snapshots")
+    if (!existsSync(folder)) return []
+    const files = readdirSync(folder).filter((name) => name.endsWith(".json"))
+    return files.map((name) => ({ ...readJson<Snapshot>(join(folder, name))!, session }))
+  })
+  return snapshots.sort((a, b) => a.at.localeCompare(b.at))
 }
 
 /** Rebuilds a Repo's index from its store files, and returns how many Sessions the store holds. */
@@ -123,7 +164,7 @@ type StoreCheck = { name: string; store: string; damaged: string[]; drifted: boo
 
 /** Compares the index of every Repo's store with one built in memory from its files. Changes nothing in the stores. */
 export function checkStores(home: string): StoreCheck[] {
-  const stores = join(home, STORES)
+  const stores = storesOf(home)
   if (!existsSync(stores)) return []
   return readdirSync(stores).map((key) => {
     const store = join(stores, key)
@@ -176,6 +217,18 @@ function contentOf(db: DatabaseSync): unknown {
 }
 
 const MAIN_TRANSCRIPT = "transcript.jsonl.gz"
+
+/** Appends the lines a Session's stored Transcript files lack, and returns what each one then holds. */
+function appendAll(folder: string, files: TranscriptFile[], before: SessionFile["copied"] = {}): SessionFile["copied"] {
+  const copied = { ...before }
+  for (const { run, lines } of files) {
+    // A Subagent run that just started may not have written a whole line yet.
+    if (lines.length === 0) continue
+    const name = run === null ? MAIN_TRANSCRIPT : `subagents/${run}.jsonl.gz`
+    copied[name] = append(join(folder, name), lines, copied[name])
+  }
+  return copied
+}
 
 /** Appends the source `lines` a stored file lacks, and returns what it then holds. */
 function append(file: string, lines: Buffer, copied: Copied = { source: 0, stored: 0 }): Copied {
@@ -241,7 +294,7 @@ function indexSession(db: DatabaseSync, store: string, id: string): void {
   db.prepare("DELETE FROM turns WHERE session = ?").run(id)
   db.prepare("DELETE FROM tool_calls WHERE session = ?").run(id)
   const folder = join(store, "sessions", id)
-  const meta = readJson<SessionFile>(join(folder, "session.json"))
+  const meta = sessionFile(store, id)
   if (!meta) return
   const files = Object.entries(meta.copied).map(([name, copied]) => ({
     run: name === MAIN_TRANSCRIPT ? null : basename(name, ".jsonl.gz"),
@@ -265,12 +318,17 @@ function storedSessions(store: string): string[] {
   return readdirSync(sessions).filter((id) => existsSync(join(sessions, id, "session.json")))
 }
 
+/** The folder that holds every Repo's store. */
+function storesOf(home: string): string {
+  return join(home, ".local/share/rocky/blip-a")
+}
+
 /**
  * A Repo's store folder. A store kept by folder before the first commit moves
  * to the root SHA here, unless a store under that SHA already exists.
  */
 function storeOf(home: string, repo: Repo): string {
-  const stores = join(home, STORES)
+  const stores = storesOf(home)
   const byFolder = join(stores, `folder-${createHash("sha256").update(repo.folder).digest("hex").slice(0, 16)}`)
   if (!repo.root) return byFolder
   const byRoot = join(stores, repo.root)
