@@ -2,7 +2,7 @@
 // tuned in one place. Command names stay plain; only the text around them jokes.
 
 import type { Anchor } from "./repo.ts"
-import type { ListedSession, Snapshot } from "./store.ts"
+import type { Hit, ListedSession, Snapshot } from "./store.ts"
 
 const BAD = "Bad bad bad."
 
@@ -18,15 +18,20 @@ const SNAPSHOT_KINDS: Record<Snapshot["kind"], string> = {
   "session-end": "session end",
 }
 
+const HIT_KINDS: Record<Hit["kind"], string> = { session: "Session", turn: "Turn", note: "Note" }
+
 /** An Anchor in a few words, with short SHAs. */
 function place({ head, branch, mergeBase }: Anchor): string {
   if (!head) return `${branch}, no commit yet`
   return `${branch ?? "detached"} at ${head.slice(0, 10)}, ${mergeBase ? `merge-base ${mergeBase.slice(0, 10)}` : "no merge-base"}`
 }
 
+/** A text on one line. */
+const flat = (text: string) => text.trim().replaceAll(/\s+/g, " ")
+
 /** A prompt on one line, cut at 100 characters. */
 function oneLine(prompt: string): string {
-  const line = prompt.trim().replaceAll(/\s+/g, " ")
+  const line = flat(prompt)
   return line.length > 100 ? `${line.slice(0, 99)}…` : line
 }
 
@@ -42,6 +47,7 @@ export const voice = {
     "Commands: rocky install, rocky doctor, rocky watch [<repo folder>], rocky ignore [<repo folder>], " +
     'rocky snapshot [--repo <repo folder>] --note "<note>", rocky log [<repo folder>], ' +
     'rocky record [<repo folder>] --note "<note>", rocky pending [<repo folder>] [--record <session id>], ' +
+    'rocky search "<text>" [--repo <repo folder>], ' +
     "rocky reindex [<repo folder>], rocky forget <session> [<repo folder>] [--yes], rocky hook <event>.",
 
   hooksAdded: (file: string) => `Hooks added to ${file}.`,
@@ -92,6 +98,14 @@ export const voice = {
   snapshotEntry: ({ id, at, kind, anchor, note, session }: Snapshot & { session: string }) =>
     [`${at}  ${id}  ${SNAPSHOT_KINDS[kind]}  ${place(anchor)}  session ${session}`, ...(note?.split("\n") ?? []).map((line) => `    ${line}`)].join("\n"),
   noSnapshots: (name: string) => `No Snapshots of ${name} yet. The Petrova line is dark.`,
+  searchUsage: () => 'Search for what, question? Run: rocky search "<text>" [--repo <repo folder>].',
+  hit: ({ kind, at, session, run, turn, snapshot, excerpt }: Hit) => {
+    const where = snapshot ? `snapshot ${snapshot.id}  ${place(snapshot.anchor)}` : "no Snapshot yet"
+    const during = turn === null ? "" : `, turn ${turn}${run && ` of ${run}`}`
+    return `${at ?? "undated"}  ${HIT_KINDS[kind]}  session ${session}${during}  ${where}\n    ${flat(excerpt)}`
+  },
+  moreHits: (shown: number) => `Only the ${shown} best matches are shown. Rarer words, question?`,
+  noHits: (text: string, name: string) => `Nothing about "${text}" in ${name}. rocky looked.`,
   pendingUsage: () => "Which session, question? Run: rocky pending [<repo folder>] [--record <session id>].",
   pendingEntry: ({ id, folder, started, prompt, gone }: ListedSession) =>
     `${started}  ${id}  ${folder}  ${oneLine(prompt)}${gone ? "  (transcript gone: no longer recordable)" : ""}`,

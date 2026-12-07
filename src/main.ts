@@ -24,6 +24,7 @@ import {
   type ListedSession,
   pendingSessions,
   reindex,
+  search,
   setAnswer,
   storedSnapshots,
 } from "./store.ts"
@@ -59,6 +60,8 @@ export async function main(argv: string[], io: Io): Promise<Result> {
     case "log":
     case "petrova":
       return log(arg, io)
+    case "search":
+      return searchRepo(argv.slice(1), io)
     case "reindex":
       return rebuildIndex(arg, io)
     case "forget":
@@ -181,6 +184,22 @@ function log(folder: string | undefined, io: Io): Result {
   if ("code" in found) return found
   const snapshots = storedSnapshots(found.home, found.repo)
   return { output: snapshots.length > 0 ? snapshots.map(voice.snapshotEntry).join("\n") : voice.noSnapshots(found.repo.name), code: 0 }
+}
+
+const SEARCH_HITS = 20
+
+/** Lists the 20 best matches for a text among the Sessions, Turns and Notes of the Repo that holds `--repo` (the cwd by default). */
+function searchRepo(args: string[], io: Io): Result {
+  const options = parse(args, ["repo"])
+  const text = options?.positionals.join(" ").trim()
+  if (!options || !text) return { output: voice.searchUsage(), code: 1 }
+  const found = repoArgument("search", options.values.repo, io)
+  if ("code" in found) return found
+  // One more than shown, to know whether there are more.
+  const hits = search(found.home, found.repo, text, SEARCH_HITS + 1)
+  if (hits.length === 0) return { output: voice.noHits(text, found.repo.name), code: 0 }
+  const more = hits.length > SEARCH_HITS ? [voice.moreHits(SEARCH_HITS)] : []
+  return { output: [...hits.slice(0, SEARCH_HITS).map(voice.hit), ...more].join("\n"), code: 0 }
 }
 
 /** Rebuilds the index of the Repo that holds `folder` (the cwd by default) from its store files. */
