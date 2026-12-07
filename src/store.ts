@@ -21,7 +21,7 @@ import { DatabaseSync } from "node:sqlite"
 import { isDeepStrictEqual } from "node:util"
 import { gunzipSync, gzipSync } from "node:zlib"
 
-import { readSession, type TranscriptFile } from "./claude-code.ts"
+import { type Opening, readSession, type Session, type TranscriptFile, typed } from "./claude-code.ts"
 import type { Edit } from "./linker.ts"
 import type { Anchor, Repo } from "./repo.ts"
 import type { Commit, Move } from "./watcher.ts"
@@ -82,7 +82,8 @@ export type Snapshot = { id: string; at: string; kind: "by-hand" | "commit" | "p
  * Transcript file compressed, the main one as `transcript.jsonl.gz` and each
  * Subagent run's in `subagents/`. Each write adds only the lines new since the
  * last one, as one more gzip member, so the file still unzips to the source.
- * A `snapshot` marks the point the Session is at after that write.
+ * A `snapshot` marks the point the Session is at after that write. The Session
+ * then leaves the Repo's list of unrecorded ones.
  */
 export function storeSession(
   home: string,
@@ -98,15 +99,50 @@ export function storeSession(
   withIndex(store, (db) => {
     const before = sessionFile(store, session.id)
     const copied = appendAll(folder, files, before?.copied)
-    const requested = session.requested ?? before?.requested
-    const grew = Object.entries(copied).some(([name, { source }]) => before?.copied[name]?.source !== source)
-    if (grew || requested !== before?.requested) {
-      const { id, transcript } = session
-      writeJson(join(folder, "session.json"), { id, agent: "claude-code", transcript, requested, copied } satisfies SessionFile)
-      indexSession(db, store, session.id)
-    }
+    const { id, transcript, requested = before?.requested } = session
+    const changed = updateSession(folder, before, { id, agent: "claude-code", transcript, requested, copied })
     if (snapshot) writeSnapshot(store, session.id, snapshot)
+    if (changed || snapshot?.note !== undefined) indexSession(db, store, session.id)
+    rmSync(pendingFile(store, session.id), { force: true })
   })
+}
+
+/** Writes a Session's `session.json` when a Transcript file grew or the request changed, and says whether it did. */
+function updateSession(folder: string, before: SessionFile | null, after: SessionFile): boolean {
+  const grew = Object.entries(after.copied).some(([name, { source }]) => before?.copied[name]?.source !== source)
+  if (!grew && after.requested === before?.requested) return false
+  writeJson(join(folder, "session.json"), after)
+  return true
+}
+
+/** A Session a Repo's store does not hold: how it opened, and where its Transcript is. */
+type PendingSession = Opening & { id: string; transcript: string }
+
+/** Lists a Session in a Repo's store as unrecorded, in `pending/<id>.json`, unless the store holds it. */
+export function listUnrecorded(home: string, repo: Repo, session: PendingSession): void {
+  const store = storeOf(home, repo)
+  if (sessionFile(store, session.id)) return
+  if (!existsSync(join(store, "repo.json"))) writeRepoFile(store, repo, {})
+  writeJson(pendingFile(store, session.id), session)
+}
+
+/** An unrecorded Session, `gone` when its source Transcript is, so that rocky can no longer record it. */
+export type ListedSession = PendingSession & { gone: boolean }
+
+/** The unrecorded Sessions a Repo's store lists that started at `since` or later, in time order. */
+export function pendingSessions(home: string, repo: Repo, since: string): ListedSession[] {
+  const folder = join(storeOf(home, repo), "pending")
+  if (!existsSync(folder)) return []
+  const files = readdirSync(folder).filter((name) => name.endsWith(".json"))
+  const sessions = files.map((name) => readJson<PendingSession>(join(folder, name))!)
+  return sessions
+    .filter(({ started }) => started >= since)
+    .sort((a, b) => a.started.localeCompare(b.started))
+    .map((session) => ({ ...session, gone: !existsSync(session.transcript) }))
+}
+
+function pendingFile(store: string, session: string): string {
+  return join(store, "pending", `${session}.json`)
 }
 
 function writeSnapshot(store: string, session: string, snapshot: Snapshot): void {
@@ -187,13 +223,59 @@ export function sessionTimes(home: string, repo: Repo): Map<string, { started: s
 /** Every Snapshot in a Repo's store, with the id of its Session, in time order. */
 export function storedSnapshots(home: string, repo: Repo): (Snapshot & { session: string })[] {
   const store = storeOf(home, repo)
-  const snapshots = storedSessions(store).flatMap((session) => {
-    const folder = join(store, "sessions", session, "snapshots")
-    if (!existsSync(folder)) return []
-    const files = readdirSync(folder).filter((name) => name.endsWith(".json"))
-    return files.map((name) => ({ ...readJson<Snapshot>(join(folder, name))!, session }))
-  })
+  const snapshots = storedSessions(store).flatMap((session) => snapshotsOf(store, session).map((snapshot) => ({ ...snapshot, session })))
   return snapshots.sort((a, b) => a.at.localeCompare(b.at))
+}
+
+/** A stored Session's Snapshots, in time order. */
+function snapshotsOf(store: string, session: string): Snapshot[] {
+  const folder = join(store, "sessions", session, "snapshots")
+  if (!existsSync(folder)) return []
+  const files = readdirSync(folder).filter((name) => name.endsWith(".json"))
+  return files.map((name) => readJson<Snapshot>(join(folder, name))!).sort((a, b) => a.at.localeCompare(b.at))
+}
+
+/** A row of the index's `texts`, without its text: a Session's title, a Turn, or a Note with the id of its Snapshot and the Turn it was taken in. */
+type TextRow = { kind: "session" | "turn" | "note"; session: string; run: string; turn: number | null; snapshot: string | null; at: string | null }
+
+/** A Session, Turn or Note that matches a search, with the words around the match and the Snapshot that gives its place. */
+export type Hit = Omit<TextRow, "snapshot"> & { excerpt: string; snapshot: Snapshot | null }
+
+/**
+ * The titles, Turns and Notes in a Repo's store that hold any word of `query`,
+ * the best match first and `limit` at most. A damaged index is rebuilt first.
+ */
+export function search(home: string, repo: Repo, query: string, limit: number): Hit[] {
+  const store = storeOf(home, repo)
+  if (storedSessions(store).length === 0) return []
+  try {
+    return findTexts(store, query, limit)
+  } catch (error) {
+    if (!isDamagedIndex(error)) throw error
+    reindex(home, repo)
+    return findTexts(store, query, limit)
+  }
+}
+
+function findTexts(store: string, query: string, limit: number): Hit[] {
+  // Each word is quoted, so that FTS5 reads none as an operator.
+  const match = query.split(/\s+/).map((word) => `"${word.replaceAll('"', '""')}"`).join(" OR ")
+  // Equal matches are put in an order that does not depend on when each one was indexed.
+  const rows = withIndex(store, (db) =>
+    db
+      .prepare(
+        `SELECT *, snippet(texts, 0, '', '', '…', 24) AS excerpt FROM texts WHERE texts MATCH ?
+        ORDER BY rank, at DESC, session, run, turn, snapshot LIMIT ?`
+      )
+      .all(match, limit)
+  ) as (TextRow & { excerpt: string })[]
+  return rows.map((row) => ({ ...row, snapshot: snapshotFor(row, snapshotsOf(store, row.session)) }))
+}
+
+/** The Snapshot that gives a text its place, among its Session's: a Note's own, the first after a Turn started, else the last. */
+function snapshotFor({ kind, snapshot, at }: TextRow, snapshots: Snapshot[]): Snapshot | null {
+  if (kind === "note") return snapshots.find(({ id }) => id === snapshot) ?? null
+  return snapshots.find((taken) => kind === "turn" && at !== null && taken.at >= at) ?? snapshots.at(-1) ?? null
 }
 
 /** Rebuilds a Repo's index from its store files, and returns how many Sessions the store holds. */
@@ -306,7 +388,7 @@ function indexContent(file: string): unknown {
 
 /** An index's version and rows, whatever the order they were added in. */
 function contentOf(db: DatabaseSync): unknown {
-  const rows = ["sessions", "turns", "tool_calls", "commits"].map((table) =>
+  const rows = ["sessions", "turns", "tool_calls", "texts", "commits"].map((table) =>
     db.prepare(`SELECT * FROM ${table}`).all().map((row) => JSON.stringify(row)).sort()
   )
   return [db.prepare("PRAGMA user_version").get(), ...rows]
@@ -337,12 +419,13 @@ function append(file: string, lines: Buffer, copied: Copied = { source: 0, store
 }
 
 /** Bump when the index's tables change: an index of another version is rebuilt from the files. */
-const INDEX_VERSION = 2
+const INDEX_VERSION = 3
 
 const INDEX_TABLES = `
   DROP TABLE IF EXISTS sessions;
   DROP TABLE IF EXISTS turns;
   DROP TABLE IF EXISTS tool_calls;
+  DROP TABLE IF EXISTS texts;
   DROP TABLE IF EXISTS commits;
   CREATE TABLE sessions (id TEXT PRIMARY KEY, agent TEXT NOT NULL, cwd TEXT, started TEXT, ended TEXT);
   CREATE TABLE turns (
@@ -353,21 +436,25 @@ const INDEX_TABLES = `
     session TEXT NOT NULL, run TEXT NOT NULL, turn INTEGER NOT NULL, id TEXT NOT NULL, tool TEXT NOT NULL, file TEXT, ended TEXT,
     PRIMARY KEY (session, run, id)
   );
+  CREATE VIRTUAL TABLE texts USING fts5 (
+    text, kind UNINDEXED, session UNINDEXED, run UNINDEXED, turn UNINDEXED, snapshot UNINDEXED, at UNINDEXED
+  );
+  INSERT INTO texts (texts, rank) VALUES ('secure-delete', 1);
   CREATE TABLE commits (session TEXT NOT NULL, sha TEXT NOT NULL, PRIMARY KEY (session, sha));
   PRAGMA user_version = ${INDEX_VERSION};
 `
 
 /**
- * Runs `write` on a store's index in one transaction, after building the index
- * from the files when it is new or of another version.
+ * Runs `use` on a store's index in one transaction, after building the index
+ * from the files when it is new or of another version, and returns its result.
  */
-function withIndex<T>(store: string, write: (db: DatabaseSync) => T): T {
+function withIndex<T>(store: string, use: (db: DatabaseSync) => T): T {
   const file = join(store, "index.sqlite")
   // Create the file first, so that it and SQLite's journal beside it are readable only by the owner.
   writeFileSync(file, "", { flag: "a", mode: 0o600 })
   const db = new DatabaseSync(file, { timeout: 5000 })
   try {
-    // Overwrite deleted rows, so that a forgotten Session's prompts do not stay readable in the file.
+    // Overwrite deleted rows, so that a forgotten Session's prompts do not stay readable in the file. INDEX_TABLES sets the same for FTS5's words.
     db.exec("PRAGMA secure_delete = ON")
     db.exec("BEGIN IMMEDIATE")
     try {
@@ -376,7 +463,7 @@ function withIndex<T>(store: string, write: (db: DatabaseSync) => T): T {
         for (const id of storedSessions(store)) indexSession(db, store, id)
         for (const sha of storedCommits(store)) indexCommit(db, store, sha)
       }
-      const result = write(db)
+      const result = use(db)
       db.exec("COMMIT")
       return result
     } catch (error) {
@@ -393,6 +480,7 @@ function indexSession(db: DatabaseSync, store: string, id: string): void {
   db.prepare("DELETE FROM sessions WHERE id = ?").run(id)
   db.prepare("DELETE FROM turns WHERE session = ?").run(id)
   db.prepare("DELETE FROM tool_calls WHERE session = ?").run(id)
+  db.prepare("DELETE FROM texts WHERE session = ?").run(id)
   const folder = join(store, "sessions", id)
   const meta = sessionFile(store, id)
   if (!meta) return
@@ -408,6 +496,21 @@ function indexSession(db: DatabaseSync, store: string, id: string): void {
   for (const { run, turn: number, at, prompt, calls } of session.turns) {
     turn.run(id, run ?? "", number, at, prompt)
     for (const { id: callId, tool, file, ended } of calls) call.run(id, run ?? "", number, callId, tool, file, ended)
+  }
+  indexTexts(db, id, session, snapshotsOf(store, id))
+}
+
+/** Adds what `rocky search` finds of a Session to the index: its title, its Turns and its Notes. */
+function indexTexts(db: DatabaseSync, id: string, { title, started, turns }: Session, snapshots: Snapshot[]): void {
+  const insert = db.prepare("INSERT INTO texts VALUES (?, ?, ?, ?, ?, ?, ?)")
+  const add = (text: string, { kind, run, turn, snapshot, at }: Omit<TextRow, "session">) => insert.run(text, kind, id, run, turn, snapshot, at)
+  if (title) add(title, { kind: "session", run: "", turn: null, snapshot: null, at: started })
+  for (const { run, turn, at, prompt, said } of turns) {
+    add([typed(prompt), ...said].join("\n"), { kind: "turn", run: run ?? "", turn, snapshot: null, at })
+  }
+  for (const { id: snapshot, at, note } of snapshots) {
+    const during = turns.findLast((turn) => turn.run === null && turn.at !== null && turn.at <= at)
+    if (note !== undefined) add(note, { kind: "note", run: "", turn: during?.turn ?? null, snapshot, at })
   }
 }
 

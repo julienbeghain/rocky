@@ -91,7 +91,7 @@ describe("a commit the agent makes", () => {
 
     await hookFor(box, agent)
 
-    expect(readdirSync(storeOf(box, dir))).toEqual(["repo.json"])
+    expect(readdirSync(storeOf(box, dir))).toEqual(["pending", "repo.json"])
   })
 
   it("links to its Session even when another Session's turn ends first", async () => {
@@ -126,6 +126,21 @@ describe("a commit the agent makes", () => {
 
     await box.run(["snapshot", "--note", "Decided: one."], { cwd: dir, env: { CLAUDE_CODE_SESSION_ID: agent.id } })
     await hookFor(box, agent)
+
+    expect(await show(head())).toContain(agent.id)
+  })
+
+  it("links to its Session when the owner records it later, in a Repo that is not watched", async () => {
+    const { box, dir, session, edit, show, head } = await watched()
+    await box.run(["ignore", dir])
+    const agent = session()
+    agent.prompt("Make it say goodbye.")
+    edit(agent, join(dir, "README.md"), "goodbye\n")
+    agent.bash("git commit -qam 'Say goodbye'")
+    await hookFor(box, agent, "session-end")
+    expect(await show(head())).toMatch(/^No session behind commit/)
+
+    await box.run(["pending", dir, "--record", agent.id], { env: { ROCKY_NOW: "2026-12-08T12:00:00.000Z" } })
 
     expect(await show(head())).toContain(agent.id)
   })
@@ -602,7 +617,7 @@ describe("rocky doctor, on commits", () => {
     edit(agent, join(dir, "README.md"), "goodbye\n")
     agent.bash("git commit -qam 'Say goodbye'")
     await hookFor(box, agent)
-    const whole = { output: "Fist my bump. rocky's hooks are in ~/.claude/settings.json.", code: 0 }
+    const whole = { output: "Fist my bump. rocky's hooks are in ~/.claude/settings.json. The /rocky record command is in ~/.claude/skills/rocky/SKILL.md.", code: 0 }
     expect(await box.run(["doctor"])).toEqual(whole)
 
     const store = storeOf(box, dir)

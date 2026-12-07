@@ -3,7 +3,7 @@
 import { randomBytes } from "node:crypto"
 import { dirname } from "node:path"
 
-import { readSession, type SessionEvent, type ToolCall, transcriptFiles } from "./claude-code.ts"
+import { type Opening, openingOf, readSession, type SessionEvent, type ToolCall, type TranscriptFile, transcriptFiles } from "./claude-code.ts"
 import { type CommitRun, commitRun, type Edit, ranCommit, second, withUncommittedEdits } from "./linker.ts"
 import { anchorOf, findRepos, type FoundRepo, memo, realPath, type Repo, worktreesOf } from "./repo.ts"
 import {
@@ -14,6 +14,7 @@ import {
   lastMove,
   linkCommit,
   linkedCommit,
+  listUnrecorded,
   requestedFolders,
   sessionTimes,
   setLastMove,
@@ -26,43 +27,57 @@ import { commitsSeen, madeCommit, type Move, movesOf, type SeenCommit } from "./
 /** A Session starting in `cwd`. */
 type SessionStart = { kind: "session-start"; cwd: string }
 
-/** An agent's request for a Snapshot of its Session in `repo`, with its Note. It is also a request to record the Session there. */
-type SnapshotRequest = Omit<SessionEvent, "kind" | "cwd"> & { kind: "by-hand"; repo: Repo; note: string }
+/**
+ * A request to record a Session in `repo`, whatever it edits: an agent's Snapshot
+ * of its own Session (`by-hand`), with its Note, or an unrecorded Session the owner
+ * `picked`. A picked one gets no Snapshot: where `repo` stands now is not its place.
+ */
+type RecordRequest = Omit<SessionEvent, "kind" | "cwd"> & { repo: Repo } & ({ kind: "by-hand"; note: string } | { kind: "picked" })
 
 /**
  * Stores the Session in full, its Subagent runs included, in each Repo it
- * belongs to. Every event but a turn end also adds a Snapshot, taken at `now`, to
- * each Repo's copy. Returns those Snapshots. Every event, a session start
- * included, then links the commits made since the last one.
+ * belongs to. Every event but a turn end and a pick also adds a Snapshot, taken at
+ * `now`, to each Repo's copy. Returns those Snapshots. Any other Repo the Session
+ * started in or edited lists it as unrecorded, so that the owner can still pick it.
+ * Every event, a session start included, then links the commits made since the last one.
  */
-export function handle(event: SessionStart | SessionEvent | SnapshotRequest, home: string, now: string): Snapshot[] {
+export function handle(event: SessionStart | SessionEvent | RecordRequest, home: string, now: string): Snapshot[] {
   if (event.kind === "session-start") {
     for (const repo of findRepos([event.cwd])) linkCommits(home, repo, null)
     return []
   }
-  const { kind, session: id, transcript } = event
   const files = transcriptFiles(event)
   const session = readSession(files)
+  const opening = openingOf(session)
   const changes = changesOf(session.turns.flatMap((turn) => turn.calls), home)
-  const request = event.kind === "by-hand" ? event : null
   const seen =
-    event.kind === "by-hand"
+    "repo" in event
       ? [{ repo: findRepos([event.repo.folder, ...foldersOf(changes)])[0]!, recorded: true }]
-      : reposSeen(event, changes, home)
+      : reposSeen(event, opening, changes, home)
   const copies = seen.map(({ repo, recorded }) => {
-    const since = sessionTimes(home, repo).get(id)?.ended ?? session.started ?? now
-    return { repo, current: recorded ? { id, runs: changes.runs, since } : null }
+    const since = sessionTimes(home, repo).get(event.session)?.ended ?? session.started ?? now
+    return { repo, current: recorded ? { id: event.session, runs: changes.runs, since } : null }
   })
   // Every copy is stored before any commit is linked, so that no repo's history costs another its Transcript.
-  const taken = copies.flatMap(({ repo, current }) => {
-    if (!current) return []
-    const note = request ? { note: request.note } : {}
-    const snapshot = kind === "turn-end" ? null : { id: newId(), at: now, kind, anchor: anchorOf(repo.folder), ...note }
-    storeSession(home, repo, { id, transcript, requested: request?.repo.folder }, files, snapshot)
+  const snapshots = record(event, seen.flatMap(({ repo, recorded }) => (recorded ? repo : [])), files, home, now)
+  const folders = [...changes.edited, ...(opening ? [opening.folder] : [])]
+  const unrecorded = seen.filter(({ repo, recorded }) => !recorded && folders.some((folder) => repo.tops.has(folder)))
+  if (opening) for (const { repo } of unrecorded) listUnrecorded(home, repo, { id: event.session, ...opening, transcript: event.transcript })
+  for (const { repo, current } of copies) linkCommits(home, repo, current)
+  return snapshots
+}
+
+/** Stores the Session in each of `repos`, with the Snapshot the event calls for. */
+function record(event: SessionEvent | RecordRequest, repos: Repo[], files: TranscriptFile[], home: string, now: string): Snapshot[] {
+  const { kind, session: id, transcript } = event
+  const requested = "repo" in event ? event.repo.folder : undefined
+  const note = kind === "by-hand" ? { note: event.note } : {}
+  return repos.flatMap((repo) => {
+    const silent = kind === "turn-end" || kind === "picked"
+    const snapshot = silent ? null : { id: newId(), at: now, kind, anchor: anchorOf(repo.folder), ...note }
+    storeSession(home, repo, { id, transcript, requested }, files, snapshot)
     return snapshot ?? []
   })
-  for (const { repo, current } of copies) linkCommits(home, repo, current)
-  return taken
 }
 
 function newId(): string {
@@ -82,14 +97,14 @@ function foldersOf({ edited, runs }: Changes): string[] {
 }
 
 /**
- * The Repos a Session edited, committed in, runs in, or is recorded in on request.
+ * The Repos a Session edited, committed in, started or runs in, or is recorded in on request.
  * It is `recorded` in each Watched repo it edited a file or made a commit in, and
  * in each Repo a request named. A Repo is seen from the clone or worktree the
  * Session edited last, else from the one the request named.
  */
-function reposSeen({ session, cwd }: SessionEvent, changes: Changes, home: string): { repo: FoundRepo; recorded: boolean }[] {
+function reposSeen({ session, cwd }: SessionEvent, opening: Opening | null, changes: Changes, home: string): { repo: FoundRepo; recorded: boolean }[] {
   const { edited, runs } = changes
-  const folders = [...edited, ...requestedFolders(home, session), ...foldersOf(changes), ...(cwd ? [cwd] : [])]
+  const folders = [...edited, ...requestedFolders(home, session), ...foldersOf(changes), cwd, opening?.folder].filter((folder) => typeof folder === "string")
   const changed = (repo: FoundRepo) =>
     edited.some((folder) => repo.tops.has(folder)) ||
     // Its commit may no longer show in a reflog, once the worktree is removed.

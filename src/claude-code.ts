@@ -1,7 +1,7 @@
 // All knowledge of Claude Code's formats: where its user-level config folders
-// are, how hooks sit in their settings.json, what a hook reads and prints, and
-// how a Transcript is laid out.
-import { lstatSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, statSync, writeFileSync } from "node:fs"
+// are, how hooks sit in their settings.json and a command in their skills, what a
+// hook reads and prints, and how a Transcript is laid out.
+import { lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, statSync, writeFileSync } from "node:fs"
 import { basename, dirname, isAbsolute, join, resolve } from "node:path"
 
 /** The Claude Code hook events rocky listens to, and the `rocky hook` event each one runs. */
@@ -79,13 +79,15 @@ type HookGroup = { matcher?: string; hooks: { type: string; command: string }[] 
 type Settings = { hooks?: Record<string, HookGroup[]> } & Record<string, unknown>
 
 /**
- * A config folder's settings.json, seen through any symlink: the real `file`
- * rocky writes, a `link` to a file listed before it, or a `broken` link.
+ * One file of a config folder, seen through any symlink: the real `file` rocky
+ * writes, a `link` to a file listed before it, or a `broken` link on its path.
  */
-export type SettingsEntry =
+export type ConfigEntry =
   | { kind: "file"; file: string }
   | { kind: "link"; link: string; file: string }
-  | { kind: "broken"; link: string; target: string }
+  | ({ kind: "broken" } & BrokenLink)
+
+type BrokenLink = { link: string; target: string }
 
 /**
  * The user-level Claude Code config folders in use: `~/.claude`, the folder
@@ -104,35 +106,42 @@ function configFolders(home: string, configDir: string | undefined): Set<string>
   return new Set([...named, ...others])
 }
 
+/** The file that holds rocky's hooks in a config folder, and the one that holds its `/rocky record` command. */
+export const SETTINGS = "settings.json"
+export const COMMAND = "skills/rocky/SKILL.md"
+
 /**
- * The settings files of the config folders in use. Settings files that resolve
- * to the same real file are listed once, as a file, then as links. `home` must
- * be a real path, so that only a real symlink reads as a link.
+ * The file at `path` in each config folder in use. Those that resolve to the same
+ * real file are listed once, as a file, then as links. `home` must be a real path,
+ * so that only a real symlink reads as a link.
  */
-export function settingsEntries(home: string, configDir: string | undefined): SettingsEntry[] {
-  const files: SettingsEntry[] = []
-  const links: SettingsEntry[] = []
-  const broken: SettingsEntry[] = []
+export function configEntries(home: string, configDir: string | undefined, path: string): ConfigEntry[] {
+  const files: ConfigEntry[] = []
+  const links: ConfigEntry[] = []
+  const broken: ConfigEntry[] = []
   const seen = new Set<string>()
   for (const folder of configFolders(home, configDir)) {
-    const path = join(folder, "settings.json")
-    const file = realFile(path)
-    if (file === null) {
-      broken.push({ kind: "broken", link: path, target: resolve(folder, readlinkSync(path)) })
+    const link = join(folder, path)
+    const file = realFile(link)
+    if (typeof file !== "string") {
+      broken.push({ kind: "broken", ...file })
       continue
     }
     if (!seen.has(file)) files.push({ kind: "file", file })
     seen.add(file)
-    if (file !== path) links.push({ kind: "link", link: path, file })
+    if (file !== link) links.push({ kind: "link", link, file })
   }
   return [...files, ...links, ...broken]
 }
 
-/** The real path of a settings file, whether or not it exists yet; null for a broken symlink. */
-function realFile(path: string): string | null {
+/** The real path of a file, whether or not it and its folders exist yet; or the broken symlink on its path. */
+function realFile(path: string): string | BrokenLink {
   const stat = lstatSync(path, { throwIfNoEntry: false })
-  if (stat === undefined) return join(realpathSync(dirname(path)), "settings.json")
-  if (stat.isSymbolicLink() && !exists(path, statSync)) return null
+  if (stat === undefined) {
+    const folder = realFile(dirname(path))
+    return typeof folder === "string" ? join(folder, basename(path)) : folder
+  }
+  if (stat.isSymbolicLink() && !exists(path, statSync)) return { link: path, target: resolve(dirname(path), readlinkSync(path)) }
   return realpathSync(path)
 }
 
@@ -191,12 +200,32 @@ export function addHooks(file: string): "added" | "unchanged" | "unreadable" {
   for (const event of missing) {
     ;(hooks[event] ??= []).push({ hooks: [{ type: "command", command: hookCommand(event) }] })
   }
-  // Write beside the file and rename, so Claude Code never reads half a file.
+  replaceFile(file, `${JSON.stringify(settings, null, 2)}\n`)
+  return "added"
+}
+
+/** Writes beside a file and renames, so Claude Code never reads half a file. */
+function replaceFile(file: string, content: string): void {
   const temp = `${file}.rocky-${process.pid}`
   const mode = (statSync(file, { throwIfNoEntry: false })?.mode ?? 0o600) & 0o777
-  writeFileSync(temp, `${JSON.stringify(settings, null, 2)}\n`, { mode })
+  writeFileSync(temp, content, { mode })
   renameSync(temp, file)
-  return "added"
+}
+
+/** The `/rocky record` command as this version of rocky ships it: a skill, which Claude Code runs as a slash command. */
+const commandText = () => readFileSync(new URL(`../${COMMAND}`, import.meta.url), "utf8")
+
+/** True when a file holds this version's `/rocky record` command. */
+export function hasCommand(file: string): boolean {
+  return exists(file, statSync) && readFileSync(file, "utf8") === commandText()
+}
+
+/** Writes the `/rocky record` command to its real file, over any other version. */
+export function addCommand(file: string): "written" | "unchanged" {
+  if (hasCommand(file)) return "unchanged"
+  mkdirSync(dirname(file), { recursive: true })
+  replaceFile(file, commandText())
+  return "written"
 }
 
 /**
@@ -236,11 +265,14 @@ export type ToolCall = { id: string; at: string | null; ended: string | null; to
 /** A Bash call's command, the folder it started in, and what it printed. */
 type BashRun = { command: string; cwd: string; output: string }
 
-/** One prompt and the agent's work until it stops: in the main Transcript (`run` null) or in a Subagent run. */
-type Turn = { run: string | null; turn: number; at: string | null; prompt: string; calls: ToolCall[] }
+/**
+ * One prompt and the agent's work until it stops, with the text it wrote (`said`)
+ * and its tool calls: in the main Transcript (`run` null) or in a Subagent run.
+ */
+type Turn = { run: string | null; turn: number; at: string | null; prompt: string; said: string[]; calls: ToolCall[] }
 
 /** What rocky reads from a Session's Transcript files. */
-export type Session = { cwd: string | null; started: string | null; ended: string | null; turns: Turn[] }
+export type Session = { title: string | null; cwd: string | null; started: string | null; ended: string | null; turns: Turn[] }
 
 /**
  * Reads a Session from its Transcript files. A Turn starts at each prompt the
@@ -249,20 +281,45 @@ export type Session = { cwd: string | null; started: string | null; ended: strin
  * comes from the call's own `file_path`.
  */
 export function readSession(files: TranscriptFile[]): Session {
-  const session: Session = { cwd: null, started: null, ended: null, turns: [] }
+  const session: Session = { title: null, cwd: null, started: null, ended: null, turns: [] }
   for (const file of files) session.turns.push(...readTurns(file, session))
   return session
 }
 
-/** One Transcript file's Turns. The main file also gives the Session its folder and times. */
+/** How a Session opened: the folder and time it started, and its first prompt. */
+export type Opening = { folder: string; started: string; prompt: string }
+
+/** How a Session opened, or null before its first prompt. */
+export function openingOf({ cwd, started, turns }: Session): Opening | null {
+  const first = turns.find((turn) => turn.run === null && turn.prompt !== "")
+  return cwd && started && first ? { folder: cwd, started, prompt: typed(first.prompt) } : null
+}
+
+/** A prompt as the owner typed it: Claude Code wraps a slash command and its arguments in tags. */
+export function typed(prompt: string): string {
+  const [, command] = /<command-name>(.*?)<\/command-name>/s.exec(prompt) ?? []
+  const [, args] = /<command-args>(.*?)<\/command-args>/s.exec(prompt) ?? []
+  return command && /^<command-(name|message)>/.test(prompt) ? `${command} ${args ?? ""}`.trim() : prompt
+}
+
+/** One Transcript file's Turns. The main file also gives the Session its title, folder and times. */
 function readTurns({ run, lines }: TranscriptFile, session: Session): Turn[] {
   const turns: Turn[] = []
   const waiting: Waiting = new Map()
-  for (const entry of lines.toString("utf8").split("\n").flatMap(parseLine)) {
+  const entries = lines.toString("utf8").split("\n").flatMap(parseLine)
+  if (run === null) session.title = titleOf(entries)
+  for (const entry of entries) {
     if (run === null) noteSession(session, entry)
     readEntry(entry, run, turns, waiting)
   }
   return turns
+}
+
+/** The last title the owner gave a Session, else the last one Claude Code made, or null when it has none. */
+function titleOf(entries: Record<string, unknown>[]): string | null {
+  const last = (type: string) => entries.findLast((entry) => entry.type === type)
+  const title = last("custom-title")?.customTitle ?? last("ai-title")?.aiTitle
+  return typeof title === "string" ? title : null
 }
 
 /** Calls waiting for their result, by tool call id, with the file that an Edit or Write call names. */
@@ -270,16 +327,22 @@ type Waiting = Map<string, { call: ToolCall; file: string | null }>
 
 const EDIT_TOOLS = new Set(["Edit", "Write"])
 
-/** Adds what one Transcript line holds: a prompt that starts a Turn, tool calls, or tool results. */
+/** Adds what one Transcript line holds: a prompt that starts a Turn, the agent's text, tool calls, or tool results. */
 function readEntry(entry: Record<string, unknown>, run: string | null, turns: Turn[], waiting: Waiting): void {
   const content = isObject(entry.message) ? entry.message.content : undefined
   if (entry.type === "user" && isPrompt(entry, content)) {
-    turns.push({ run, turn: (turns.at(-1)?.turn ?? 0) + 1, at: timestamp(entry), prompt: contentText(content), calls: [] })
+    turns.push({ run, turn: (turns.at(-1)?.turn ?? 0) + 1, at: timestamp(entry), prompt: texts(content).join("\n"), said: [], calls: [] })
   } else if (entry.type === "assistant") {
-    for (const block of toolUses(content)) addCall(block, lastTurn(turns, run, entry), entry, waiting)
+    addWork(entry, content, () => lastTurn(turns, run, entry), waiting)
   } else if (entry.type === "user") {
     addResults(content, entry, waiting)
   }
+}
+
+/** Adds the agent's text and tool calls in one line to their Turn. A line with neither, such as thinking, starts no Turn. */
+function addWork(entry: Record<string, unknown>, content: unknown, turn: () => Turn, waiting: Waiting): void {
+  for (const text of texts(content)) turn().said.push(text)
+  for (const block of toolUses(content)) addCall(block, turn(), entry, waiting)
 }
 
 /** Adds a tool call to its Turn. It then waits for its result. */
@@ -292,9 +355,9 @@ function addCall(block: ToolUse, turn: Turn, entry: Record<string, unknown>, wai
   waiting.set(call.id, { call, file: EDIT_TOOLS.has(call.tool) && typeof file === "string" ? resolve(cwd, file) : null })
 }
 
-/** The Turn under way; tool calls before the first prompt go in a Turn 0 with no prompt. */
+/** The Turn under way; the agent's text and tool calls before the first prompt go in a Turn 0 with no prompt. */
 function lastTurn(turns: Turn[], run: string | null, entry: Record<string, unknown>): Turn {
-  if (turns.length === 0) turns.push({ run, turn: 0, at: timestamp(entry), prompt: "", calls: [] })
+  if (turns.length === 0) turns.push({ run, turn: 0, at: timestamp(entry), prompt: "", said: [], calls: [] })
   return turns.at(-1)!
 }
 
@@ -337,7 +400,7 @@ function addResults(content: unknown, entry: Record<string, unknown>, waiting: W
     const { call, file } = waited
     call.ended = timestamp(entry)
     if (block.is_error !== true) call.file = file
-    if (call.bash) call.bash.output = contentText(block.content)
+    if (call.bash) call.bash.output = texts(block.content).join("\n")
   }
 }
 
@@ -357,11 +420,9 @@ function isPrompt(entry: Record<string, unknown>, content: unknown): boolean {
   return typeof content === "string" || (Array.isArray(content) && !content.some((block) => isObject(block) && block.type === "tool_result"))
 }
 
-/** The text of a message's or a tool result's content. */
-function contentText(content: unknown): string {
-  if (typeof content === "string") return content
-  if (!Array.isArray(content)) return ""
-  return content
-    .flatMap((block) => (isObject(block) && block.type === "text" && typeof block.text === "string" ? [block.text] : []))
-    .join("\n")
+/** The texts in a message or a tool result: not its thinking, tool calls or tool results. */
+function texts(content: unknown): string[] {
+  if (typeof content === "string") return [content]
+  if (!Array.isArray(content)) return []
+  return content.flatMap((block) => (isObject(block) && block.type === "text" && typeof block.text === "string" ? [block.text] : []))
 }

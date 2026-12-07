@@ -66,7 +66,7 @@ describe("an automatic Snapshot", () => {
     await hookFor(box, session, "pre-compact")
     await hookFor(box, session, "session-end")
 
-    expect(readdirSync(storeOf(box, dir))).toEqual(["repo.json"])
+    expect(readdirSync(storeOf(box, dir))).toEqual(["pending", "repo.json"])
   })
 })
 
