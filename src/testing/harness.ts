@@ -50,22 +50,37 @@ export function sandbox() {
   return { home, run, write, read, repo, git }
 }
 
+/** Runs git in `dir` as a test user, and returns its trimmed output. */
+function git(dir: string, ...args: string[]): string {
+  return execFileSync("git", ["-c", "user.name=Test", "-c", "user.email=test@example.com", ...args], {
+    cwd: dir,
+    encoding: "utf8",
+    stdio: ["ignore", "pipe", "ignore"],
+  }).trim()
+}
+
 export type Sandbox = ReturnType<typeof sandbox>
 
-/** Runs the hook Claude Code runs when a turn ends (Stop) or the Session ends, and checks it stayed silent. */
+/** What Claude Code adds to the payload of each hook event that a Session's Transcript comes with. */
+const HOOK_PAYLOADS = {
+  stop: { hook_event_name: "Stop", stop_hook_active: false },
+  "pre-compact": { hook_event_name: "PreCompact", trigger: "auto", custom_instructions: null },
+  "session-end": { hook_event_name: "SessionEnd", reason: "other" },
+}
+
+/**
+ * Runs the hook Claude Code runs when a turn ends (Stop), before compaction or
+ * when the Session ends, at the time `now` when given, and checks it stayed silent.
+ */
 export async function hookFor(
   { home, run }: Sandbox,
   session: { id: string; path: string; cwd: string },
-  event: "stop" | "session-end" = "stop"
+  event: keyof typeof HOOK_PAYLOADS = "stop",
+  now?: string
 ) {
-  const payload = {
-    session_id: session.id,
-    transcript_path: session.path,
-    cwd: session.cwd,
-    permission_mode: "default",
-    ...(event === "stop" ? { hook_event_name: "Stop", stop_hook_active: false } : { hook_event_name: "SessionEnd", reason: "other" }),
-  }
-  expect(await run(["hook", event], { stdin: JSON.stringify(payload) })).toEqual({ output: "", code: 0 })
+  const payload = { session_id: session.id, transcript_path: session.path, cwd: session.cwd, permission_mode: "default", ...HOOK_PAYLOADS[event] }
+  const env: Record<string, string> = now ? { ROCKY_NOW: now } : {}
+  expect(await run(["hook", event], { stdin: JSON.stringify(payload), env })).toEqual({ output: "", code: 0 })
   const log = join(home, ".local/share/rocky/rocky.log")
   expect(existsSync(log) && readFileSync(log, "utf8")).toBe(false)
 }
@@ -78,15 +93,6 @@ export function storeOf({ home, git }: Sandbox, dir: string): string {
 /** A stored file, decompressed. */
 export function unzipped(file: string): string {
   return gunzipSync(readFileSync(file)).toString("utf8")
-}
-
-/** Runs git in `dir` as a test user, and returns its trimmed output. */
-function git(dir: string, ...args: string[]): string {
-  return execFileSync("git", ["-c", "user.name=Test", "-c", "user.email=test@example.com", ...args], {
-    cwd: dir,
-    encoding: "utf8",
-    stdio: ["ignore", "pipe", "ignore"],
-  }).trim()
 }
 
 /** The commands registered for each Claude Code hook event in a settings file. */

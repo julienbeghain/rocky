@@ -13,12 +13,14 @@ import { voice } from "./voice.ts"
 /**
  * Reads the hook payload from `stdin`, and returns what the hook prints: at
  * SessionStart in a Repo with no answer, context that asks the watch question.
- * At a turn end (Stop) and at SessionEnd, the Recorder stores the Session.
+ * At a turn end (Stop), before compaction (PreCompact) and at SessionEnd, the
+ * Recorder stores the Session; `now` dates the Snapshot it may take.
  */
 export async function hook(
   event: string | undefined,
   stdin: AsyncIterable<string | Uint8Array>,
-  home: string | undefined
+  home: string | undefined,
+  now: string
 ): Promise<string> {
   try {
     if (!isRockyHookEvent(event)) return fail(home, voice.hookUnknownEvent(event))
@@ -31,10 +33,9 @@ export async function hook(
     }
     if (!isObject(payload)) return fail(home, voice.hookNotObject(event))
     if (event === "session-start") return watchQuestion(payloadCwd(payload), home)
-    if (event !== "stop" && event !== "session-end") return ""
     const session = sessionEvent(event, payload)
     if (!session) return fail(home, voice.hookNoSession(event))
-    if (home) handle(session, home)
+    if (home) handle(session, home, now)
     return ""
   } catch (error) {
     return fail(home, voice.hookFailed(event, error))

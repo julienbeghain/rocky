@@ -216,13 +216,13 @@ describe("the store", () => {
     const session = transcript(box.home, dir)
     session.prompt("Make it say goodbye.")
     session.agent("a1").edit(join(dir, "README.md"), "hello", "goodbye")
-    await hookFor(box, session)
+    await hookFor(box, session, "session-end")
 
     const modes = readdirSync(join(box.home, ".local/share/rocky"), { recursive: true, encoding: "utf8" }).map((path) => {
       const stat = statSync(join(box.home, ".local/share/rocky", path))
       return [path, (stat.mode & 0o777).toString(8), stat.isDirectory() ? "700" : "600"]
     })
-    expect(modes.map(([path]) => path)).toEqual(expect.arrayContaining(["blip-a", expect.stringMatching(/index\.sqlite$/)]))
+    expect(modes.map(([path]) => path)).toEqual(expect.arrayContaining(["blip-a", expect.stringMatching(/index\.sqlite$/), expect.stringMatching(/snapshots\/\w+\.json$/)]))
     for (const [path, mode, owner] of modes) expect([path, mode]).toEqual([path, owner])
   })
 })

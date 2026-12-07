@@ -1,13 +1,14 @@
 import { realpathSync } from "node:fs"
 import { resolve } from "node:path"
 import { text as readText } from "node:stream/consumers"
+import { parseArgs } from "node:util"
 
-import { addHooks, missingHooks, type SettingsEntry, settingsEntries } from "./claude-code.ts"
+import { addHooks, currentSession, missingHooks, type SettingsEntry, settingsEntries } from "./claude-code.ts"
 import { hook } from "./hook.ts"
 import { KINDS } from "./marks.ts"
-import { markByHand, rescan } from "./recorder.ts"
+import { handle, markByHand, rescan } from "./recorder.ts"
 import { findRepo, type Repo } from "./repo.ts"
-import { type Answer, reindex, setAnswer } from "./store.ts"
+import { type Answer, reindex, setAnswer, storedSnapshots } from "./store.ts"
 import { voice } from "./voice.ts"
 
 type Io = {
@@ -23,7 +24,7 @@ export async function main(argv: string[], io: Io): Promise<Result> {
   const [command, arg] = argv
   switch (command) {
     case "hook":
-      return { output: await hook(arg, io.stdin, io.env.HOME), code: 0 }
+      return { output: await hook(arg, io.stdin, io.env.HOME, now(io.env)), code: 0 }
     case "install":
       return install(io.env)
     case "doctor":
@@ -31,6 +32,11 @@ export async function main(argv: string[], io: Io): Promise<Result> {
     case "watch":
     case "ignore":
       return answerQuestion(command, arg, io)
+    case "snapshot":
+      return snapshot(argv.slice(1), io)
+    case "log":
+    case "petrova":
+      return log(arg, io)
     case "reindex":
       return rebuildIndex(arg, io)
     case "mark":
@@ -40,6 +46,11 @@ export async function main(argv: string[], io: Io): Promise<Result> {
     default:
       return { output: voice.usage(command), code: 1 }
   }
+}
+
+/** The time, as an ISO string. Tests set it through `ROCKY_NOW`. */
+function now(env: Io["env"]): string {
+  return env.ROCKY_NOW ?? new Date().toISOString()
 }
 
 /** Adds rocky's hooks to every user-level Claude Code settings file in use. */
@@ -75,6 +86,29 @@ function answerQuestion(answer: Answer, folder: string | undefined, io: Io): Res
   if ("code" in found) return found
   setAnswer(found.home, found.repo, answer)
   return { output: answer === "watch" ? voice.watching(found.repo.name) : voice.ignoring(found.repo.name), code: 0 }
+}
+
+/** Takes a Snapshot of the current Session, with the agent's Note, in the Repo that holds `--repo` (the cwd by default). */
+function snapshot(args: string[], io: Io): Result {
+  // Not strict: a strict parse refuses a Note that starts with a dash, such as a Markdown list.
+  const { values, positionals } = parseArgs({ args, strict: false, options: { repo: { type: "string" }, note: { type: "string" } } })
+  const { repo, note, ...unknown } = values
+  const wrong = positionals.length > 0 || Object.keys(unknown).length > 0 || typeof repo === "boolean"
+  if (wrong || typeof note !== "string" || note.trim() === "") return { output: voice.snapshotUsage(), code: 1 }
+  const found = repoArgument("snapshot", repo, io)
+  if ("code" in found) return found
+  const session = currentSession(found.home, io.env)
+  if (!session) return { output: voice.noSession(), code: 1 }
+  const [taken] = handle({ kind: "by-hand", ...session, repo: found.repo, note }, found.home, now(io.env))
+  return { output: voice.snapshotTaken(taken!.id, found.repo.name), code: 0 }
+}
+
+/** Lists the Snapshots of the Repo that holds `folder` (the cwd by default), in time order, with their Notes. */
+function log(folder: string | undefined, io: Io): Result {
+  const found = repoArgument("log", folder, io)
+  if ("code" in found) return found
+  const snapshots = storedSnapshots(found.home, found.repo)
+  return { output: snapshots.length > 0 ? snapshots.map(voice.snapshotEntry).join("\n") : voice.noSnapshots(found.repo.name), code: 0 }
 }
 
 /** Rebuilds the index of the Repo that holds `folder` (the cwd by default) from its store files. */
