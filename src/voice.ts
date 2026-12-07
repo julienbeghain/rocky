@@ -2,9 +2,12 @@
 // tuned in one place. Command names stay plain; only the text around them jokes.
 
 import type { Anchor } from "./repo.ts"
-import type { Snapshot } from "./store.ts"
+import type { ListedSession, Snapshot } from "./store.ts"
 
 const BAD = "Bad bad bad."
+
+/** What a Note holds, in a usage line. */
+const NOTE = "<what was decided, rejected, left open and verified>"
 
 /** A path quoted for a POSIX shell, so an agent can paste it into a command. */
 const quoted = (path: string) => `'${path.replaceAll("'", `'\\''`)}'`
@@ -21,21 +24,35 @@ function place({ head, branch, mergeBase }: Anchor): string {
   return `${branch ?? "detached"} at ${head.slice(0, 10)}, ${mergeBase ? `merge-base ${mergeBase.slice(0, 10)}` : "no merge-base"}`
 }
 
+/** A prompt on one line, cut at 100 characters. */
+function oneLine(prompt: string): string {
+  const line = prompt.trim().replaceAll(/\s+/g, " ")
+  return line.length > 100 ? `${line.slice(0, 99)}…` : line
+}
+
+/** A file rocky installed to, with the symlinks that lead to it. */
+type Place = { file: string; links: string[] }
+
+const listed = (places: Place[]) =>
+  places.map(({ file, links }) => (links.length > 0 ? `${file} (also through ${links.join(", ")})` : file)).join(", ")
+
 export const voice = {
   usage: (command: string | undefined) =>
     `${command === undefined ? "Command, question?" : `Unknown command ${command}, question?`} ` +
     "Commands: rocky install, rocky doctor, rocky watch [<repo folder>], rocky ignore [<repo folder>], " +
     'rocky snapshot [--repo <repo folder>] --note "<note>", rocky log [<repo folder>], ' +
+    'rocky record [<repo folder>] --note "<note>", rocky pending [<repo folder>] [--record <session id>], ' +
     "rocky reindex [<repo folder>], rocky forget <session> [<repo folder>] [--yes], rocky hook <event>.",
 
   hooksAdded: (file: string) => `Hooks added to ${file}.`,
   hooksAlreadyThere: (file: string) => `Hooks already in ${file}. Nothing to change.`,
   handledThroughTarget: (link: string, file: string) => `${link} links to ${file}: handled there.`,
 
-  wholeInstall: (files: { file: string; links: string[] }[]) =>
-    `Fist my bump. rocky's hooks are in ${files
-      .map(({ file, links }) => (links.length > 0 ? `${file} (also through ${links.join(", ")})` : file))
-      .join(", ")}.`,
+  commandWritten: (file: string) => `Command /rocky record written to ${file}.`,
+  commandAlreadyThere: (file: string) => `Command /rocky record already in ${file}. Nothing to change.`,
+
+  wholeInstall: (settings: Place[], commands: Place[]) =>
+    `Fist my bump. rocky's hooks are in ${listed(settings)}. The /rocky record command is in ${listed(commands)}.`,
 
   noConfigFolder: () => `${BAD} No Claude Code config folder found. Fix: start Claude Code once, then run rocky install.`,
   missingHook: (file: string, event: string) => `${BAD} ${file} lacks the ${event} hook. Fix: run rocky install.`,
@@ -44,6 +61,10 @@ export const voice = {
   brokenLink: (link: string, target: string) =>
     `${BAD} ${link} links to ${target}, which does not exist. ` +
     `Fix: point it at a settings file that exists (ln -sf <file> ${link}), or remove it; then run rocky install.`,
+
+  missingCommand: (file: string) => `${BAD} ${file} does not hold this version's /rocky record command. Fix: run rocky install.`,
+  brokenSkillLink: (link: string, target: string) =>
+    `${BAD} ${link} links to ${target}, which does not exist. Fix: point it at one that exists, or remove it; then run rocky install.`,
 
   watchQuestion: (name: string, folder: string) =>
     `rocky has no answer yet on whether to watch the repo ${name} (${folder}). ` +
@@ -56,14 +77,30 @@ export const voice = {
   ignoring: (name: string) => `Understand. No watch, and no question again. (${name})`,
   notARepo: (command: string, path: string) =>
     `${BAD} ${path} is not in a git repo. Fix: run rocky ${command} inside the repo, or name a folder in it.`,
-  snapshotUsage: () =>
-    'Note, question? Run: rocky snapshot [--repo <repo folder>] --note "<what was decided, rejected, left open and verified>".',
-  noSession: () =>
-    `${BAD} No session to take a Snapshot of. Fix: have the agent run rocky snapshot inside a Claude Code session.`,
-  snapshotTaken: (id: string, name: string) => `Fist my bump. Snapshot ${id} taken in ${name}.`,
+  snapshot: {
+    usage: () => `Note, question? Run: rocky snapshot [--repo <repo folder>] --note "${NOTE}".`,
+    noSession: () => `${BAD} No session to take a Snapshot of. Fix: have the agent run rocky snapshot inside a Claude Code session.`,
+    taken: (id: string, name: string) => `Fist my bump. Snapshot ${id} taken in ${name}.`,
+  },
+  record: {
+    usage: () => `Note, question? Run: rocky record [<repo folder>] --note "${NOTE}".`,
+    noSession: () =>
+      `${BAD} No session to record. Fix: type /rocky record <repo> in a Claude Code session, or run rocky pending to record an earlier one.`,
+    taken: (id: string, name: string) =>
+      `Fist my bump. This session is recorded in ${name}, with Snapshot ${id}. Later turns are added until it ends.`,
+  },
   snapshotEntry: ({ id, at, kind, anchor, note, session }: Snapshot & { session: string }) =>
     [`${at}  ${id}  ${SNAPSHOT_KINDS[kind]}  ${place(anchor)}  session ${session}`, ...(note?.split("\n") ?? []).map((line) => `    ${line}`)].join("\n"),
   noSnapshots: (name: string) => `No Snapshots of ${name} yet. The Petrova line is dark.`,
+  pendingUsage: () => "Which session, question? Run: rocky pending [<repo folder>] [--record <session id>].",
+  pendingEntry: ({ id, folder, started, prompt, gone }: ListedSession) =>
+    `${started}  ${id}  ${folder}  ${oneLine(prompt)}${gone ? "  (transcript gone: no longer recordable)" : ""}`,
+  howToRecord: (folder: string) => `Record one, question? Run: rocky pending ${quoted(folder)} --record <session id>`,
+  nothingPending: (name: string, days: number) => `No unrecorded session of ${name} in the last ${days} days.`,
+  notPending: (id: string, name: string, folder: string) =>
+    `${BAD} ${id} is not an unrecorded session of ${name}. Fix: run rocky pending ${quoted(folder)} to see them.`,
+  transcriptGone: (id: string, transcript: string) => `${BAD} Session ${id} is no longer recordable: its transcript ${transcript} is gone.`,
+  sessionRecorded: (id: string, name: string) => `Amaze! Session ${id} recorded in ${name}.`,
   reindexed: (name: string, sessions: number) =>
     `Amaze! Index rebuilt for ${name}: ${sessions} ${sessions === 1 ? "session" : "sessions"}.`,
   forgetWhich: () => "Forget which session, question? Run: rocky forget <session> [<repo folder>] [--yes].",

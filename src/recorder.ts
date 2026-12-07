@@ -3,40 +3,52 @@
 import { randomBytes } from "node:crypto"
 import { dirname } from "node:path"
 
-import { readSession, type SessionEvent, type TranscriptFile, transcriptFiles } from "./claude-code.ts"
+import { openingOf, readSession, type Session, type SessionEvent, type TranscriptFile, transcriptFiles } from "./claude-code.ts"
 import { anchorOf, findRepos, type Repo } from "./repo.ts"
-import { answerFor, isRequested, requestedFolders, type Snapshot, storeSession } from "./store.ts"
+import { answerFor, isRequested, listUnrecorded, requestedFolders, type Snapshot, storeSession } from "./store.ts"
 
-/** An agent's request for a Snapshot of its Session in `repo`, with its Note. It is also a request to record the Session there. */
-type SnapshotRequest = Omit<SessionEvent, "kind"> & { kind: "by-hand"; repo: Repo; note: string }
+/**
+ * A request to record a Session in `repo`, whatever it edits: an agent's Snapshot
+ * of its own Session (`by-hand`), with its Note, or an unrecorded Session the owner
+ * `picked`. A picked one gets no Snapshot: where `repo` stands now is not its place.
+ */
+type RecordRequest = Omit<SessionEvent, "kind"> & { repo: Repo } & ({ kind: "by-hand"; note: string } | { kind: "picked" })
 
 /**
  * Stores the Session in full, its Subagent runs included, in each Repo it
- * belongs to. Every event but a turn end also adds a Snapshot, taken at `now`, to
- * each Repo's copy. Returns the Snapshots taken.
+ * belongs to. Every event but a turn end and a pick also adds a Snapshot, taken at
+ * `now`, to each Repo's copy. Returns the Snapshots taken. Any other Repo the Session
+ * started in or edited lists it as unrecorded, so that the owner can still pick it.
  */
-export function handle(event: SessionEvent | SnapshotRequest, home: string, now: string): Snapshot[] {
-  const { kind, session: id, transcript } = event
+export function handle(event: SessionEvent | RecordRequest, home: string, now: string): Snapshot[] {
   const files = transcriptFiles(event)
-  const request = event.kind === "by-hand" ? event : null
-  const repos = request ? [request.repo] : reposOf(id, files, home)
+  if ("repo" in event) return record(event, [event.repo], files, home, now)
+  const session = readSession(files)
+  const { session: id, transcript } = event
+  // A Repo is seen from the clone or worktree edited last, else from the one a request named.
+  const repos = findRepos([...editedFolders(session), ...requestedFolders(home, id)])
+  const belongs = (repo: Repo) => answerFor(home, repo) === "watch" || isRequested(home, repo, id)
+  const snapshots = record(event, repos.filter(belongs), files, home, now)
+  const opening = openingOf(session)
+  if (opening) for (const repo of [...repos, ...findRepos([opening.folder])]) listUnrecorded(home, repo, { id, ...opening, transcript })
+  return snapshots
+}
+
+/** Stores the Session in each of `repos`, with the Snapshot the event calls for. */
+function record(event: SessionEvent | RecordRequest, repos: Repo[], files: TranscriptFile[], home: string, now: string): Snapshot[] {
+  const { kind, session: id, transcript } = event
+  const requested = "repo" in event ? event.repo.folder : undefined
+  const note = kind === "by-hand" ? { note: event.note } : {}
   return repos.flatMap((repo) => {
-    const note = request ? { note: request.note } : {}
-    const snapshot = kind === "turn-end" ? null : { id: randomBytes(6).toString("hex"), at: now, kind, anchor: anchorOf(repo.folder), ...note }
-    storeSession(home, repo, { id, transcript, requested: request?.repo.folder }, files, snapshot)
+    const silent = kind === "turn-end" || kind === "picked"
+    const snapshot = silent ? null : { id: randomBytes(6).toString("hex"), at: now, kind, anchor: anchorOf(repo.folder), ...note }
+    storeSession(home, repo, { id, transcript, requested }, files, snapshot)
     return snapshot ?? []
   })
 }
 
-/**
- * The Repos a Session belongs to: each Watched repo it edited a file in, and each
- * Repo a request named. A Repo it only read is not one. A Repo is seen from the
- * clone or worktree the Session edited last, else from the one the request named.
- */
-function reposOf(session: string, files: TranscriptFile[], home: string): Repo[] {
-  const calls = readSession(files).turns.flatMap((turn) => turn.calls)
-  const edited = calls.sort((a, b) => (b.at ?? "").localeCompare(a.at ?? "")).flatMap((call) => (call.file ? dirname(call.file) : []))
-  return findRepos([...edited, ...requestedFolders(home, session)]).filter(
-    (repo) => answerFor(home, repo) === "watch" || isRequested(home, repo, session)
-  )
+/** The folders a Session edited a file in, the last edit first. A folder it only read is not one. */
+function editedFolders(session: Session): string[] {
+  const calls = session.turns.flatMap((turn) => turn.calls)
+  return calls.sort((a, b) => (b.at ?? "").localeCompare(a.at ?? "")).flatMap((call) => (call.file ? dirname(call.file) : []))
 }

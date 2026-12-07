@@ -20,6 +20,10 @@ _Avoid_: Enabled repo, tracked repo
 One conversation with a coding agent, from its start to its end, including its **Subagent runs**.
 _Avoid_: Conversation, trace, chat
 
+**Unrecorded session**:
+A **Session** that started in a **Repo** or edited it, and that rocky did not record there. rocky keeps only how it opened, so that the owner can still pick it.
+_Avoid_: Missed session, skipped session
+
 **Subagent run**:
 A conversation that a **Session** starts to do part of its work. It belongs to that **Session**.
 _Avoid_: Child session, sub-session

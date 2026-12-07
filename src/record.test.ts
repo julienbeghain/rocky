@@ -398,7 +398,12 @@ describe("rocky forget", () => {
 })
 
 describe("rocky doctor, on the stores", () => {
-  const WHOLE = { output: "Fist my bump. rocky's hooks are in ~/.claude/settings.json.", code: 0 }
+  const WHOLE = {
+    output:
+      "Fist my bump. rocky's hooks are in ~/.claude/settings.json. " +
+      "The /rocky record command is in ~/.claude/skills/rocky/SKILL.md.",
+    code: 0,
+  }
 
   /** A whole install with two Watched repos: `app`, whose store holds two Sessions, and `empty`, whose store holds none. */
   async function recorded() {
