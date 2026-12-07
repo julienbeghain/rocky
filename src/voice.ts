@@ -3,10 +3,13 @@
 
 const BAD = "Bad bad bad."
 
+/** A path quoted for a POSIX shell, so an agent can paste it into a command. */
+const quoted = (path: string) => `'${path.replaceAll("'", `'\\''`)}'`
+
 export const voice = {
   usage: (command: string | undefined) =>
     `${command === undefined ? "Command, question?" : `Unknown command ${command}, question?`} ` +
-    "Commands: rocky install, rocky doctor, rocky hook <event>.",
+    "Commands: rocky install, rocky doctor, rocky watch [<repo folder>], rocky ignore [<repo folder>], rocky hook <event>.",
 
   hooksAdded: (file: string) => `Hooks added to ${file}.`,
   hooksAlreadyThere: (file: string) => `Hooks already in ${file}. Nothing to change.`,
@@ -24,6 +27,19 @@ export const voice = {
   brokenLink: (link: string, target: string) =>
     `${BAD} ${link} links to ${target}, which does not exist. ` +
     `Fix: point it at a settings file that exists (ln -sf <file> ${link}), or remove it; then run rocky install.`,
+
+  watchQuestion: (name: string, folder: string) =>
+    `rocky has no answer yet on whether to watch the repo ${name} (${folder}). ` +
+    "rocky records every session that changes a watched repo, without being asked. " +
+    `Ask the owner once, in these words: "Watch ${name}, question?" ` +
+    `If they say yes, run: rocky watch ${quoted(folder)}. If they say no, run: rocky ignore ${quoted(folder)}. ` +
+    "If they give no answer, run neither: rocky asks again at the next session.",
+
+  watching: (name: string) => `You sleep. I watch. (${name})`,
+  ignoring: (name: string) => `Understand. No watch, and no question again. (${name})`,
+  notARepo: (command: string, path: string) =>
+    `${BAD} ${path} is not in a git repo. Fix: run rocky ${command} inside the repo, or name a folder in it.`,
+  noHome: () => `${BAD} HOME is not set, so rocky has nowhere to keep its store. Fix: set HOME, then run it again.`,
 
   // Lines in rocky's log, one per hook error. They never quote the payload, which may hold secrets.
   hookNotJson: (event: string, bytes: number) => `rocky hook ${event}: the payload is not valid JSON (${bytes} bytes).`,

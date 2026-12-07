@@ -4,34 +4,48 @@ import { appendFileSync, mkdirSync } from "node:fs"
 import { join } from "node:path"
 import { text } from "node:stream/consumers"
 
-import { isRockyHookEvent } from "./claude-code.ts"
+import { isObject, isRockyHookEvent, payloadCwd, sessionStartContext } from "./claude-code.ts"
+import { findRepo } from "./repo.ts"
+import { answerFor } from "./store.ts"
 import { voice } from "./voice.ts"
 
-/** Reads the hook payload from `stdin`; does nothing with it yet. */
+/**
+ * Reads the hook payload from `stdin`, and returns what the hook prints: at
+ * SessionStart in a Repo with no answer, context that asks the watch question.
+ */
 export async function hook(
   event: string | undefined,
   stdin: AsyncIterable<string | Uint8Array>,
   home: string | undefined
-): Promise<void> {
+): Promise<string> {
   try {
-    const problem = await check(event, stdin)
-    if (problem) log(home, problem)
+    if (!isRockyHookEvent(event)) return fail(home, voice.hookUnknownEvent(event))
+    const input = await text(stdin)
+    let payload: unknown
+    try {
+      payload = JSON.parse(input)
+    } catch {
+      return fail(home, voice.hookNotJson(event, Buffer.byteLength(input)))
+    }
+    if (!isObject(payload)) return fail(home, voice.hookNotObject(event))
+    return event === "session-start" ? watchQuestion(payloadCwd(payload), home) : ""
   } catch (error) {
-    log(home, voice.hookFailed(event, error))
+    return fail(home, voice.hookFailed(event, error))
   }
 }
 
-async function check(event: string | undefined, stdin: AsyncIterable<string | Uint8Array>): Promise<string | null> {
-  if (!isRockyHookEvent(event)) return voice.hookUnknownEvent(event)
-  const input = await text(stdin)
-  let payload: unknown
-  try {
-    payload = JSON.parse(input)
-  } catch {
-    return voice.hookNotJson(event, Buffer.byteLength(input))
-  }
-  if (typeof payload !== "object" || payload === null || Array.isArray(payload)) return voice.hookNotObject(event)
-  return null
+/** The watch question as SessionStart context, when the session's Repo has no answer yet. */
+function watchQuestion(cwd: string | null, home: string | undefined): string {
+  if (!cwd || !home) return ""
+  const repo = findRepo(cwd)
+  if (!repo || answerFor(home, repo) !== null) return ""
+  return sessionStartContext(voice.watchQuestion(repo.name, repo.folder))
+}
+
+/** Logs a hook error, and returns the empty output the hook then prints. */
+function fail(home: string | undefined, line: string): string {
+  log(home, line)
+  return ""
 }
 
 /**

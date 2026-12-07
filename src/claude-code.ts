@@ -1,5 +1,5 @@
 // All knowledge of Claude Code's formats: where its user-level config folders
-// are, and how hooks sit in their settings.json.
+// are, how hooks sit in their settings.json, and what a hook reads and prints.
 import { lstatSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, statSync, writeFileSync } from "node:fs"
 import { dirname, join, resolve } from "node:path"
 
@@ -16,6 +16,16 @@ type HookEvent = keyof typeof ROCKY_HOOKS
 /** True when `event` is one `rocky hook` handles. */
 export function isRockyHookEvent(event: string | undefined): event is string {
   return Object.values<string | undefined>(ROCKY_HOOKS).includes(event)
+}
+
+/** The folder a hook payload says its Session runs in, or null when it names none. */
+export function payloadCwd(payload: Record<string, unknown>): string | null {
+  return typeof payload.cwd === "string" ? payload.cwd : null
+}
+
+/** What a SessionStart hook prints to add `context` to the agent's context. */
+export function sessionStartContext(context: string): string {
+  return JSON.stringify({ hookSpecificOutput: { hookEventName: "SessionStart", additionalContext: context } })
 }
 
 const hookCommand = (event: HookEvent) => `rocky hook ${ROCKY_HOOKS[event]}`
@@ -104,7 +114,7 @@ function readSettings(file: string): Settings | null {
   return readable ? (settings as Settings) : null
 }
 
-function isObject(value: unknown): value is Record<string, unknown> {
+export function isObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value)
 }
 

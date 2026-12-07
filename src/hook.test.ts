@@ -9,7 +9,7 @@ const LOG = ".local/share/rocky/rocky.log"
 const PAYLOAD = JSON.stringify({ session_id: "abc", hook_event_name: "Stop", cwd: "/tmp" })
 
 describe("rocky hook <event>", () => {
-  it.each(["session-start", "stop", "pre-compact", "session-end"])("does nothing yet on a %s payload, and logs nothing", async (event) => {
+  it.each(["session-start", "stop", "pre-compact", "session-end"])("prints nothing on a %s payload from outside any git repo, and logs nothing", async (event) => {
     const { home, run } = sandbox()
 
     const result = await run(["hook", event], { stdin: PAYLOAD })
