@@ -21,7 +21,7 @@ import { DatabaseSync } from "node:sqlite"
 import { gunzipSync, gzipSync } from "node:zlib"
 
 import { readSession, type TranscriptFile } from "./claude-code.ts"
-import { type Detector, findMarks, type HandMark, type Mark } from "./marks.ts"
+import { type Detector, findFileMarks, findMarks, type HandMark, type Mark } from "./marks.ts"
 import type { Anchor, Repo } from "./repo.ts"
 
 /** The owner's answer to the watch question. */
@@ -111,12 +111,16 @@ export function storeSession(
 export function storedSnapshots(home: string, repo: Repo): (Snapshot & { session: string })[] {
   const store = storeOf(home, repo)
   const snapshots = storedSessions(store).flatMap((session) => {
-    const folder = join(store, "sessions", session, "snapshots")
-    if (!existsSync(folder)) return []
-    const files = readdirSync(folder).filter((name) => name.endsWith(".json"))
-    return files.map((name) => ({ ...readJson<Snapshot>(join(folder, name))!, session }))
+    const folder = join(store, "sessions", session)
+    return snapshotFiles(folder).map((name) => ({ ...readJson<Snapshot>(join(folder, name))!, session }))
   })
   return snapshots.sort((a, b) => a.at.localeCompare(b.at))
+}
+
+/** The names of a stored Session's Snapshot files in its folder. */
+function snapshotFiles(folder: string): string[] {
+  if (!existsSync(join(folder, "snapshots"))) return []
+  return readdirSync(join(folder, "snapshots")).flatMap((name) => (name.endsWith(".json") ? `snapshots/${name}` : []))
 }
 
 /** The owner's client rules: the client names in `clients.txt`, one a line. Empty lines and `#` comments do not count. */
@@ -146,12 +150,15 @@ export function addHandMark(home: string, repo: Repo, { kind, text }: HandMark):
 
 const handMarksFile = (store: string) => join(store, "hand-marks.json")
 
-/** A Session's Sensitive marks, for each stored Transcript file. `scanned` counts the lines a turn end need not scan again. */
-type MarksFile = Record<string, { scanned: number; marks: Mark[] }>
+/**
+ * A Session's Sensitive marks, for each stored Transcript file and each Snapshot
+ * with a mark. `scanned` counts the Transcript lines a turn end need not scan again.
+ */
+type MarksFile = Record<string, { scanned?: number; marks: Mark[] }>
 
 /**
- * Adds to a stored Session the Sensitive marks that `detect` gives the lines not
- * scanned yet, or every line when `again`, and removes none. Returns how many
+ * Adds to a stored Session the Sensitive marks that `detect` gives its Snapshots and
+ * the lines not scanned yet, or every line when `again`, and removes none. Returns how many
  * places it found, and how many of them had no such mark yet. The scan runs
  * outside the write lock, so that a long one keeps no other Session from being
  * stored; stored lines never change, so its marks stay right.
@@ -161,24 +168,27 @@ export function addMarks(home: string, repo: Repo, id: string, detect: Detector,
   const folder = join(store, "sessions", id)
   const file = join(folder, "marks.json")
   const before = readJson<MarksFile>(file) ?? {}
-  const scans = storedFiles(folder).map(({ name, lines }) => {
+  const transcripts = storedFiles(folder).map(({ name, lines }) => {
     const texts = lines.toString("utf8").split("\n").slice(0, -1)
-    return { name, scanned: texts.length, marks: findMarks(detect, texts, again ? 0 : (before[name]?.scanned ?? 0)) }
+    const scanned = before[name]?.scanned ?? 0
+    // A scan of every line may run one detector only, so it leaves the count.
+    return { name, scanned: again ? scanned : texts.length, marks: findMarks(detect, texts, again ? 0 : scanned) }
   })
+  const snapshots = snapshotFiles(folder).map((name) => ({ name, marks: findFileMarks(detect, readFileSync(join(folder, name), "utf8")) }))
+  const scans: ({ name: string } & MarksFile[string])[] = [...transcripts, ...snapshots.filter(({ marks }) => marks.length > 0)]
   let added = 0
   withIndex(store, () => {
     // Never bring back the folder of a Session deleted during the scan.
     if (!existsSync(join(folder, "session.json"))) return
     const marks = readJson<MarksFile>(file) ?? {}
-    for (const scan of scans) {
-      const known = marks[scan.name] ?? { scanned: 0, marks: [] }
-      const places = new Set(known.marks.map(placeOf))
-      const fresh = scan.marks.filter((mark) => !places.has(placeOf(mark)))
+    for (const { name, scanned, marks: found } of scans) {
+      const known = marks[name]?.marks ?? []
+      const places = new Set(known.map(placeOf))
+      const fresh = found.filter((mark) => !places.has(placeOf(mark)))
       added += fresh.length
-      marks[scan.name] = {
-        // A scan of every line may have run one detector only, so it leaves the count.
-        scanned: again ? known.scanned : Math.max(known.scanned, scan.scanned),
-        marks: [...known.marks, ...fresh].sort((a, b) => a.line - b.line || a.start - b.start),
+      marks[name] = {
+        ...(scanned === undefined ? {} : { scanned: Math.max(marks[name]?.scanned ?? 0, scanned) }),
+        marks: [...known, ...fresh].sort((a, b) => a.line - b.line || a.start - b.start),
       }
     }
     writeJson(file, marks)

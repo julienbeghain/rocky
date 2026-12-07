@@ -11,9 +11,9 @@ export type Kind = (typeof KINDS)[number]
 export type HandMark = { kind: Kind; text: string }
 
 /**
- * A Sensitive mark: bytes `start` to `end` of a Transcript line (counted from 1)
- * hold a secret, personal data or client data. `by` names the pass that found it.
- * The sensitive text itself stays in the Transcript only.
+ * A Sensitive mark: bytes `start` to `end` of a line (counted from 1) of a
+ * Transcript or a Snapshot hold a secret, personal data or client data. `by` names
+ * the pass that found it. The mark does not repeat the sensitive text.
  */
 export type Mark = { line: number; start: number; end: number; kind: Kind; by: string }
 
@@ -24,7 +24,17 @@ export type Detector = (text: Text) => Sensitive[]
 
 /** The Sensitive marks `detect` gives each line of a Transcript file after the first `skip` lines. */
 export function findMarks(detect: Detector, lines: string[], skip: number): Mark[] {
-  return lines.slice(skip).flatMap((line, i) => lineMarks(detect, line).map((mark) => ({ line: skip + i + 1, ...mark })))
+  return lines.slice(skip).flatMap((line, i) => jsonMarks(detect, line).map((mark) => ({ line: skip + i + 1, ...mark })))
+}
+
+/** The Sensitive marks `detect` gives a JSON file written over several lines. JSON keeps each string on one of them. */
+export function findFileMarks(detect: Detector, json: string): Mark[] {
+  const bytes = Buffer.from(json)
+  return jsonMarks(detect, json).map(({ start, end, ...mark }) => {
+    const before = bytes.subarray(0, start)
+    const lineStart = before.lastIndexOf("\n") + 1
+    return { line: before.toString("latin1").split("\n").length, start: start - lineStart, end: end - lineStart, ...mark }
+  })
 }
 
 /** Finds secrets, personal data, the clients the owner's client rules name, and the texts marked by hand. */
@@ -58,8 +68,8 @@ function places(text: string, part: string): Found[] {
   return found
 }
 
-/** One line's marks. Each text is scanned as it reads, then marked where the line writes it. */
-function lineMarks(detect: Detector, line: string): Sensitive[] {
+/** The marks in a line, or in any JSON. Each text is scanned as it reads, then marked where the line writes it. */
+function jsonMarks(detect: Detector, line: string): Sensitive[] {
   const marks = textsIn(line).flatMap((text) => {
     const found = detect(text).sort((a, b) => a.start - b.start)
     if (found.length === 0) return []

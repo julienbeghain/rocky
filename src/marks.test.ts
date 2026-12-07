@@ -17,7 +17,8 @@ type Mark = { line: number; start: number; end: number; kind: string; by: string
 function marked(box: Sandbox, dir: string, session: string, file = "transcript.jsonl.gz"): string[] {
   const folder = join(storeOf(box, dir), "sessions", session)
   const marks: Mark[] = JSON.parse(readFileSync(join(folder, "marks.json"), "utf8"))[file]?.marks ?? []
-  const lines = gunzipSync(readFileSync(join(folder, file))).toString("latin1").split("\n")
+  const bytes = readFileSync(join(folder, file))
+  const lines = (file.endsWith(".gz") ? gunzipSync(bytes) : bytes).toString("latin1").split("\n")
   return marks.map(({ line, start, end, kind }) => {
     const span = Buffer.from(lines[line - 1]!.slice(start, end), "latin1").toString("utf8")
     return `${kind}: ${span}`
@@ -70,6 +71,20 @@ describe("a recorded Session", () => {
     await hookFor(box, session)
 
     expect(marked(box, dir, session.id)).toEqual(["client: tau ceti ltd", "client: tau-ceti-ltd", "client: ADRIAN", "client: Beetle & Sons (UK)"])
+  })
+
+  it("gets marks in the Notes of its Snapshots too, from the detectors and by hand, once each", async () => {
+    const { box, dir, session } = await watched()
+    const note = "Decidé:\ngrace@hailmary.org owns the Blip-A"
+    const { output } = await box.run(["snapshot", "--note", note], { cwd: dir, env: { CLAUDE_CODE_SESSION_ID: session.id } })
+    const file = `snapshots/${/Snapshot (\w+)/.exec(output)![1]}.json`
+    expect(marked(box, dir, session.id, file)).toEqual(["personal: grace@hailmary.org"])
+
+    await hookFor(box, session)
+    await box.run(["mark", "client", "Blip-A", dir])
+    await box.run(["rescan", dir])
+
+    expect(marked(box, dir, session.id, file)).toEqual(["personal: grace@hailmary.org", "client: Blip-A"])
   })
 
   it("is stored even when the scan fails, and the next turn end marks what was missed", async () => {

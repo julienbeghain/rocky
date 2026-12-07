@@ -33,7 +33,7 @@ The complete, unredacted record of a **Session**, as the agent wrote it.
 _Avoid_: Log, history
 
 **Sensitive mark**:
-A note that a span of a **Transcript** holds a secret, personal data or client data. The **Transcript** itself stays whole; the mark decides what is hidden when **Reasoning** is shared.
+A note that a span of a **Transcript** or a **Note** holds a secret, personal data or client data. The text itself stays whole; the mark decides what is hidden when **Reasoning** is shared.
 _Avoid_: Redaction, mask
 
 **Client rule**:

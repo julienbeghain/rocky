@@ -59,7 +59,7 @@ rocky petrova [<repo folder>]   # the same
 
 ## Sensitive marks
 
-When rocky records a session, it scans the new lines and writes a mark for each secret, piece of personal data and client name it sees. The transcript itself never changes; the marks are for hiding text when reasoning is shared, which rocky does not do yet.
+When rocky records a session, it scans the new lines and the Notes of its Snapshots, and writes a mark for each secret, piece of personal data and client name it sees. The text itself never changes; the marks are for hiding text when reasoning is shared, which rocky does not do yet.
 
 - **secret**: API keys, tokens, private keys, passwords, connection strings, and any text that reads as random.
 - **personal**: emails, phone numbers, street addresses and UK National Insurance numbers.
@@ -72,7 +72,7 @@ rocky mark <secret|personal|client> <text> [<repo folder>]   # "Understand. Mark
 pbpaste | rocky mark secret -                                # from stdin: a secret stays out of your shell history
 ```
 
-The mark covers every place that exact text appears in the repo's stored sessions, and in the ones recorded later. It is case-sensitive.
+The mark covers every place that exact text appears in the repo's stored sessions, Notes included, and in the ones recorded later. It is case-sensitive.
 
 ```sh
 rocky rescan [<repo folder>]   # "Amaze! Scanned human-hum again: 4 new marks in 12 sessions."
@@ -99,7 +99,7 @@ The store is part of rocky's interface: you and your agents can open and grep it
       transcript.jsonl.gz            the session's transcript, byte for byte
       subagents/agent-<id>.jsonl.gz  each subagent run's transcript, byte for byte
       snapshots/<snapshot-id>.json   id, at, kind (by-hand, pre-compact or session-end), anchor (head, branch, mergeBase), note
-      marks.json                     the sensitive marks of each of these transcripts
+      marks.json                     the sensitive marks of these transcripts and Snapshots
 ```
 
 Each store is named by the repo's root commit (the oldest, if it has several), so a re-clone, a worktree or a renamed remote finds the same store. `repo.json` holds the display name (the remote URL's last part, or the folder name), the remote URL and your watch answer. A repo with no commits is stored under `folder-<hash>/`, with its folder in `repo.json`; the next time rocky looks at the repo after its first commit, it moves the store to `<root-sha>/`.
@@ -108,7 +108,7 @@ A transcript is stored whole and unredacted, as Claude Code wrote it. Each turn 
 
 In a Snapshot's `anchor`, `head` is null before the first commit, `branch` is null on a detached `HEAD`, and `mergeBase` is null when rocky finds no default branch or no shared commit. Only a Snapshot made by hand has a `note`.
 
-`marks.json` holds, for each stored transcript file, how many lines were scanned as they came in (`scanned`) and its `marks`: `line` (from 1), `start` and `end` (bytes in that line, `end` not included), `kind` (secret, personal or client) and `by` (the detector, or `hand`). It does not repeat the sensitive text. `hand-marks.json` does hold the texts you marked, because rocky looks for them in later sessions.
+`marks.json` holds, for each transcript file, how many lines were scanned as they came in (`scanned`) and its `marks`, and the `marks` of each Snapshot that has one. A mark has `line` (from 1), `start` and `end` (bytes in that line, `end` not included), `kind` (secret, personal or client) and `by` (the detector, or `hand`). It does not repeat the sensitive text. `hand-marks.json` does hold the texts you marked, because rocky looks for them in later sessions.
 
 Every folder in the store is readable only by you (700), and every file too (600).
 
