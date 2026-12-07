@@ -396,6 +396,22 @@ describe("rocky forget", () => {
     expect(indexRows(index)).toEqual(before)
   })
 
+  it.each<[string, (index: string) => void]>([
+    ["is not a database", (index) => writeFileSync(index, "not a database, not at all")],
+    ["has damaged tables", (index) => writeFileSync(index, readFileSync(index).fill(0xff, 4096))],
+  ])("deletes the Session and rebuilds the index when the index %s", async (_case, damage) => {
+    const { box, dir, kept, forgotten, index, before } = await twoSessions()
+    damage(index)
+
+    expect(await box.run(["forget", forgotten.id, dir, "--yes"])).toEqual({
+      output: `Session ${forgotten.id} is gone from app. rocky forgets.`,
+      code: 0,
+    })
+
+    expect(sessionsOf(box, dir)).toEqual([kept.id])
+    expect(indexRows(index)).toEqual(before)
+  })
+
   it("asks which session when none is named", async () => {
     const { run } = sandbox()
 

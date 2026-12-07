@@ -92,13 +92,30 @@ export function hasSession(home: string, repo: Repo, session: string): boolean {
   return storedSessions(storeOf(home, repo)).includes(session)
 }
 
-/** Deletes a Session that a Repo's store holds: its folder, then its rows in the index. */
+/**
+ * Deletes a Session that a Repo's store holds: its folder, then its rows in the
+ * index. An index too damaged for that is rebuilt from the files that are left.
+ */
 export function forget(home: string, repo: Repo, session: string): void {
   const store = storeOf(home, repo)
-  withIndex(store, (db) => {
-    rmSync(join(store, "sessions", session), { recursive: true })
-    indexSession(db, store, session)
-  })
+  const folder = join(store, "sessions", session)
+  try {
+    withIndex(store, (db) => {
+      rmSync(folder, { recursive: true })
+      indexSession(db, store, session)
+    })
+  } catch (error) {
+    if (!isDamagedIndex(error)) throw error
+    // The damage may show before or after the folder is deleted.
+    rmSync(folder, { recursive: true, force: true })
+    reindex(home, repo)
+  }
+}
+
+/** True for SQLite's errors on a damaged file: SQLITE_CORRUPT (11) and SQLITE_NOTADB (26), and not a lock held too long. */
+function isDamagedIndex(error: unknown): boolean {
+  // The low byte is the primary code; an extended code, such as SQLITE_CORRUPT_INDEX, adds detail above it.
+  return error instanceof Error && "errcode" in error && [11, 26].includes(Number(error.errcode) & 0xff)
 }
 
 /** A Repo's store as `rocky doctor` finds it: the folders of Sessions with unreadable files, and whether its index has drifted. */
