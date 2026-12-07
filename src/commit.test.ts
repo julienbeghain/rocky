@@ -1,5 +1,6 @@
 import { readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
+import { gunzipSync } from "node:zlib"
 
 import { describe, expect, it } from "vitest"
 
@@ -398,6 +399,29 @@ describe("an amended commit", () => {
     await hookFor(box, second)
     expect(await show(head())).toContain(first.id)
     expect(await show(head())).toContain(second.id)
+  })
+})
+
+describe("a Repo whose index is damaged", () => {
+  it("does not stop the Session from being stored and linked in another", async () => {
+    const { box, dir, session, edit, show, head } = await watched()
+    const other = box.repo("other", { date: "2001-01-01T00:00:00Z" })
+    await box.run(["watch", other])
+    const agent = session()
+    agent.prompt("Say goodbye in both.")
+    edit(agent, join(other, "README.md"), "goodbye\n")
+    edit(agent, join(dir, "README.md"), "goodbye\n")
+    await hookFor(box, agent)
+    writeFileSync(join(storeOf(box, dir), "index.sqlite"), "not a database, not at all")
+
+    agent.bash(`git -C '${other}' commit -am 'Say goodbye'`)
+    const payload = { session_id: agent.id, transcript_path: agent.path, cwd: dir, hook_event_name: "Stop" }
+    expect(await box.run(["hook", "stop"], { stdin: JSON.stringify(payload) })).toEqual({ output: "", code: 0 })
+
+    expect(box.read(".local/share/rocky/rocky.log")).toMatch(/rocky hook stop: Error\.\n$/)
+    const stored = join(storeOf(box, other), "sessions", agent.id, "transcript.jsonl.gz")
+    expect(gunzipSync(readFileSync(stored)).toString("utf8")).toBe(readFileSync(agent.path, "utf8"))
+    expect(await show(head(other), other)).toContain(agent.id)
   })
 })
 

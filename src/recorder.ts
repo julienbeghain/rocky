@@ -49,35 +49,52 @@ export function handle(event: SessionStart | SessionEvent | RecordRequest, home:
   const files = transcriptFiles(event)
   const session = readSession(files)
   const opening = openingOf(session)
-  const changes = changesOf(session.turns.flatMap((turn) => turn.calls), home)
+  const changes = sessionChanges(session.turns.flatMap((turn) => turn.calls), home)
   const seen =
     "repo" in event
       ? [{ repo: findRepos([event.repo.folder, ...foldersOf(changes)])[0]!, recorded: true }]
       : reposSeen(event, opening, changes, home)
-  const copies = seen.map(({ repo, recorded }) => {
-    const since = sessionTimes(home, repo).get(event.session)?.ended ?? session.started ?? now
-    return { repo, current: recorded ? { id: event.session, runs: changes.runs, since } : null }
-  })
-  // Every copy is stored before any commit is linked, so that no repo's history costs another its Transcript.
-  const snapshots = record(event, seen.flatMap(({ repo, recorded }) => (recorded ? repo : [])), files, home, now)
   const folders = [...changes.edited, ...(opening ? [opening.folder] : [])]
-  const unrecorded = seen.filter(({ repo, recorded }) => !recorded && folders.some((folder) => repo.tops.has(folder)))
-  if (opening) for (const { repo } of unrecorded) listUnrecorded(home, repo, { id: event.session, ...opening, transcript: event.transcript })
-  for (const { repo, current } of copies) linkCommits(home, repo, current)
-  return snapshots
+  // Every copy is stored before any commit is linked, so that no repo's history costs another its Transcript.
+  const copies = forEachRepo(seen, ({ repo, recorded }) => {
+    if (recorded) {
+      const since = sessionTimes(home, repo).get(event.session)?.ended ?? session.started ?? now
+      return { repo, current: { id: event.session, runs: changes.runs, since }, snapshot: record(event, repo, files, home, now) }
+    }
+    if (opening && folders.some((folder) => repo.tops.has(folder))) {
+      listUnrecorded(home, repo, { id: event.session, ...opening, transcript: event.transcript })
+    }
+    return { repo, current: null, snapshot: null }
+  })
+  const linked = forEachRepo(copies.done, ({ repo, current }) => linkCommits(home, repo, current))
+  const errors = [...copies.errors, ...linked.errors]
+  if (errors.length > 0) throw errors[0]
+  return copies.done.flatMap(({ snapshot }) => snapshot ?? [])
 }
 
-/** Stores the Session in each of `repos`, with the Snapshot the event calls for. */
-function record(event: SessionEvent | RecordRequest, repos: Repo[], files: TranscriptFile[], home: string, now: string): Snapshot[] {
+/** Does the `work` for each Repo, so that a failure in one, such as a damaged index, does not stop the others. */
+function forEachRepo<Item, Done>(items: Item[], work: (item: Item) => Done): { done: Done[]; errors: unknown[] } {
+  const done: Done[] = []
+  const errors: unknown[] = []
+  for (const item of items) {
+    try {
+      done.push(work(item))
+    } catch (error) {
+      errors.push(error)
+    }
+  }
+  return { done, errors }
+}
+
+/** Stores the Session in a Repo, with the Snapshot the event calls for, and returns it. */
+function record(event: SessionEvent | RecordRequest, repo: Repo, files: TranscriptFile[], home: string, now: string): Snapshot | null {
   const { kind, session: id, transcript } = event
   const requested = "repo" in event ? event.repo.folder : undefined
   const note = kind === "by-hand" ? { note: event.note } : {}
-  return repos.flatMap((repo) => {
-    const silent = kind === "turn-end" || kind === "picked"
-    const snapshot = silent ? null : { id: newId(), at: now, kind, anchor: anchorOf(repo.folder), ...note }
-    storeSession(home, repo, { id, transcript, requested }, files, snapshot)
-    return snapshot ?? []
-  })
+  const silent = kind === "turn-end" || kind === "picked"
+  const snapshot = silent ? null : { id: newId(), at: now, kind, anchor: anchorOf(repo.folder), ...note }
+  storeSession(home, repo, { id, transcript, requested }, files, snapshot)
+  return snapshot
 }
 
 function newId(): string {
@@ -87,7 +104,7 @@ function newId(): string {
 /** What a Session did that can change a Repo, the latest first: the folders it edited files in, and its `git commit` runs. */
 type Changes = { edited: string[]; runs: CommitRun[] }
 
-function changesOf(calls: ToolCall[], home: string): Changes {
+function sessionChanges(calls: ToolCall[], home: string): Changes {
   const latest = calls.sort((a, b) => (b.at ?? "").localeCompare(a.at ?? ""))
   return { edited: latest.flatMap((call) => (call.file ? dirname(call.file) : [])), runs: latest.flatMap((call) => commitRun(call, home) ?? []) }
 }
@@ -157,8 +174,8 @@ function editsIn(home: string, repo: Repo, [first]: Move[]): Edit[] {
 
 /**
  * Links a commit to the Sessions of the commits it rewrites, then to those whose
- * work it holds. Each of these gets a Snapshot at the commit; the others have
- * theirs, at the commit that was rewritten.
+ * work it holds. Each of these gets a Snapshot at the commit, unless it was behind
+ * a rewritten one too: it then has its Snapshot there, as when it amends its own commit.
  */
 function linkSessions(home: string, repo: FoundRepo, commit: SeenCommit, edits: Edit[], current: Current | null): void {
   const { worktree, made } = commit
