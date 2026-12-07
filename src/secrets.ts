@@ -508,7 +508,8 @@ function trimmedEnd(text: string, { start, end }: Span): Span {
  * first key, the most words a real key has.
  */
 function connectionStart(text: string, { start, end }: Span, hasSecret: (candidate: string) => boolean): number | null {
-  const firstKey = text.slice(start, Math.max(text.indexOf("=", start), start))
+  const candidate = text.slice(start, end)
+  const firstKey = candidate.slice(0, Math.max(candidate.indexOf("="), 0))
   const words = [...firstKey.matchAll(/(?<= )[^ ]/g)].slice(-4).map(({ index }) => start + index)
   return [start, ...words].find((from) => hasSecret(text.slice(from, end))) ?? null
 }

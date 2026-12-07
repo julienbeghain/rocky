@@ -151,6 +151,8 @@ describe("a line", () => {
     ["token heads", "eyJ".repeat(330_000)],
     ["quotes", `x${"'".repeat(1_000_000)}x`],
     ["open braces in a connection string", `server=a;user id=b;${"pwd={;".repeat(170_000)}`],
+    ["JDBC heads before a password", `${"jdbc:a ".repeat(140_000)}password=x`],
+    ["log lines with a URI before a password", `${"connect to redis://localhost:6379 then retry\n".repeat(22_000)}password=x`],
     ["emails beside passwords", "a@b.co password=a1b2c3 ".repeat(43_000)],
   ])("of 1 MB of %s is scanned in seconds, not hours", (_case, text) => {
     const start = performance.now()
