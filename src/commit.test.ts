@@ -58,6 +58,8 @@ describe("a commit the agent makes", () => {
     ["with git -C, from elsewhere", "..", "git -C 'app' add . && git -c core.abbrev=12 -C 'app' commit -m 'Say goodbye' | tail -1"],
     ["after cd ~, from elsewhere", "..", "cd ~/app && git add . && git commit -qm 'Say goodbye'"],
     ["after cd to a folder only the shell knows", ".", 'DIR=$PWD; cd "$DIR" && git add . && git commit -m "Say goodbye"'],
+    ["quietly, with git -C and a variable", ".", 'W="$PWD"; git add . && git -C "$W" commit -qm "Say goodbye"'],
+    ["quietly, after cd to a variable", ".", 'W="$PWD"; cd "$W" && git add . && git commit -qm "Say goodbye"'],
     ["in a command that fails after it", ".", "git add . && git commit -m 'Say goodbye' && false"],
     ["to amend the last one", ".", "git add . && git commit --amend -qm 'Say goodbye'"],
   ])("is linked when its Session changed files only through Bash, and committed %s", async (_case, cwd, command) => {
@@ -77,6 +79,37 @@ describe("a commit the agent makes", () => {
     agent.prompt("Have a helper make it say goodbye.")
     agent.agent("a1").bash("echo goodbye > README.md && git commit -qam 'Say goodbye'")
 
+    await hookFor(box, agent)
+
+    expect(await show(head())).toContain(`Session ${agent.id}`)
+  })
+
+  it("links to the Session that made it quietly in another worktree that only a variable names", async () => {
+    const { box, dir, git, session, show, head } = await watched()
+    const side = join(box.home, "side")
+    git(dir, "worktree", "add", "-b", "feat", side)
+    const agent = session()
+    agent.prompt("Make it say goodbye on feat.")
+    agent.bash(`W='${side}'; echo goodbye > "$W/README.md"; git -C "$W" commit -qam 'Say goodbye'`)
+
+    await hookFor(box, agent)
+
+    expect(await show(head(side))).toContain(`Session ${agent.id}`)
+  })
+
+  it("links to the Session when a background Subagent run is still making it at the turn's end", async () => {
+    const { box, session, edit, dir, show, head } = await watched()
+    const agent = session()
+    agent.prompt("Write the notes, and have a helper make the README say goodbye.")
+    edit(agent, join(dir, "NOTES.md"), "notes\n")
+    const helper = agent.agent("a1")
+    const finish = helper.start("echo goodbye > README.md && git add README.md && git commit -qm 'Say goodbye'")
+    agent.say("The helper is at work.")
+    await hookFor(box, agent)
+    expect(await show(head())).toMatch(/^No session behind commit/)
+
+    finish()
+    agent.say("The helper is done.")
     await hookFor(box, agent)
 
     expect(await show(head())).toContain(`Session ${agent.id}`)

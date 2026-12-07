@@ -58,7 +58,7 @@ export function handle(event: SessionStart | SessionEvent | RecordRequest, home:
   // Every copy is stored before any commit is linked, so that no repo's history costs another its Transcript.
   const copies = forEachRepo(seen, ({ repo, recorded }) => {
     if (recorded) {
-      const since = sessionTimes(home, repo).get(event.session)?.ended ?? session.started ?? now
+      const since = judgedSince(changes.runs, sessionTimes(home, repo).get(event.session)?.ended ?? session.started ?? now)
       return { repo, current: { id: event.session, runs: changes.runs, since }, snapshot: record(event, repo, files, home, now) }
     }
     if (opening && folders.some((folder) => repo.tops.has(folder))) {
@@ -137,13 +137,18 @@ function committedIn(worktree: string, repo: FoundRepo, runs: CommitRun[]): bool
   return movesOf(worktree).some((move) => madeCommit(move) && runs.some((run) => ranCommit(run, move, worktree, repo.tops)))
 }
 
-/** The Session an event is about, with its `git commit` runs, and the last time its copy in the store held before the event. */
+/** The Session an event is about, with its `git commit` runs, and the time since when the commits are judged with them. */
 type Current = { id: string; runs: CommitRun[]; since: string }
+
+/** The last time a Session's copy held before an event, or the start of a run that was still going then, as a background Subagent run can be. */
+function judgedSince(runs: CommitRun[], copied: string): string {
+  return [copied, ...runs.flatMap(({ from, to }) => (to >= copied ? from : []))].sort()[0]!
+}
 
 /**
  * Links the commits made in a Repo's worktrees since rocky last looked. Those
  * made after the `current` Session's last copy are judged again: when another
- * Session's event saw them first, the store did not hold this one's edits yet.
+ * event saw them first, the store did not hold this Session's work yet.
  */
 function linkCommits(home: string, repo: FoundRepo, current: Current | null): void {
   const starts = [...sessionTimes(home, repo).values()].map(({ started }) => started)

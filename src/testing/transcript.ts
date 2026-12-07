@@ -78,16 +78,19 @@ function lines(path: string, cwd: string, sessionId: string, isSidechain: boolea
   }
   const call = (name: string, input: Record<string, unknown>, content: string, toolUseResult: Record<string, unknown>) =>
     result(use(name, input), content, toolUseResult)
+  const start = (command: string) => {
+    const id = use("Bash", { command, description: "Run it" })
+    const { status, stdout, stderr } = spawnSync("bash", ["-c", command], { cwd, encoding: "utf8", env: { ...process.env, ...gitEnv(clock) } })
+    const content = [...(status ? [`Exit code ${status}`] : []), stdout.trimEnd(), stderr.trimEnd()].filter(Boolean).join("\n")
+    return () => result(id, content, { stdout, stderr, interrupted: false, isImage: false }, { is_error: status !== 0 })
+  }
   return {
     path,
     call,
     /** Runs a command for real in the Session's folder, as the Bash tool does. */
-    bash: (command: string) => {
-      const id = use("Bash", { command, description: "Run it" })
-      const { status, stdout, stderr } = spawnSync("bash", ["-c", command], { cwd, encoding: "utf8", env: { ...process.env, ...gitEnv(clock) } })
-      const content = [...(status ? [`Exit code ${status}`] : []), stdout.trimEnd(), stderr.trimEnd()].filter(Boolean).join("\n")
-      result(id, content, { stdout, stderr, interrupted: false, isImage: false }, { is_error: status !== 0 })
-    },
+    bash: (command: string) => start(command)(),
+    /** As `bash`, with the result held back until the test calls what this returns. */
+    start,
     prompt: (text: string) => add({ type: "user", message: { role: "user", content: text } }),
     say: (text: string) => add({ type: "assistant", message: { role: "assistant", content: [{ type: "text", text }] } }),
     read: (file: string) =>

@@ -6,10 +6,11 @@ import type { ToolCall } from "./claude-code.ts"
 import type { Commit, Move } from "./watcher.ts"
 
 /**
- * A Bash call that ran `git commit`, and when: the folders it ran it in, as far as
- * the command says, the SHAs git printed, and whether it printed fewer than it should (`quiet`).
+ * A Bash call that ran `git commit`, and when: the folders it ran it in, the SHAs
+ * git printed, and whether it printed fewer than it should (`quiet`). When only the
+ * shell knows one of the folders, the run is `anywhere`, and the call's own folder stands for it.
  */
-export type CommitRun = { from: string; to: string; folders: string[]; shas: string[]; quiet: boolean }
+export type CommitRun = { from: string; to: string; folders: string[]; anywhere: boolean; shas: string[]; quiet: boolean }
 
 // A shell word: quoted, or up to the next space or operator.
 const WORD = String.raw`"[^"]*"|'[^']*'|(?:\\.|[^\s;&|()\\])+`
@@ -28,7 +29,8 @@ export function commitRun({ at, ended, bash }: ToolCall, home: string): CommitRu
   if (folders.length === 0) return null
   // Such as `[main 1a2b3c4] Say goodbye`, or `[main (root-commit) 1a2b3c4] Say hello`.
   const shas = [...bash.output.matchAll(/^\[[^\]\n]* ([0-9a-f]{4,64})\] /gm)].map((match) => match[1]!)
-  return { from: at, to: ended, folders: folders.filter((known) => known !== null), shas, quiet: shas.length < folders.length }
+  const { cwd } = bash
+  return { from: at, to: ended, folders: folders.map((known) => known ?? cwd), anywhere: folders.includes(null), shas, quiet: shas.length < folders.length }
 }
 
 /** The folder a shell word leads to from `folder`, or null when only the shell knows, as with a variable. */
@@ -40,12 +42,13 @@ function goTo(folder: string | null, word: string, home: string): string | null 
 
 /**
  * True when a run made the commit that a move of `worktree`'s HEAD shows: git
- * printed its SHA, or a quiet run was at work in that worktree at that moment.
- * `topOf` gives the worktree that holds a folder.
+ * printed its SHA, or a quiet run was at work in that worktree, or `anywhere`, at
+ * that moment. `topOf` gives the worktree that holds a folder.
  */
 export function ranCommit(run: CommitRun, { sha, at }: Pick<Move, "sha" | "at">, worktree: string, topOf: Map<string, string>): boolean {
   if (run.shas.some((short) => sha.startsWith(short))) return true
-  return run.quiet && second(run.from) <= at && at <= second(run.to) && run.folders.some((folder) => topOf.get(folder) === worktree)
+  if (!run.quiet || at < second(run.from) || at > second(run.to)) return false
+  return run.anywhere || run.folders.some((folder) => topOf.get(folder) === worktree)
 }
 
 /** A Session's edit of a file, by its real path, and when it was made. */
