@@ -60,15 +60,18 @@ export function storeSession(home: string, repo: Repo, session: { id: string; tr
   const store = storeOf(home, repo)
   const folder = join(store, "sessions", session.id)
   const meta = join(folder, "session.json")
-  const before = readJson<SessionFile>(meta)?.copied ?? {}
-  const copied = { ...before }
-  for (const { run, lines } of files) {
-    const name = run === null ? MAIN_TRANSCRIPT : `subagents/${run}.jsonl.gz`
-    copied[name] = append(join(folder, name), lines, copied[name])
-  }
-  if (Object.entries(copied).every(([name, { source }]) => before[name]?.source === source)) return
-  writeJson(meta, { id: session.id, agent: "claude-code", transcript: session.transcript, copied } satisfies SessionFile)
-  withIndex(store, (db) => indexSession(db, store, session.id))
+  // The index's write lock also keeps two hooks, such as a Stop and the SessionEnd after it, from appending at once.
+  withIndex(store, (db) => {
+    const before = readJson<SessionFile>(meta)?.copied ?? {}
+    const copied = { ...before }
+    for (const { run, lines } of files) {
+      const name = run === null ? MAIN_TRANSCRIPT : `subagents/${run}.jsonl.gz`
+      copied[name] = append(join(folder, name), lines, copied[name])
+    }
+    if (Object.entries(copied).every(([name, { source }]) => before[name]?.source === source)) return
+    writeJson(meta, { id: session.id, agent: "claude-code", transcript: session.transcript, copied } satisfies SessionFile)
+    indexSession(db, store, session.id)
+  })
 }
 
 /** Rebuilds a Repo's index from its store files, and returns how many Sessions the store holds. */
