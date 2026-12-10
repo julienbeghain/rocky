@@ -108,6 +108,7 @@ describe("a recorded Session", () => {
 
 describe("a Session with an attachment of 12 MB", () => {
   // Base64 as Claude Code stores a PDF, and a header whose value is longer than its detector can read.
+  // Recording, a Snapshot and a rescan of 12 MB take a few seconds, more on a machine busy with other work.
   it.each([
     ["a PDF", (base64: string) => `JVBERi0${base64}`, []],
     ["a text no detector can read to its end", (base64: string) => `Authorization: Bearer ${base64}`, ["secret"]],
@@ -125,7 +126,7 @@ describe("a Session with an attachment of 12 MB", () => {
     expect(asked.code).toBe(0)
     expect((await box.run(["rescan", dir])).code).toBe(0)
     expect(kindsMarked()).toEqual([...kinds, "client: Mail", "personal: grace@hailmary.org"])
-  })
+  }, 60_000)
 })
 
 describe("rocky mark", () => {
