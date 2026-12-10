@@ -60,6 +60,9 @@ export function transcript(home: string, cwd: string, id: string = randomUUID(),
   }
 }
 
+/** A Bash call that went on in the background, with the id of its task. */
+export type Background = { id: string; task: string; command: string }
+
 function lines(path: string, cwd: string, sessionId: string, isSidechain: boolean, clock: Clock) {
   const add = (line: Record<string, unknown>) => {
     mkdirSync(dirname(path), { recursive: true })
@@ -94,22 +97,35 @@ function lines(path: string, cwd: string, sessionId: string, isSidechain: boolea
     start,
     /**
      * Runs a command as a background Bash call does: its result comes at once, before the command does its work.
-     * One `moved` there ran into its timeout first. Returns what writes a notice on it, as real Transcripts do: `queued`,
-     * then `given` to the agent. In a Subagent run, it is only given. One with no `status` tells of its progress.
+     * It goes there as the agent asked, or is moved there at its timeout, or while it runs. Returns the call, with its task.
      */
-    background(command: string, moved = false) {
-      const id = use("Bash", { command, description: "Run it", ...(moved ? {} : { run_in_background: true }) })
-      const where = "Output is being written to: /tmp/tasks/b1.output."
-      const text = moved
-        ? `Command did not complete within its 120s timeout and was moved to the background (ID: b1). ${where}`
-        : `Command running in background with ID: b1. ${where}`
-      result(id, text, { stdout: "", stderr: "", interrupted: false, isImage: false, backgroundTaskId: "b1" }, { is_error: false })
+    background(command: string, how: "asked" | "timeout" | "running" = "asked"): Background {
+      const id = use("Bash", { command, description: "Run it", ...(how === "asked" ? { run_in_background: true } : {}) })
+      const task = `b${randomUUID().slice(0, 8)}`
+      const where = `Output is being written to: /tmp/tasks/${task}.output.`
+      const text = {
+        asked: `Command running in background with ID: ${task}. ${where}`,
+        timeout: `Command did not complete within its 120s timeout and was moved to the background (ID: ${task}). ${where}`,
+        running: `Command was moved to the background (ID: ${task}) after running for 180s. ${where}`,
+      }[how]
+      result(id, text, { stdout: "", stderr: "", interrupted: false, isImage: false, backgroundTaskId: task }, { is_error: false })
       run(command)
-      return (step: "queued" | "given", status = "<status>completed</status>") => {
-        const notice = `<task-notification>\n<task-id>b1</task-id>\n<tool-use-id>${id}</tool-use-id>\n${status}\n</task-notification>`
-        if (step === "queued") add({ type: "queue-operation", operation: "enqueue", content: notice })
-        else add({ type: "attachment", attachment: { type: "queued_command", prompt: notice, commandMode: "task-notification" } })
-      }
+      return { id, task, command }
+    },
+    /**
+     * Writes a notice on a background call, as real Transcripts do: `queued`, then `given` to the agent. In a Subagent run,
+     * it is only given, and may come in the main Transcript. One with no `status` tells of its progress. A few name no task.
+     */
+    notify({ id, task }: Background, step: "queued" | "given", status = "<status>completed</status>") {
+      const ids = `${task ? `<task-id>${task}</task-id>\n` : ""}<tool-use-id>${id}</tool-use-id>`
+      const notice = `<task-notification>\n${ids}\n${status}\n</task-notification>`
+      if (step === "queued") add({ type: "queue-operation", operation: "enqueue", content: notice })
+      else add({ type: "attachment", attachment: { type: "queued_command", prompt: notice, commandMode: "task-notification" } })
+    },
+    /** Stops a background call with TaskStop, which writes no notice. */
+    stop({ task, command }: Background) {
+      const stopped = { message: `Successfully stopped task: ${task} (${command})`, task_id: task, task_type: "local_bash", command }
+      call("TaskStop", { task_id: task }, JSON.stringify(stopped), stopped)
     },
     prompt: (text: string) => add({ type: "user", message: { role: "user", content: text } }),
     say: (text: string) => add({ type: "assistant", message: { role: "assistant", content: [{ type: "text", text }] } }),

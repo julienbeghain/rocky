@@ -6,7 +6,7 @@ import { describe, expect, it } from "vitest"
 
 import { tick } from "./testing/clock.ts"
 import { everythingIn, gitOn, hookFor, sandbox, storeOf } from "./testing/harness.ts"
-import { transcript } from "./testing/transcript.ts"
+import { type Background, transcript } from "./testing/transcript.ts"
 
 /** A git setting that makes `git rebase -i` swap the first two commits. */
 const SWAP_COMMITS = "sequence.editor=f() { sed -n '2p' \"$1\" > t; sed -n '1p' \"$1\" >> t; mv t \"$1\"; }; f"
@@ -117,26 +117,50 @@ describe("a commit the agent makes", () => {
   })
 
   describe.each([
-    ["in a background Bash call", false, false],
-    ["in a Bash call moved to the background", false, true],
-    ["in a Subagent run's background Bash call", true, false],
-    ["in a Subagent run's Bash call moved to the background", true, true],
-  ])("%s", (_case, inSubagent, moved) => {
-    /** A Session whose background call made a commit, with the notice that the call is over still to come. */
+    ["in a background Bash call", false, "asked"],
+    ["in a Bash call moved to the background at its timeout", false, "timeout"],
+    ["in a Bash call moved to the background while it ran", false, "running"],
+    ["in a Subagent run's background Bash call", true, "asked"],
+    ["in a Subagent run's Bash call moved to the background at its timeout", true, "timeout"],
+    ["in a Subagent run's Bash call moved to the background while it ran", true, "running"],
+  ] as const)("%s", (_case, inSubagent, how) => {
+    /** A Session whose background call made a commit, with the end of the call still to come. */
     async function committing() {
       const world = await watched()
       const agent = world.session()
       agent.prompt("Make it say goodbye.")
-      const notify = (inSubagent ? agent.agent("a1") : agent).background("echo goodbye > README.md && git commit -qam 'Say goodbye'", moved)
-      return { ...world, agent, notify }
+      const where = inSubagent ? agent.agent("a1") : agent
+      const call = where.background("echo goodbye > README.md && git commit -qam 'Say goodbye'", how)
+      return { ...world, agent, where, call }
     }
 
     it("links to its Session once the call completed, and later ones do not", async () => {
-      const { box, dir, git, clock, agent, notify, show, head } = await committing()
+      const { box, dir, git, clock, agent, where, call, show, head } = await committing()
       const made = head()
-      notify(inSubagent ? "given" : "queued")
+      where.notify(call, inSubagent ? "given" : "queued")
       git(dir, "commit", "--allow-empty", "-m", "From a terminal")
-      notify("given")
+      where.notify(call, "given")
+      agent.say("Done.")
+
+      await hookFor(box, agent, "stop", tick(clock))
+
+      expect(await show(made)).toContain(`Session ${agent.id}`)
+      expect(await show(head())).toMatch(/^No session behind commit/)
+    })
+
+    it.each<[string, (world: Awaited<ReturnType<typeof committing>>) => void]>([
+      ["stopped with TaskStop", ({ where, call }) => where.stop(call)],
+      ["killed, with its notice in the main Transcript", ({ agent, call }) => agent.notify(call, "given", "<status>killed</status>")],
+      ["over, by a notice that names no task", ({ where, call }) => where.notify({ ...call, task: "" }, "given")],
+    ])("links to its Session once the call is %s, and not those made after", async (_end, end) => {
+      const world = await committing()
+      const { box, dir, git, clock, agent, show, head } = world
+      const made = head()
+      end(world)
+      agent.say("Stopped.")
+      await hookFor(box, agent, "stop", tick(clock))
+      git(dir, "commit", "--allow-empty", "-m", "From a terminal")
+      agent.prompt("Go on.")
       agent.say("Done.")
 
       await hookFor(box, agent, "stop", tick(clock))
@@ -146,9 +170,9 @@ describe("a commit the agent makes", () => {
     })
 
     it("links to its Session while the call is still running", async () => {
-      const { box, dir, git, clock, agent, notify, show, head } = await committing()
+      const { box, dir, git, clock, agent, where, call, show, head } = await committing()
       const made = head()
-      notify("given", "")
+      where.notify(call, "given", "")
       git(dir, "commit", "--allow-empty", "-m", "The second one the call makes")
       agent.say("It is at work.")
 
@@ -157,6 +181,38 @@ describe("a commit the agent makes", () => {
       expect(await show(made)).toContain(`Session ${agent.id}`)
       expect(await show(head())).toContain(`Session ${agent.id}`)
     })
+  })
+
+  it.each<[string, (agent: ReturnType<typeof transcript>, call: Background) => void]>([
+    ["though it stopped another", (agent) => agent.stop(agent.background("true"))],
+    [
+      "though the owner refused to let it stop it",
+      (agent, call) => agent.call("TaskStop", { task_id: call.task }, "The user doesn't want to proceed.", {}, { is_error: true }),
+    ],
+  ])("links to the Session while its background call is running, %s", async (_case, stop) => {
+    const { box, dir, git, clock, session, show, head } = await watched()
+    const agent = session()
+    agent.prompt("Make it say goodbye.")
+    stop(agent, agent.background("echo goodbye > README.md && git commit -qam 'Say goodbye'"))
+    git(dir, "commit", "--allow-empty", "-m", "The second one the call makes")
+    agent.say("It is at work.")
+
+    await hookFor(box, agent, "stop", tick(clock))
+
+    expect(await show(head())).toContain(`Session ${agent.id}`)
+  })
+
+  it("is not the one the owner makes after a call that printed what a background call prints", async () => {
+    const { box, dir, git, clock, session, edit, show, head } = await watched()
+    const agent = session()
+    agent.prompt("Write the notes, and commit them.")
+    edit(agent, join(dir, "NOTES.md"), "notes\n")
+    agent.bash("git add NOTES.md && git commit -qm notes && echo 'Command running in background with ID: bquoted00.'")
+    git(dir, "commit", "--allow-empty", "-m", "From a terminal")
+
+    await hookFor(box, agent, "stop", tick(clock))
+
+    expect(await show(head())).toMatch(/^No session behind commit/)
   })
 
   it("is not the one the owner makes after the agent's background call was refused", async () => {

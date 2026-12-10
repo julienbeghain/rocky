@@ -257,13 +257,16 @@ function completeLines(file: string): Buffer {
 
 /**
  * A tool the agent called in a Turn: when it called it (`at`), when the result
- * came back, or the notice that a background call is over (`ended`), the file it
+ * came back, or when a background call was over or stopped (`ended`), the file it
  * edited, if it edited one, and what it ran, if it ran Bash.
  */
 export type ToolCall = { id: string; at: string | null; ended: string | null; tool: string; file: string | null; bash: BashRun | null }
 
-/** A Bash call's command, the folder it started in, what it printed, and whether it runs in the `background`, where its result comes before its end. */
-type BashRun = { command: string; cwd: string; output: string; background: boolean }
+/**
+ * A Bash call's command, the folder it started in, what it printed, and whether it
+ * runs in the `background`, where its result comes before its end, with the id of that `task`.
+ */
+type BashRun = { command: string; cwd: string; output: string; background: boolean; task: string | null }
 
 /**
  * One prompt and the agent's work until it stops, with the text it wrote (`said`)
@@ -282,7 +285,9 @@ export type Session = { title: string | null; cwd: string | null; started: strin
  */
 export function readSession(files: TranscriptFile[]): Session {
   const session: Session = { title: null, cwd: null, started: null, ended: null, turns: [] }
-  for (const file of files) session.turns.push(...readTurns(file, session))
+  const ends: Ends = new Map()
+  for (const file of files) session.turns.push(...readTurns(file, session, ends))
+  endBackground(session.turns.flatMap((turn) => turn.calls), ends)
   return session
 }
 
@@ -303,14 +308,14 @@ export function typed(prompt: string): string {
 }
 
 /** One Transcript file's Turns. The main file also gives the Session its title, folder and times. */
-function readTurns({ run, lines }: TranscriptFile, session: Session): Turn[] {
+function readTurns({ run, lines }: TranscriptFile, session: Session, ends: Ends): Turn[] {
   const turns: Turn[] = []
   const waiting: Waiting = new Map()
   const entries = lines.toString("utf8").split("\n").flatMap(parseLine)
   if (run === null) session.title = titleOf(entries)
   for (const entry of entries) {
     if (run === null) noteSession(session, entry)
-    readEntry(entry, run, turns, waiting)
+    readEntry(entry, run, turns, waiting, ends)
   }
   return turns
 }
@@ -322,22 +327,25 @@ function titleOf(entries: Record<string, unknown>[]): string | null {
   return typeof title === "string" ? title : null
 }
 
-/** Calls waiting for their result, by tool call id, with the file that an Edit or Write call names. */
+/** Calls waiting for their result, by tool call id, with the file that an Edit or Write call names, and the task a TaskStop call `stops`. */
 type Waiting = Map<string, WaitingCall>
-type WaitingCall = { call: ToolCall; file: string | null }
+type WaitingCall = { call: ToolCall; file: string | null; stops: string | null }
+
+/** When background work ended, by the id of its tool call or of its task: the first notice that it is over, or the TaskStop call that stopped it. */
+type Ends = Map<string, string>
 
 const EDIT_TOOLS = new Set(["Edit", "Write"])
 
 /** Adds what one Transcript line holds: a prompt that starts a Turn, the agent's text, tool calls, or tool results. */
-function readEntry(entry: Record<string, unknown>, run: string | null, turns: Turn[], waiting: Waiting): void {
-  endBackground(entry, waiting)
+function readEntry(entry: Record<string, unknown>, run: string | null, turns: Turn[], waiting: Waiting, ends: Ends): void {
+  noteNotices(entry, ends)
   const content = isObject(entry.message) ? entry.message.content : undefined
   if (entry.type === "user" && isPrompt(entry, content)) {
     turns.push({ run, turn: (turns.at(-1)?.turn ?? 0) + 1, at: timestamp(entry), prompt: texts(content).join("\n"), said: [], calls: [] })
   } else if (entry.type === "assistant") {
     addWork(entry, content, () => lastTurn(turns, run, entry), waiting)
   } else if (entry.type === "user") {
-    addResults(content, entry, waiting)
+    addResults(content, entry, waiting, ends)
   }
 }
 
@@ -349,12 +357,13 @@ function addWork(entry: Record<string, unknown>, content: unknown, turn: () => T
 
 /** Adds a tool call to its Turn. It then waits for its result. */
 function addCall(block: ToolUse, turn: Turn, entry: Record<string, unknown>, waiting: Waiting): void {
-  const { file_path: file, command, run_in_background: background } = isObject(block.input) ? block.input : {}
+  const { file_path: file, command, run_in_background: background, task_id: task } = isObject(block.input) ? block.input : {}
   const cwd = cwdOf(entry)
-  const bash = block.name === "Bash" && typeof command === "string" ? { command, cwd, output: "", background: background === true } : null
+  const bash = block.name === "Bash" && typeof command === "string" ? { command, cwd, output: "", background: background === true, task: null } : null
   const call: ToolCall = { id: block.id, at: timestamp(entry), ended: null, tool: block.name, file: null, bash }
   turn.calls.push(call)
-  waiting.set(call.id, { call, file: EDIT_TOOLS.has(call.tool) && typeof file === "string" ? resolve(cwd, file) : null })
+  const stops = call.tool === "TaskStop" && typeof task === "string" ? task : null
+  waiting.set(call.id, { call, file: EDIT_TOOLS.has(call.tool) && typeof file === "string" ? resolve(cwd, file) : null, stops })
 }
 
 /** The Turn under way; the agent's text and tool calls before the first prompt go in a Turn 0 with no prompt. */
@@ -391,42 +400,67 @@ function toolUses(content: unknown): ToolUse[] {
 }
 
 /** Ends each call whose result came back. */
-function addResults(content: unknown, entry: Record<string, unknown>, waiting: Waiting): void {
+function addResults(content: unknown, entry: Record<string, unknown>, waiting: Waiting, ends: Ends): void {
   if (!Array.isArray(content)) return
   for (const block of content.filter(isObject)) {
     const waited = typeof block.tool_use_id === "string" ? waiting.get(block.tool_use_id) : undefined
-    if (waited && block.type === "tool_result") addResult(waited, block, entry)
+    if (waited && block.type === "tool_result") addResult(waited, block, entry, ends)
   }
 }
 
 /**
  * Ends a call with its result: an Edit or Write call without an error gets its
  * file, and a Bash call what it printed, even when it failed. A background call
- * goes on after its result, unless it failed.
+ * goes on after its result, unless it failed. A TaskStop call without an error ends the task it names.
  */
-function addResult({ call, file }: WaitingCall, block: Record<string, unknown>, entry: Record<string, unknown>): void {
-  const { bash } = call
+function addResult({ call, file, stops }: WaitingCall, block: Record<string, unknown>, entry: Record<string, unknown>, ends: Ends): void {
   const failed = block.is_error === true
-  if (!failed) call.file = file
-  if (bash) {
-    bash.output = texts(block.content).join("\n")
-    bash.background = !failed && (bash.background || wasMoved(bash.output, entry))
+  if (!failed) {
+    call.file = file
+    if (stops) noteEnd(ends, stops, timestamp(entry))
   }
-  if (!bash?.background) call.ended = timestamp(entry)
+  if (call.bash) addOutput(call.bash, block.content, entry, failed)
+  if (!call.bash?.background) call.ended = timestamp(entry)
 }
 
-/** True for the result of a Bash call that went on in the background, such as at its timeout. A Subagent run's lines say so only in words. */
-function wasMoved(output: string, { toolUseResult }: Record<string, unknown>): boolean {
-  return (isObject(toolUseResult) && typeof toolUseResult.backgroundTaskId === "string") || /^Command .* was moved to the background \(ID: /m.test(output)
+/** Keeps what a Bash call printed, and the task it goes on as in the background, unless it failed. */
+function addOutput(bash: BashRun, content: unknown, entry: Record<string, unknown>, failed: boolean): void {
+  bash.output = texts(content).join("\n")
+  bash.task = failed ? null : taskOf(bash.output, entry)
+  bash.background = !failed && (bash.background || bash.task !== null)
 }
 
-/** Ends each background call that a line says is over. The notice comes up to twice: queued, then given to the agent. */
-function endBackground(entry: Record<string, unknown>, waiting: Waiting): void {
+/**
+ * The task a Bash call goes on as in the background, as asked, at its timeout or
+ * while it runs, or null. A Subagent run's lines say so only in words.
+ */
+function taskOf(output: string, { toolUseResult }: Record<string, unknown>): string | null {
+  if (isObject(toolUseResult)) return typeof toolUseResult.backgroundTaskId === "string" ? toolUseResult.backgroundTaskId : null
+  const [, task = null] = /^Command (?:running in background with ID: |(?:.* )?was moved to the background \(ID: )(\w+)/m.exec(output) ?? []
+  return task
+}
+
+/** Notes when background work is over, from each notice a line holds. The notice comes up to twice: queued, then given to the agent. */
+function noteNotices(entry: Record<string, unknown>, ends: Ends): void {
   for (const notice of noticesIn(entry)) {
-    const [, id = ""] = /<tool-use-id>(.*?)<\/tool-use-id>/.exec(notice) ?? []
-    const call = waiting.get(id)?.call
     // One with no status only tells of its progress.
-    if (call?.bash?.background && notice.includes("<status>")) call.ended ??= timestamp(entry)
+    if (!notice.includes("<status>")) continue
+    for (const [, id = ""] of notice.matchAll(/<(?:tool-use|task)-id>(.*?)<\/(?:tool-use|task)-id>/g)) noteEnd(ends, id, timestamp(entry))
+  }
+}
+
+/** Keeps the first time that work ended. */
+function noteEnd(ends: Ends, id: string, at: string | null): void {
+  const known = ends.get(id)
+  if (at && (!known || at < known)) ends.set(id, at)
+}
+
+/** Ends each background Bash call at the first notice that it is over, or at the TaskStop call that stopped it, in any of the Session's Transcript files. */
+function endBackground(calls: ToolCall[], ends: Ends): void {
+  for (const call of calls) {
+    if (!call.bash?.background) continue
+    const times = [call.id, call.bash.task].flatMap((id) => (id && ends.get(id)) || [])
+    call.ended = times.sort()[0] ?? null
   }
 }
 
