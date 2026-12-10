@@ -16,6 +16,14 @@ _Avoid_: Clone, checkout, project folder
 A **Repo** the owner agreed to have watched. Its **Sessions** that change it are recorded without being asked; in any other **Repo**, a **Session** is recorded only on request.
 _Avoid_: Enabled repo, tracked repo
 
+**Store**:
+A **Repo**'s own folder of plain files, outside its clone, that holds its **Sessions**, **Snapshots**, **Notes** and **Links**. It is the source of truth.
+_Avoid_: Database, archive
+
+**Index**:
+A searchable copy of a **Store**, which rocky can delete and build again from the **Store**'s files at any time.
+_Avoid_: Database, cache
+
 **Session**:
 One conversation with a coding agent, from its start to its end, including its **Subagent runs**.
 _Avoid_: Conversation, trace, chat
