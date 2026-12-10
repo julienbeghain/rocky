@@ -109,11 +109,20 @@ export const voice = {
   hooksAlreadyThere: (file: string) => `Hooks already in ${file}. Nothing to change.`,
   handledThroughTarget: (link: string, file: string) => `${link} links to ${file}: handled there.`,
 
-  commandWritten: (file: string) => `Command /rocky record written to ${file}.`,
-  commandAlreadyThere: (file: string) => `Command /rocky record already in ${file}. Nothing to change.`,
+  command: {
+    written: (file: string) => `Command /rocky record written to ${file}.`,
+    alreadyThere: (file: string) => `Command /rocky record already in ${file}. Nothing to change.`,
+    missing: (file: string) => `${BAD} ${file} does not hold this version's /rocky record command. Fix: run rocky install.`,
+  },
+  recall: {
+    written: (file: string) => `Recall skill written to ${file}.`,
+    alreadyThere: (file: string) => `Recall skill already in ${file}. Nothing to change.`,
+    missing: (file: string) => `${BAD} ${file} does not hold this version's recall skill. Fix: run rocky install.`,
+  },
 
-  wholeInstall: (settings: Place[], commands: Place[]) =>
-    `Fist my bump. rocky's hooks are in ${listed(settings)}. The /rocky record command is in ${listed(commands)}.`,
+  wholeInstall: (settings: Place[], commands: Place[], recalls: Place[]) =>
+    `Fist my bump. rocky's hooks are in ${listed(settings)}. The /rocky record command is in ${listed(commands)}. ` +
+    `The recall skill is in ${listed(recalls)}.`,
 
   noConfigFolder: () => `${BAD} No Claude Code config folder found. Fix: start Claude Code once, then run rocky install.`,
   missingHook: (file: string, event: string) => `${BAD} ${file} lacks the ${event} hook. Fix: run rocky install.`,
@@ -123,7 +132,6 @@ export const voice = {
     `${BAD} ${link} links to ${target}, which does not exist. ` +
     `Fix: point it at a settings file that exists (ln -sf <file> ${link}), or remove it; then run rocky install.`,
 
-  missingCommand: (file: string) => `${BAD} ${file} does not hold this version's /rocky record command. Fix: run rocky install.`,
   brokenSkillLink: (link: string, target: string) =>
     `${BAD} ${link} links to ${target}, which does not exist. Fix: point it at one that exists, or remove it; then run rocky install.`,
 

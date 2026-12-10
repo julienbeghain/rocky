@@ -1037,7 +1037,12 @@ describe("rocky doctor, on commits", () => {
     edit(agent, join(dir, "README.md"), "goodbye\n")
     agent.bash("git commit -qam 'Say goodbye'")
     await hookFor(box, agent)
-    const whole = { output: "Fist my bump. rocky's hooks are in ~/.claude/settings.json. The /rocky record command is in ~/.claude/skills/rocky/SKILL.md.", code: 0 }
+    const whole = {
+      output:
+        "Fist my bump. rocky's hooks are in ~/.claude/settings.json. The /rocky record command is in ~/.claude/skills/rocky/SKILL.md. " +
+        "The recall skill is in ~/.claude/skills/rocky-recall/SKILL.md.",
+      code: 0,
+    }
     expect(await box.run(["doctor"])).toEqual(whole)
 
     const store = storeOf(box, dir)
