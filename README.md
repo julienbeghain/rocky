@@ -17,11 +17,11 @@ rocky doctor
 
 `rocky install` adds four hooks (SessionStart, Stop, PreCompact, SessionEnd) to the user-level settings of each Claude Code config folder in use, and to no repo's settings. Each hook runs `rocky hook <event>`. Running it again changes nothing. It keeps every hook and setting already there.
 
-It also writes the `/rocky record` command to `skills/rocky/SKILL.md` in each config folder. That file is rocky's: each install replaces any other version of it.
+It also writes two skills in each config folder: the `/rocky record` command to `skills/rocky/SKILL.md`, and the recall skill to `skills/rocky-recall/SKILL.md` (see **Recall skill**). Those files are rocky's: each install replaces any other version of them.
 
 A config folder is in use when it is `~/.claude`, the folder `CLAUDE_CONFIG_DIR` names, or a `~/.claude-*` folder that holds a `settings.json`. A `settings.json` or `skills` folder that is a symlink to another is handled once, through its target.
 
-`rocky doctor` says "Fist my bump." when every hook and the `/rocky record` command are in place and every repo's index matches its store files. Otherwise it names each problem with its fix, and exits 1: a missing hook, a missing or outdated command, a broken symlink, an unreadable settings file, a stored session or a commit's file it cannot read, or an index that has drifted from the files (or is missing), which `rocky reindex` rebuilds. It reads every stored transcript to compare, and changes nothing.
+`rocky doctor` says "Fist my bump." when every hook, the `/rocky record` command and the recall skill are in place and every repo's index matches its store files. Otherwise it names each problem with its fix, and exits 1: a missing hook, a missing or outdated command or recall skill, a broken symlink, an unreadable settings file, a stored session or a commit's file it cannot read, or an index that has drifted from the files (or is missing), which `rocky reindex` rebuilds. It reads every stored transcript to compare, and changes nothing.
 
 ## Watching
 
@@ -169,6 +169,16 @@ It finds the repo's recorded sessions by their title, their turns by the prompt 
 
 Each match shows its time, what it is (Session, Turn or Note), its session and turn, a Snapshot with its Anchor, and the words around the match. A Note has its own Snapshot, and the turn it was taken in. A turn has the first Snapshot after it started, or else the session's last one; a session has its last one.
 
+## Recall skill
+
+`rocky install` gives every Claude Code session a skill, `rocky-recall`, that the agent uses by itself, with no word from you:
+
+- `rocky why` when you ask why a line or a piece of code exists, before it changes code it does not know, and on the changed lines of a PR or a commit it reviews;
+- `rocky show` on each commit of a PR or a commit it reviews;
+- `rocky search` when you ask what was decided about something.
+
+The skill lets the agent run these three commands without asking you each time: none of them changes the repo or a stored session. You can also call it by hand with `/rocky-recall`.
+
 ## Store
 
 The store is part of rocky's interface: you and your agents can open and grep it without rocky, and a change to its layout comes with a migration.
@@ -231,6 +241,6 @@ One real session, measured: 3.4 MB of transcript (with one subagent run) takes 0
 pnpm check   # typecheck, tests, fallow
 ```
 
-The CLI enters through one function, `main(argv, { stdin, env, cwd, github })` in `src/main.ts`; `bin/rocky.ts` is a thin wrapper, which passes the `gh` adapter as `github`. `src/claude-code.ts` owns every Claude Code format, `src/recorder.ts` (`handle(event)`) is the only writer to the store, `src/watcher.ts` finds new commits in the reflogs (`src/rebase.ts` pairs a rebase's old and new ones), `src/linker.ts` holds the linking rule and the rule that links a line to its Turn, `src/store.ts` owns every read and write of the store files and the index, and `src/github.ts` is the GitHub port: one question, from a commit to the PR GitHub merged as it and that PR's original commits. Tests drive `main` against a temp HOME and temp git repos (`src/testing/harness.ts`), with GitHub faked at its port, with the time set through `ROCKY_NOW`, with a session trimmed from real transcripts and scrubbed (`src/testing/fixtures/claude-code/`, see its README), and made-up transcripts in the same shape for edge cases (`src/testing/transcript.ts`). Every string rocky shows lives in `src/voice.ts`, and the `/rocky record` command in `skills/rocky/SKILL.md`.
+The CLI enters through one function, `main(argv, { stdin, env, cwd, github })` in `src/main.ts`; `bin/rocky.ts` is a thin wrapper, which passes the `gh` adapter as `github`. `src/claude-code.ts` owns every Claude Code format, `src/recorder.ts` (`handle(event)`) is the only writer to the store, `src/watcher.ts` finds new commits in the reflogs (`src/rebase.ts` pairs a rebase's old and new ones), `src/linker.ts` holds the linking rule and the rule that links a line to its Turn, `src/store.ts` owns every read and write of the store files and the index, and `src/github.ts` is the GitHub port: one question, from a commit to the PR GitHub merged as it and that PR's original commits. Tests drive `main` against a temp HOME and temp git repos (`src/testing/harness.ts`), with GitHub faked at its port, with the time set through `ROCKY_NOW`, with a session trimmed from real transcripts and scrubbed (`src/testing/fixtures/claude-code/`, see its README), and made-up transcripts in the same shape for edge cases (`src/testing/transcript.ts`). Every string rocky shows lives in `src/voice.ts`, the `/rocky record` command in `skills/rocky/SKILL.md`, and the recall skill in `skills/rocky-recall/SKILL.md`.
 
 `src/marks.ts` finds what is sensitive, with no reads or writes of its own. Its secret passes (`src/secrets.ts`) are ported, and its email, phone and street address rules (`src/personal.ts`) adapted, from [Entire's CLI](https://github.com/entireio/cli) (MIT, Copyright (c) 2026 Entire Inc.); the licence is at the top of both files and stays there.
