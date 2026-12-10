@@ -4,7 +4,7 @@ import { join } from "node:path"
 import { describe, expect, it } from "vitest"
 
 import type { GitHub } from "./github.ts"
-import { gitOn, hookFor, sandbox, shell, storeOf } from "./testing/harness.ts"
+import { DAMAGES, gitOn, hookFor, logged, REBUILT_APP, sandbox, shell, storeOf } from "./testing/harness.ts"
 import { transcript } from "./testing/transcript.ts"
 
 /**
@@ -95,6 +95,19 @@ describe("rocky why, on a line of a commit that GitHub squashed from a PR", () =
       )
     )
     expect(code).toBe(0)
+  })
+
+  it.each(DAMAGES)("finds the same Turn when the index %s, and rebuilds it once", async (_case, damage) => {
+    const { box, dir, github } = await squashed()
+    const why = () => box.run(["why", "notes.md:1"], { cwd: dir, github })
+    const before = await why()
+    expect(before.output).toMatch(/^Amaze! Turn found/)
+    damage(join(storeOf(box, dir), "index.sqlite"))
+
+    expect(await why()).toEqual(before)
+    expect(await why()).toEqual(before)
+
+    expect(logged(box)).toEqual([REBUILT_APP])
   })
 })
 

@@ -5,7 +5,7 @@ import { gunzipSync } from "node:zlib"
 import { describe, expect, it } from "vitest"
 
 import { tick } from "./testing/clock.ts"
-import { everythingIn, hookFor, sandbox, shell, storeOf } from "./testing/harness.ts"
+import { DAMAGES, everythingIn, hookFor, logged, REBUILT_APP, sandbox, shell, storeOf } from "./testing/harness.ts"
 import { type Background, transcript } from "./testing/transcript.ts"
 import { watched } from "./testing/watched.ts"
 
@@ -710,24 +710,12 @@ describe("a commit made from a terminal", () => {
 })
 
 describe("a Repo whose index is damaged", () => {
-  it("still asks the watch question at session start", async () => {
-    const box = sandbox()
-    const dir = box.repo("app")
-    const agent = transcript(box.home, dir)
-    agent.prompt("Plan it.")
-    await box.run(["record", dir, "--note", "Planned."], { env: { CLAUDE_CODE_SESSION_ID: agent.id } })
-    const start = () => box.run(["hook", "session-start"], { stdin: JSON.stringify({ cwd: dir, hook_event_name: "SessionStart" }) })
-    const question = await start()
-    expect(question.output).toContain("additionalContext")
-    writeFileSync(join(storeOf(box, dir), "index.sqlite"), "not a database, not at all")
-
-    expect(await start()).toEqual(question)
-
-    expect(box.read(".local/share/rocky/rocky.log")).toMatch(/rocky hook session-start: Error\.\n$/)
-  })
-
-  it("does not stop the Session from being stored and linked in another", async () => {
-    const { box, dir, session, edit, show, head } = await watched()
+  /** A Watched repo with a whole install, and a Session recorded in it and in `other`, a second Watched repo. */
+  async function inTwoRepos() {
+    const found = await watched()
+    const { box, dir, session, edit } = found
+    box.write(".claude/settings.json", "{}")
+    await box.run(["install"])
     const other = box.repo("other", { date: "2001-01-01T00:00:00Z" })
     await box.run(["watch", other])
     const agent = session()
@@ -735,16 +723,161 @@ describe("a Repo whose index is damaged", () => {
     edit(agent, join(other, "README.md"), "goodbye\n")
     edit(agent, join(dir, "README.md"), "goodbye\n")
     await hookFor(box, agent)
+    const hook = (event: string) =>
+      box.run(["hook", event], { stdin: JSON.stringify({ session_id: agent.id, transcript_path: agent.path, cwd: dir }) })
+    return { ...found, other, agent, hook }
+  }
+
+  describe.each(DAMAGES)("when it %s", (_damage, damage) => {
+    it("is rebuilt at session start, once, and the watch question is still asked", async () => {
+      const box = sandbox()
+      const dir = box.repo("app")
+      const agent = transcript(box.home, dir)
+      agent.prompt("Plan it.")
+      await box.run(["record", dir, "--note", "Planned."], { env: { CLAUDE_CODE_SESSION_ID: agent.id } })
+      const start = () => box.run(["hook", "session-start"], { stdin: JSON.stringify({ cwd: dir, hook_event_name: "SessionStart" }) })
+      const question = await start()
+      expect(question.output).toContain("additionalContext")
+      damage(join(storeOf(box, dir), "index.sqlite"))
+
+      expect(await start()).toEqual(question)
+      expect(await start()).toEqual(question)
+
+      expect(logged(box)).toEqual([REBUILT_APP])
+      expect((await box.run(["search", "Plan", "--repo", dir])).output).toContain("Plan it.")
+    })
+
+    it("is rebuilt, once, when the first Session is stored", async () => {
+      const box = sandbox()
+      box.write(".claude/settings.json", "{}")
+      await box.run(["install"])
+      const dir = box.repo("app")
+      await box.run(["watch", dir])
+      // A mark by hand builds the index before any Session is stored.
+      await box.run(["mark", "secret", "hunter2", dir])
+      damage(join(storeOf(box, dir), "index.sqlite"))
+      const agent = transcript(box.home, dir)
+      agent.prompt("Make it say goodbye.")
+      agent.edit(join(dir, "README.md"), "hello", "goodbye")
+
+      const stop = { session_id: agent.id, transcript_path: agent.path, cwd: dir }
+      expect(await box.run(["hook", "stop"], { stdin: JSON.stringify(stop) })).toEqual({ output: "", code: 0 })
+
+      expect(logged(box)).toEqual([REBUILT_APP])
+      const stored = join(storeOf(box, dir), "sessions", agent.id, "transcript.jsonl.gz")
+      expect(gunzipSync(readFileSync(stored)).toString("utf8")).toBe(readFileSync(agent.path, "utf8"))
+      expect(await box.run(["doctor"])).toMatchObject({ code: 0 })
+    })
+
+    it.each(["stop", "pre-compact", "session-end"])("is rebuilt by the %s hook, once, which stores and links the Session in both Repos", async (event) => {
+      const { box, dir, other, agent, hook, show, head } = await inTwoRepos()
+      damage(join(storeOf(box, dir), "index.sqlite"))
+      agent.bash(`git -C '${other}' commit -qam 'Say goodbye' && git -C '${dir}' commit -qam 'Say goodbye'`)
+
+      expect(await hook(event)).toEqual({ output: "", code: 0 })
+      expect(await hook(event)).toEqual({ output: "", code: 0 })
+
+      expect(logged(box)).toEqual([REBUILT_APP])
+      for (const repo of [dir, other]) {
+        const stored = join(storeOf(box, repo), "sessions", agent.id, "transcript.jsonl.gz")
+        expect(gunzipSync(readFileSync(stored)).toString("utf8")).toBe(readFileSync(agent.path, "utf8"))
+        expect(await show(head(repo), repo)).toContain(`Session ${agent.id}`)
+      }
+      expect(await box.run(["doctor"])).toMatchObject({ code: 0 })
+    })
+  })
+
+  it("that cannot be rebuilt, as a Session's file is unreadable, fails each hook and command again, stops no other Repo, and rocky doctor names the file", async () => {
+    const { box, dir, other, agent, hook, session, edit, show, head } = await inTwoRepos()
+    const earlier = session()
+    earlier.prompt("Write the notes.")
+    edit(earlier, join(dir, "NOTES.md"), "notes\n")
+    await hookFor(box, earlier)
+    const folder = join(storeOf(box, dir), "sessions", earlier.id)
+    writeFileSync(join(folder, "session.json"), "not json")
     writeFileSync(join(storeOf(box, dir), "index.sqlite"), "not a database, not at all")
+    agent.bash(`git -C '${other}' commit -qam 'Say goodbye'`)
 
-    agent.bash(`git -C '${other}' commit -am 'Say goodbye'`)
-    const payload = { session_id: agent.id, transcript_path: agent.path, cwd: dir, hook_event_name: "Stop" }
-    expect(await box.run(["hook", "stop"], { stdin: JSON.stringify(payload) })).toEqual({ output: "", code: 0 })
+    expect(await hook("stop")).toEqual({ output: "", code: 0 })
+    expect(await hook("stop")).toEqual({ output: "", code: 0 })
+    await expect(box.run(["search", "goodbye", "--repo", dir])).rejects.toThrow(SyntaxError)
 
-    expect(box.read(".local/share/rocky/rocky.log")).toMatch(/rocky hook stop: Error\.\n$/)
-    const stored = join(storeOf(box, other), "sessions", agent.id, "transcript.jsonl.gz")
-    expect(gunzipSync(readFileSync(stored)).toString("utf8")).toBe(readFileSync(agent.path, "utf8"))
-    expect(await show(head(other), other)).toContain(agent.id)
+    expect(logged(box)).toEqual(["rocky hook stop: SyntaxError.", "rocky hook stop: SyntaxError."])
+    expect(await show(head(other), other)).toContain(`Session ${agent.id}`)
+    expect(await box.run(["doctor"])).toEqual({
+      output:
+        `Bad bad bad. rocky cannot read the files of a session of app (~${folder.slice(box.home.length)}). ` +
+        "Fix: restore that folder from a backup, or delete it; then run rocky reindex in a clone of app.",
+      code: 1,
+    })
+  })
+})
+
+describe.each(DAMAGES)("a command on a Repo whose index %s", (_damage, damage) => {
+  /** A Watched repo with a whole install, where one Session was recorded and committed, and another was listed as unrecorded, before the damage. */
+  async function damaged() {
+    const { box, dir, session, edit } = await watched()
+    box.write(".claude/settings.json", "{}")
+    await box.run(["install"])
+    const agent = session()
+    agent.prompt("Make it say goodbye.")
+    edit(agent, join(dir, "README.md"), "goodbye\n")
+    agent.bash("git commit -qam 'Say goodbye'")
+    await hookFor(box, agent)
+    const unrecorded = session()
+    unrecorded.prompt("What does the README say?")
+    await hookFor(box, unrecorded)
+    damage(join(storeOf(box, dir), "index.sqlite"))
+    return { box, dir, agent, unrecorded }
+  }
+
+  type Run = { argv: string[]; env?: Record<string, string>; output: RegExp }
+
+  it.each<[string, (found: Awaited<ReturnType<typeof damaged>>) => Run]>([
+    [
+      "rocky mark",
+      ({ dir }) => ({
+        argv: ["mark", "secret", "hunter2", dir],
+        output: /^Understand\. Marked as secret in app: 0 places in 0 sessions\. New sessions get the same mark\.$/,
+      }),
+    ],
+    ["rocky rescan", ({ dir }) => ({ argv: ["rescan", dir], output: /^Amaze! Scanned app again: 0 new marks in 1 session\.$/ })],
+    [
+      "rocky snapshot",
+      ({ dir, agent }) => ({
+        argv: ["snapshot", "--repo", dir, "--note", "Planned."],
+        env: { CLAUDE_CODE_SESSION_ID: agent.id },
+        output: /^Fist my bump\. Snapshot \w+ taken in app\.$/,
+      }),
+    ],
+    [
+      "rocky record",
+      ({ dir, unrecorded }) => ({
+        argv: ["record", dir, "--note", "Planned."],
+        env: { CLAUDE_CODE_SESSION_ID: unrecorded.id },
+        output: /^Fist my bump\. This session is recorded in app, with Snapshot \w+\. Later turns are added until it ends\.$/,
+      }),
+    ],
+    [
+      "rocky pending --record",
+      ({ dir, unrecorded }) => ({
+        argv: ["pending", dir, "--record", unrecorded.id],
+        env: { ROCKY_NOW: "2026-12-08T12:00:00.000Z" },
+        output: new RegExp(`^Amaze! Session ${unrecorded.id} recorded in app\\.$`),
+      }),
+    ],
+  ])("%s works as on a whole index, and the index is rebuilt once", async (_command, given) => {
+    const found = await damaged()
+    const { box, dir } = found
+    const { argv, env, output } = given(found)
+
+    const result = await box.run(argv, { env })
+
+    expect(result.output).toMatch(output)
+    expect(result.code).toBe(0)
+    expect((await box.run(["search", "goodbye", "--repo", dir])).output).toContain("Make it say goodbye.")
+    expect(logged(box)).toEqual([REBUILT_APP])
+    expect(await box.run(["doctor"])).toMatchObject({ code: 0 })
   })
 })
 

@@ -3,7 +3,7 @@ import { join } from "node:path"
 
 import { describe, expect, it } from "vitest"
 
-import { hookFor, sandbox, shell, storeOf } from "./testing/harness.ts"
+import { hookFor, logged, REBUILT_APP, sandbox, shell, storeOf } from "./testing/harness.ts"
 import { transcript } from "./testing/transcript.ts"
 
 /** A Watched repo on `main`, with a way to record Sessions there and to search it. */
@@ -255,11 +255,11 @@ describe("rocky search", () => {
     expect((await search("lighthouse")).output.split("\n")[1]).toBe("    /rocky record lighthouse")
   })
 
-  it.each<[string, (index: string) => void]>([
-    ["is missing", (index) => rmSync(index)],
-    ["is not a database", (index) => writeFileSync(index, "not a database, not at all")],
-    ["has damaged tables", (index) => writeFileSync(index, readFileSync(index).fill(0xff, 4096))],
-  ])("rebuilds the index first when it %s", async (_case, damage) => {
+  it.each<[string, (index: string) => void, string[]]>([
+    ["is missing", (index) => rmSync(index), []],
+    ["is not a database", (index) => writeFileSync(index, "not a database, not at all"), [REBUILT_APP]],
+    ["has damaged tables", (index) => writeFileSync(index, readFileSync(index).fill(0xff, 4096)), [REBUILT_APP]],
+  ])("rebuilds the index first when it %s, and logs it only when it was damaged", async (_case, damage, log) => {
     const { box, dir, session: start, search } = await watched()
     await hookFor(box, start())
     const before = await search("goodbye")
@@ -267,6 +267,9 @@ describe("rocky search", () => {
     damage(join(storeOf(box, dir), "index.sqlite"))
 
     expect(await search("goodbye")).toEqual(before)
+    expect(await search("goodbye")).toEqual(before)
+
+    expect(logged(box)).toEqual(log)
   })
 
   it("finds nothing, and stores nothing, in a Repo with no Session", async () => {

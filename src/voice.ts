@@ -240,7 +240,8 @@ export const voice = {
     `${BAD} Mark what, question? Fix: run rocky mark <secret|personal|client> <text> [<repo folder>], or give - as the text and write it to stdin.`,
   noHome: () => `${BAD} HOME is not set, so rocky has nowhere to keep its store. Fix: set HOME, then run it again.`,
 
-  // Lines in rocky's log, one per hook error. They never quote the payload, which may hold secrets.
+  // Lines in rocky's log, one per hook error or rebuilt index. They never quote the payload, which may hold secrets.
+  indexRebuilt: (name: string) => `rocky rebuilt the Index of ${name}: it was damaged.`,
   hookNotJson: (event: string, bytes: number) => `rocky hook ${event}: the payload is not valid JSON (${bytes} bytes).`,
   hookNotObject: (event: string) => `rocky hook ${event}: the payload is not a JSON object.`,
   hookNoSession: (event: string) => `rocky hook ${event}: the payload names no session id with its transcript path.`,

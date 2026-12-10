@@ -106,6 +106,21 @@ export async function hookFor(
   expect(existsSync(log) && readFileSync(log, "utf8")).toBe(false)
 }
 
+/** The lines of rocky's log under HOME, without their times. */
+export function logged({ home }: Sandbox): string[] {
+  const log = join(home, ".local/share/rocky/rocky.log")
+  return existsSync(log) ? readFileSync(log, "utf8").split("\n").slice(0, -1).map((line) => line.replace(/^\S+ /, "")) : []
+}
+
+/** The ways a test damages a store's index, so that SQLite fails on it with SQLITE_NOTADB or SQLITE_CORRUPT. */
+export const DAMAGES: [string, (index: string) => void][] = [
+  ["is not a database", (index) => writeFileSync(index, "not a database, not at all")],
+  ["has damaged tables", (index) => writeFileSync(index, readFileSync(index).fill(0xff, 4096))],
+]
+
+/** The line rocky logs when it rebuilt the damaged index of the Repo `app`. */
+export const REBUILT_APP = "rocky rebuilt the Index of app: it was damaged."
+
 /** Every path in a repo, `.git` included, with each file's content. */
 export function everythingIn(dir: string): [string, string][] {
   return readdirSync(dir, { recursive: true, encoding: "utf8" })
