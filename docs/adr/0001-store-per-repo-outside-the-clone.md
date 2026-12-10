@@ -15,3 +15,4 @@ Each **Repo** gets its own store in the user's data folder, not inside the clone
 - A forked repo shares its store with the original, because both have the same first commit.
 - A repo with no commits has no key yet. rocky keeps its sessions by folder path and moves them when the first commit appears.
 - A session that changes several repos is copied in full into each one, so every store stays self-contained for sharing.
+- A damaged **Index** is rebuilt by the first command or hook that finds it.

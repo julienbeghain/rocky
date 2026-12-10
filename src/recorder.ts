@@ -1,0 +1,250 @@
+// The Recorder: the single writer to the Store. Every event that may change
+// what rocky keeps goes through `handle`; marks asked for go through `rescan` and
+// `markByHand`.
+import { randomBytes } from "node:crypto"
+import { dirname, join } from "node:path"
+
+import { type Opening, openingOf, readSession, type SessionEvent, type ToolCall, type TranscriptFile, transcriptFiles } from "./claude-code.ts"
+import { type CommitRun, commitRun, type Edit, type Hunk, hunksOf, ranCommit, second, type TurnEdit, withUncommittedEdits } from "./linker.ts"
+import { detector, type HandMark, handDetector } from "./marks.ts"
+import { anchorOf, findRepos, type FoundRepo, memo, realPath, type Repo, worktreesOf } from "./repo.ts"
+import {
+  addHandMark,
+  addMarks,
+  answerFor,
+  clientRules,
+  commitsLinkedTo,
+  handMarks,
+  hasSession,
+  isRequested,
+  lastMoves,
+  linkCommit,
+  linkedCommit,
+  listUnrecorded,
+  requestedFolders,
+  sessionIds,
+  sessionTimes,
+  setLastMove,
+  type Snapshot,
+  storedEdits,
+  storeSession,
+} from "./store.ts"
+import { type Commit, commitsSeen, inOneOrder, linesAdded, madeCommit, type Move, movesOf, type SeenCommit, stillHeld } from "./watcher.ts"
+
+/** A Session starting in `cwd`. */
+type SessionStart = { kind: "session-start"; cwd: string }
+
+/**
+ * A request to record a Session in `repo`, whatever it edits: an agent's Snapshot
+ * of its own Session (`by-hand`), with its Note, or an unrecorded Session the owner
+ * `picked`. A picked one gets no Snapshot: where `repo` stands now is not its place.
+ */
+type RecordRequest = Omit<SessionEvent, "kind" | "cwd"> & { repo: Repo } & ({ kind: "by-hand"; note: string } | { kind: "picked" })
+
+/**
+ * Stores the Session in full, its Subagent runs included, in each Repo it
+ * belongs to. Every event but a turn end and a pick also adds a Snapshot, taken at
+ * `now`, to each Repo's copy. Returns those Snapshots. Any other Repo the Session
+ * started in or edited lists it as unrecorded, so that the owner can still pick it.
+ * Every event, a session start included, then links the commits made since the last one.
+ * What is sensitive in the new lines is marked last, so that a failed scan costs
+ * nothing else.
+ */
+export function handle(event: SessionStart | SessionEvent | RecordRequest, home: string, now: string): Snapshot[] {
+  if (event.kind === "session-start") {
+    for (const repo of findRepos([event.cwd])) linkCommits(home, repo, null)
+    return []
+  }
+  const files = transcriptFiles(event)
+  const session = readSession(files)
+  const opening = openingOf(session)
+  const changes = sessionChanges(session.turns.flatMap((turn) => turn.calls), home, now)
+  const seen =
+    "repo" in event
+      ? [{ repo: findRepos([event.repo.folder, ...foldersOf(changes)])[0]!, recorded: true }]
+      : reposSeen(event, opening, changes, home)
+  const folders = [...changes.edited, ...(opening ? [opening.folder] : [])]
+  // Every copy is stored before any commit is linked, so that no repo's history costs another its Transcript.
+  const copies = forEachRepo(seen, ({ repo, recorded }) => {
+    if (recorded) {
+      const since = judgedSince(changes.runs, sessionTimes(home, repo).get(event.session)?.ended ?? session.started ?? now)
+      return { repo, current: { id: event.session, runs: changes.runs, since }, snapshot: record(event, repo, files, home, now) }
+    }
+    if (opening && folders.some((folder) => repo.tops.has(folder))) {
+      listUnrecorded(home, repo, { id: event.session, ...opening, transcript: event.transcript })
+    }
+    return { repo, current: null, snapshot: null }
+  })
+  const linked = forEachRepo(copies.done, ({ repo, current }) => linkCommits(home, repo, current))
+  const recorded = copies.done.flatMap(({ repo, current }) => (current ? repo : []))
+  const marked = forEachRepo(recorded, (repo) => markNew(event.session, repo, home))
+  const errors = [...copies.errors, ...linked.errors, ...marked.errors]
+  if (errors.length > 0) throw errors[0]
+  return copies.done.flatMap(({ snapshot }) => snapshot ?? [])
+}
+
+/** Does the `work` for each Repo, so that a failure in one, such as a damaged index, does not stop the others. */
+function forEachRepo<Item, Done>(items: Item[], work: (item: Item) => Done): { done: Done[]; errors: unknown[] } {
+  const done: Done[] = []
+  const errors: unknown[] = []
+  for (const item of items) {
+    try {
+      done.push(work(item))
+    } catch (error) {
+      errors.push(error)
+    }
+  }
+  return { done, errors }
+}
+
+/** Stores the Session in a Repo, with the Snapshot the event calls for, and returns it. */
+function record(event: SessionEvent | RecordRequest, repo: Repo, files: TranscriptFile[], home: string, now: string): Snapshot | null {
+  const { kind, session: id, transcript } = event
+  const requested = "repo" in event ? event.repo.folder : undefined
+  const note = kind === "by-hand" ? { note: event.note } : {}
+  const silent = kind === "turn-end" || kind === "picked"
+  const snapshot = silent ? null : { id: newId(), at: now, kind, anchor: anchorOf(repo.folder), ...note }
+  storeSession(home, repo, { id, transcript, requested }, files, snapshot)
+  return snapshot
+}
+
+function newId(): string {
+  return randomBytes(6).toString("hex")
+}
+
+/** What a Session did that can change a Repo, the latest first: the folders it edited files in, and its `git commit` runs. */
+type Changes = { edited: string[]; runs: CommitRun[] }
+
+function sessionChanges(calls: ToolCall[], home: string, now: string): Changes {
+  const latest = calls.sort((a, b) => (b.at ?? "").localeCompare(a.at ?? ""))
+  return { edited: latest.flatMap((call) => (call.file ? dirname(call.file) : [])), runs: latest.flatMap((call) => commitRun(call, home, now) ?? []) }
+}
+
+function foldersOf({ edited, runs }: Changes): string[] {
+  return [...edited, ...runs.flatMap((run) => run.folders)]
+}
+
+/**
+ * The Repos a Session edited, committed in, started or runs in, or is recorded in on request.
+ * It is `recorded` in each Watched repo it edited a file or made a commit in, and
+ * in each Repo a request named. A Repo is seen from the clone or worktree the
+ * Session edited last, else from the one the request named.
+ */
+function reposSeen({ session, cwd }: SessionEvent, opening: Opening | null, changes: Changes, home: string): { repo: FoundRepo; recorded: boolean }[] {
+  const { edited, runs } = changes
+  const folders = [...edited, ...requestedFolders(home, session), ...foldersOf(changes), cwd, opening?.folder].filter((folder) => typeof folder === "string")
+  const changed = (repo: FoundRepo) =>
+    edited.some((folder) => repo.tops.has(folder)) ||
+    // Its commit may no longer show in a reflog, once the worktree is removed.
+    hasSession(home, repo, session) ||
+    (runs.length > 0 && knownWorktrees(home, repo).some((worktree) => committedIn(worktree, repo, runs)))
+  return findRepos(folders).map((repo) => ({
+    repo,
+    recorded: isRequested(home, repo, session) || (answerFor(home, repo) === "watch" && changed(repo)),
+  }))
+}
+
+function committedIn(worktree: string, repo: FoundRepo, runs: CommitRun[]): boolean {
+  return movesOf(worktree).some((move) => madeCommit(move) && runs.some((run) => ranCommit(run, move, worktree, repo.tops)))
+}
+
+/** The worktrees of the clones that the event's folders are in, and of the Repo's other clones that rocky has seen. */
+function knownWorktrees(home: string, repo: FoundRepo): string[] {
+  const own = worktreesOf(repo.tops.values())
+  const others = Object.keys(lastMoves(home, repo)).filter((worktree) => !own.includes(worktree))
+  // Another repo may be at that path by now.
+  const same = findRepos(others).filter(({ root }) => root === repo.root)
+  return worktreesOf([...own, ...same.flatMap(({ tops }) => [...tops.values()])])
+}
+
+/** The Session an event is about, with its `git commit` runs, and the time since when the commits are judged with them. */
+type Current = { id: string; runs: CommitRun[]; since: string }
+
+/** The last time a Session's copy held before an event, or the start of a run that was still going then, as a background Subagent run can be. */
+function judgedSince(runs: CommitRun[], copied: string): string {
+  return [copied, ...runs.flatMap(({ from, to }) => (to >= copied ? from : []))].sort()[0]!
+}
+
+/**
+ * Links the commits made in a Repo's worktrees since rocky last looked. Those
+ * made after the `current` Session's last copy are judged again: when another
+ * event saw them first, the store did not hold this Session's work yet.
+ */
+function linkCommits(home: string, repo: FoundRepo, current: Current | null): void {
+  const starts = [...sessionTimes(home, repo).values()].map(({ started }) => started)
+  if (starts.length === 0) return
+  const earliest = starts.sort()[0]!
+  const before = lastMoves(home, repo)
+  const worktrees = knownWorktrees(home, repo).map((worktree) => {
+    const moves = movesOf(worktree)
+    const last = before[worktree]
+    const seen = moves.findLastIndex((move) => move.sha === last?.sha && move.at === last.at && move.action === last.action)
+    const isNew = ({ at }: Move, i: number) => at >= second(earliest) && (i > seen || (current !== null && at >= second(current.since)))
+    return { worktree, moves, commits: commitsSeen(worktree, moves, isNew), moved: seen < moves.length - 1 }
+  })
+  const edits = new Map(worktrees.flatMap(({ worktree, moves, commits }) => (commits.length > 0 ? [[worktree, editsIn(home, repo, moves)] as const] : [])))
+  for (const commit of inOneOrder(worktrees.map(({ commits }) => commits))) linkSessions(home, repo, commit, edits.get(commit.worktree)!, current)
+  for (const { worktree, moves, moved } of worktrees) if (moved) setLastMove(home, repo, worktree, moves.at(-1)!)
+}
+
+/**
+ * The stored edits that a worktree's commits can hold. One older than the first
+ * move of its HEAD was in another worktree at the same path, except before a
+ * Repo's first commit.
+ */
+function editsIn(home: string, repo: Repo, [first]: Move[]): Edit[] {
+  const from = first && first.action !== "commit (initial)" ? first.at : ""
+  const real = memo(realPath)
+  return storedEdits(home, repo).flatMap((edit) => (second(edit.at) >= from ? { ...edit, file: real(edit.file) } : []))
+}
+
+/**
+ * Links a commit to the Sessions of the commits it rewrites, then to those whose
+ * work it holds. Each of these gets a Snapshot at the commit, unless it was behind
+ * a rewritten one too: it then has its Snapshot there, as when it amends its own commit.
+ */
+function linkSessions(home: string, repo: FoundRepo, commit: SeenCommit, edits: Edit[], current: Current | null): void {
+  const { worktree, made } = commit
+  const old = commit.from.flatMap((sha) => linkedCommit(home, repo, sha) ?? [])
+  // A copy keeps the time of the work: it does not hold the edits made since then.
+  const copy = { ...commit, at: made ? commit.at : (old.at(-1)?.at ?? commit.at) }
+  linkCommit(home, repo, copy, old.flatMap(({ sessions }) => sessions), hunksIn(copy))
+  if (!made) return
+  const ran = current?.runs.some((run) => ranCommit(run, commit, worktree, repo.tops)) ? [current.id] : []
+  const uncommitted = withUncommittedEdits(commit, edits, (session) => stillHeld(commitsLinkedTo(home, repo, session), commit))
+  const snapshot = () => ({ id: newId(), at: commit.at, kind: "commit" as const, anchor: anchorOf(worktree, commit) })
+  linkCommit(home, repo, commit, [...ran, ...uncommitted], hunksIn(commit), snapshot)
+}
+
+/** How to link the lines a commit added to the Turns whose edits wrote them, among the edits of the Sessions linked to it. */
+function hunksIn(commit: Commit): (edits: TurnEdit[]) => Hunk[] {
+  return (edits) => {
+    const real = memo(realPath)
+    const own = edits.map((edit) => ({ ...edit, file: real(edit.file) }))
+    const files = commit.files.filter((file) => own.some((edit) => edit.file === join(commit.worktree, file)))
+    return hunksOf(commit, files.flatMap((file) => linesAdded(commit.worktree, commit.sha, file)), own)
+  }
+}
+
+/** Marks what is sensitive in what a Repo now holds of a Session and has not scanned yet. */
+function markNew(session: string, repo: Repo, home: string): void {
+  addMarks(home, repo, session, detector(clientRules(home), handMarks(home, repo)))
+}
+
+/** Scans every Session in a Repo's store again with the current detectors, and adds the marks they lack. */
+export function rescan(home: string, repo: Repo): { marks: number; sessions: number } {
+  const detect = detector(clientRules(home), handMarks(home, repo))
+  const added = sessionIds(home, repo).map((id) => addMarks(home, repo, id, detect, true).added)
+  return { marks: added.reduce((sum, marks) => sum + marks, 0), sessions: added.length }
+}
+
+/**
+ * Marks a text as sensitive wherever it appears in a Repo's store. The text is
+ * kept first: a Session stored while the others are scanned then looks for it too.
+ */
+export function markByHand(home: string, repo: Repo, mark: HandMark): { places: number; sessions: number } {
+  addHandMark(home, repo, mark)
+  const detect = handDetector([mark])
+  const places = sessionIds(home, repo).map((id) => addMarks(home, repo, id, detect, true).found)
+  return { places: places.reduce((sum, found) => sum + found, 0), sessions: places.filter((found) => found > 0).length }
+}

@@ -16,9 +16,21 @@ _Avoid_: Clone, checkout, project folder
 A **Repo** the owner agreed to have watched. Its **Sessions** that change it are recorded without being asked; in any other **Repo**, a **Session** is recorded only on request.
 _Avoid_: Enabled repo, tracked repo
 
+**Store**:
+A **Repo**'s own folder of plain files, outside its clone, that holds its **Sessions**, **Snapshots**, **Notes** and **Links**. It is the source of truth.
+_Avoid_: Database, archive
+
+**Index**:
+A searchable copy of a **Store**, which rocky can delete and build again from the **Store**'s files at any time.
+_Avoid_: Database, cache
+
 **Session**:
 One conversation with a coding agent, from its start to its end, including its **Subagent runs**.
 _Avoid_: Conversation, trace, chat
+
+**Unrecorded session**:
+A **Session** that started in a **Repo** or edited it, and that rocky did not record there. rocky keeps only how it opened, so that the owner can still pick it.
+_Avoid_: Missed session, skipped session
 
 **Subagent run**:
 A conversation that a **Session** starts to do part of its work. It belongs to that **Session**.
@@ -33,8 +45,12 @@ The complete, unredacted record of a **Session**, as the agent wrote it.
 _Avoid_: Log, history
 
 **Sensitive mark**:
-A note that a span of a **Transcript** holds a secret, personal data or client data. The **Transcript** itself stays whole; the mark decides what is hidden when **Reasoning** is shared.
+A note that a span of a **Transcript** or a **Note** holds a secret, personal data or client data. The text itself stays whole; the mark decides what is hidden when **Reasoning** is shared.
 _Avoid_: Redaction, mask
+
+**Client rule**:
+A client's name that the owner lists, so that it gets a client **Sensitive mark** in every **Repo**.
+_Avoid_: Custom rule, deny list
 
 **Snapshot**:
 A marked point in a **Session**: made by hand, or when a commit appears, before compaction, or when the **Session** ends.
@@ -47,3 +63,11 @@ _Avoid_: Summary, journey
 **Anchor**:
 A **Snapshot**'s place in a **Repo**'s history: the commit it was taken on, its branch, and the last commit that branch shares with the default branch.
 _Avoid_: Empty commit, marker commit
+
+**Link**:
+The tie between a commit and a **Session** behind it: the one that made the commit, or one whose uncommitted edits the commit holds. Each line the commit added also links to the **Turn** whose edit wrote it, when one did. A rewritten commit keeps the **Links** of the old one. A commit that GitHub made when it merged a PR, as a squash merge does, has the **Links** of the PR's original commits.
+_Avoid_: Attribution, association
+
+**Config folder**:
+A user-level Claude Code folder whose `settings.json` holds rocky's hooks: `~/.claude`, the folder `CLAUDE_CONFIG_DIR` names, or a `~/.claude-*` folder with its own settings. A **Repo**'s `.claude/` folder is never one.
+_Avoid_: Profile, Claude home
