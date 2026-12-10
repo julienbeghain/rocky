@@ -1,10 +1,10 @@
-import { writeFileSync } from "node:fs"
+import { readFileSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 
 import { describe, expect, it } from "vitest"
 
 import type { GitHub } from "./github.ts"
-import { gitOn, hookFor, sandbox, storeOf } from "./testing/harness.ts"
+import { gitOn, hookFor, sandbox, shell, storeOf } from "./testing/harness.ts"
 import { transcript } from "./testing/transcript.ts"
 
 /**
@@ -65,6 +65,7 @@ describe("rocky show, on a commit that GitHub squashed from a PR", () => {
     expect(code).toBe(0)
     const stored = join(storeOf(box, dir), "sessions", agent.id, "transcript.jsonl.gz")
     expect(output.split("\n").at(-1)).toBe(`  Raw transcript: gzip -dc '${stored}'`)
+    expect(shell(`gzip -dc '${stored}'`)).toBe(readFileSync(agent.path, "utf8").replace(/\n$/, ""))
   })
 })
 
