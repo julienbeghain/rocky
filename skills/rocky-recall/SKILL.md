@@ -24,7 +24,7 @@ rocky why src/recorder.ts:42
 
 ## rocky show
 
-Lists the sessions behind a commit, with their Snapshots and the Notes on what was decided, rejected, left open and verified. It takes a full or short SHA, or any name git knows, such as `HEAD~2`.
+Lists the sessions behind a commit, with their Snapshots and the Notes on what was decided, rejected, left open and verified. It takes a full or short SHA, or any name git knows, such as `HEAD~2`. On a commit that GitHub made when it merged a PR, such as a squash merge, rocky asks GitHub through `gh` and answers from the PR's original commits; `rocky why` does the same for a line of that commit.
 
 Use it when you review a PR or a commit: run it on each of the PR's commits (`gh pr view <number> --json commits`), then weigh the change against the reasons it shows.
 
