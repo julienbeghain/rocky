@@ -349,8 +349,19 @@ export function addMarks(home: string, repo: Repo, id: string, detect: Detector,
 
 const placeOf = ({ line, start, end, kind }: Mark) => `${line} ${start} ${end} ${kind}`
 
-/** A row of the index's `texts`, without its text: a Session's title, a Turn, or a Note with the id of its Snapshot and the Turn it was taken in. */
-type TextRow = { kind: "session" | "turn" | "note"; session: string; run: string; turn: number | null; snapshot: string | null; at: string | null }
+/**
+ * A row of the index's `texts`, without its text: a Session's title, a Turn with
+ * the `lines` it spans in its Transcript file, or a Note with the id of its Snapshot and the Turn it was taken in.
+ */
+type TextRow = {
+  kind: "session" | "turn" | "note"
+  session: string
+  run: string
+  turn: number | null
+  snapshot: string | null
+  at: string | null
+  lines: Turn["lines"] | null
+}
 
 /** A Session, Turn or Note that matches a search, with the words around the match and the Snapshot that gives its place. */
 export type Hit = Omit<TextRow, "snapshot"> & { excerpt: string; snapshot: Snapshot | null }
@@ -382,12 +393,16 @@ function findTexts(store: string, query: string, limit: number): Hit[] {
         ORDER BY rank, at DESC, session, run, turn, snapshot LIMIT ?`
       )
       .all(match, limit)
-  ) as (TextRow & { excerpt: string })[]
-  return rows.map((row) => ({ ...row, snapshot: snapshotFor(row, snapshotsOf(store, row.session)) }))
+  ) as (Omit<TextRow, "lines"> & { lines: string | null; excerpt: string })[]
+  return rows.map((row) => ({
+    ...row,
+    lines: row.lines === null ? null : JSON.parse(row.lines),
+    snapshot: snapshotFor(row, snapshotsOf(store, row.session)),
+  }))
 }
 
 /** The Snapshot that gives a text its place, among its Session's: a Note's own, the first after a Turn started, else the last. */
-function snapshotFor({ kind, snapshot, at }: TextRow, snapshots: Snapshot[]): Snapshot | null {
+function snapshotFor({ kind, snapshot, at }: Pick<TextRow, "kind" | "snapshot" | "at">, snapshots: Snapshot[]): Snapshot | null {
   if (kind === "note") return snapshots.find(({ id }) => id === snapshot) ?? null
   return snapshots.find((taken) => kind === "turn" && at !== null && taken.at >= at) ?? snapshots.at(-1) ?? null
 }
@@ -534,7 +549,7 @@ function append(file: string, lines: Buffer, copied: Copied = { source: 0, store
 }
 
 /** Bump when the index's tables change: an index of another version is rebuilt from the files. */
-const INDEX_VERSION = 4
+const INDEX_VERSION = 5
 
 const INDEX_TABLES = `
   DROP TABLE IF EXISTS sessions;
@@ -552,7 +567,7 @@ const INDEX_TABLES = `
     PRIMARY KEY (session, run, id)
   );
   CREATE VIRTUAL TABLE texts USING fts5 (
-    text, kind UNINDEXED, session UNINDEXED, run UNINDEXED, turn UNINDEXED, snapshot UNINDEXED, at UNINDEXED
+    text, kind UNINDEXED, session UNINDEXED, run UNINDEXED, turn UNINDEXED, snapshot UNINDEXED, at UNINDEXED, lines UNINDEXED
   );
   INSERT INTO texts (texts, rank) VALUES ('secure-delete', 1);
   CREATE TABLE commits (session TEXT NOT NULL, sha TEXT NOT NULL, PRIMARY KEY (session, sha));
@@ -614,16 +629,17 @@ function indexSession(db: DatabaseSync, store: string, id: string): void {
 
 /** Adds what `rocky search` finds of a Session to the index: its title, its Turns and its Notes. */
 function indexTexts(db: DatabaseSync, id: string, { title, started, turns }: Session, snapshots: Snapshot[]): void {
-  const insert = db.prepare("INSERT INTO texts VALUES (?, ?, ?, ?, ?, ?, ?)")
-  const add = (text: string, { kind, run, turn, snapshot, at }: Omit<TextRow, "session">) => insert.run(text, kind, id, run, turn, snapshot, at)
-  if (title) add(title, { kind: "session", run: "", turn: null, snapshot: null, at: started })
-  for (const { run, turn, at, prompt, work } of turns) {
+  const insert = db.prepare("INSERT INTO texts VALUES (?, ?, ?, ?, ?, ?, ?, ?)")
+  const add = (text: string, { kind, run, turn, snapshot, at, lines }: Omit<TextRow, "session">) =>
+    insert.run(text, kind, id, run, turn, snapshot, at, lines && JSON.stringify(lines))
+  if (title) add(title, { kind: "session", run: "", turn: null, snapshot: null, at: started, lines: null })
+  for (const { run, turn, at, prompt, work, lines } of turns) {
     const said = work.filter((step) => typeof step === "string")
-    add([typed(prompt), ...said].join("\n"), { kind: "turn", run: run ?? "", turn, snapshot: null, at })
+    add([typed(prompt), ...said].join("\n"), { kind: "turn", run: run ?? "", turn, snapshot: null, at, lines })
   }
   for (const { id: snapshot, at, note } of snapshots) {
     const during = turns.findLast((turn) => turn.run === null && turn.at !== null && turn.at <= at)
-    if (note !== undefined) add(note, { kind: "note", run: "", turn: during?.turn ?? null, snapshot, at })
+    if (note !== undefined) add(note, { kind: "note", run: "", turn: during?.turn ?? null, snapshot, at, lines: null })
   }
 }
 

@@ -211,12 +211,13 @@ function recordPicked(id: string, sessions: ListedSession[], { home, repo }: { h
   return { output: voice.sessionRecorded(id, repo.name), code: 0 }
 }
 
-/** Lists the Snapshots of the Repo that holds `folder` (the cwd by default), in time order, with their Notes. */
+/** Lists the Snapshots of the Repo that holds `folder` (the cwd by default), in time order, with their Notes and their Sessions' Transcripts. */
 function log(folder: string | undefined, io: Io): Result {
   const found = repoArgument("log", folder, io)
   if ("code" in found) return found
-  const snapshots = storedSnapshots(found.home, found.repo)
-  return { output: snapshots.length > 0 ? snapshots.map(voice.snapshotEntry).join("\n") : voice.noSnapshots(found.repo.name), code: 0 }
+  const { home, repo } = found
+  const snapshots = storedSnapshots(home, repo).map((snapshot) => ({ ...snapshot, transcript: storedTranscript(home, repo, snapshot.session, null) }))
+  return { output: snapshots.length > 0 ? snapshots.map(voice.snapshotEntry).join("\n") : voice.noSnapshots(repo.name), code: 0 }
 }
 
 /** Lists the Sessions behind a commit of the Repo that holds `folder` (the cwd by default), with their Snapshots and Notes. */
@@ -229,9 +230,7 @@ function show(name: string | undefined, folder: string | undefined, io: Io): Res
   if (!sha) return { output: voice.noSuchCommit(name, repo.name), code: 1 }
   const links = linksOf(found, sha, io.github)
   if ("code" in links) return links
-  const snapshots = storedSnapshots(home, repo)
-  const sessions = links.commit.sessions.map((id) => ({ id, snapshots: snapshots.filter(({ session }) => session === id) }))
-  return { output: voice.behindCommit(links.of, sessions), code: 0 }
+  return { output: voice.behindCommit(links.of, sessionsBehind(found, links.commit)), code: 0 }
 }
 
 /**
@@ -318,13 +317,17 @@ function committed(found: Found, blamed: Blamed & { sha: string }, place: FileLi
     const raw = { file: storedTranscript(home, repo, hunk.session, hunk.run), zipped: true }
     return { output: voice.turnFound({ ...place, commit: from, session: hunk.session, ...spoken(turn, turns), wrote: hunk.call, raw }), code: 0 }
   }
+  return { output: voice.noTurnFound(place, from, sessionsBehind(found, commit)), code: 0 }
+}
+
+/** The Sessions behind a commit, each with its Snapshots and its main Transcript file in the store. */
+function sessionsBehind({ home, repo }: Found, commit: LinkedCommit) {
   const snapshots = storedSnapshots(home, repo)
-  const sessions = commit.sessions.map((id) => ({
+  return commit.sessions.map((id) => ({
     id,
     snapshots: snapshots.filter(({ session }) => session === id),
     transcript: storedTranscript(home, repo, id, null),
   }))
-  return { output: voice.noTurnFound(place, from, sessions), code: 0 }
 }
 
 /** The lines of a file, or null when it does not exist. */
@@ -364,18 +367,24 @@ function spoken(turn: Turn, turns: Turn[]): { turn: Turn; askedIn?: number } {
 
 const SEARCH_HITS = 20
 
-/** Lists the 20 best matches for a text among the Sessions, Turns and Notes of the Repo that holds `--repo` (the cwd by default). */
+/**
+ * Lists the 20 best matches for a text among the Sessions, Turns and Notes of
+ * the Repo that holds `--repo` (the cwd by default), each with its Transcript file.
+ */
 function searchRepo(args: string[], io: Io): Result {
   const options = parse(args, ["repo"])
   const text = options?.positionals.join(" ").trim()
   if (!options || !text) return { output: voice.searchUsage(), code: 1 }
   const found = repoArgument("search", options.values.repo, io)
   if ("code" in found) return found
+  const { home, repo } = found
   // One more than shown, to know whether there are more.
-  const hits = search(found.home, found.repo, text, SEARCH_HITS + 1)
-  if (hits.length === 0) return { output: voice.noHits(text, found.repo.name), code: 0 }
+  const hits = search(home, repo, text, SEARCH_HITS + 1)
+  if (hits.length === 0) return { output: voice.noHits(text, repo.name), code: 0 }
   const more = hits.length > SEARCH_HITS ? [voice.moreHits(SEARCH_HITS)] : []
-  return { output: [...hits.slice(0, SEARCH_HITS).map(voice.hit), ...more].join("\n"), code: 0 }
+  // A Turn of a Subagent run is in that run's file; any other match, in the Session's main one.
+  const shown = hits.slice(0, SEARCH_HITS).map((hit) => voice.hit({ ...hit, transcript: storedTranscript(home, repo, hit.session, hit.run || null) }))
+  return { output: [...shown, ...more].join("\n"), code: 0 }
 }
 
 /** Rebuilds the index of the Repo that holds `folder` (the cwd by default) from its store files. */

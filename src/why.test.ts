@@ -1,10 +1,9 @@
-import { execFileSync } from "node:child_process"
 import { mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 
 import { describe, expect, it } from "vitest"
 
-import { gitOn, hookFor, sandbox, storeOf } from "./testing/harness.ts"
+import { gitOn, hookFor, sandbox, shell, storeOf } from "./testing/harness.ts"
 import { fixtureSession, transcript } from "./testing/transcript.ts"
 
 /** A Watched repo on `main`, with Sessions and git commands that share one clock. */
@@ -262,11 +261,6 @@ describe("rocky why, on a line not committed yet", () => {
     })
   })
 })
-
-/** What a shell command prints, without its last newline. */
-function shell(command: string): string {
-  return execFileSync("bash", ["-c", command], { encoding: "utf8" }).replace(/\n$/, "")
-}
 
 describe("a linked commit's file", () => {
   it("holds the lines each Turn wrote, by file, as hunks", async () => {

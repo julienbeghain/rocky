@@ -118,6 +118,11 @@ export function storeOf({ home, git }: Sandbox, dir: string): string {
   return join(home, ".local/share/rocky/blip-a", git(dir, "rev-list", "--max-parents=0", "HEAD"))
 }
 
+/** What a shell command prints, without its last newline. */
+export function shell(command: string): string {
+  return execFileSync("bash", ["-c", command], { encoding: "utf8" }).replace(/\n$/, "")
+}
+
 /** A stored file, decompressed. */
 export function unzipped(file: string): string {
   return gunzipSync(readFileSync(file)).toString("utf8")

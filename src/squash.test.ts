@@ -1,10 +1,10 @@
-import { writeFileSync } from "node:fs"
+import { readFileSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 
 import { describe, expect, it } from "vitest"
 
 import type { GitHub } from "./github.ts"
-import { gitOn, hookFor, sandbox } from "./testing/harness.ts"
+import { gitOn, hookFor, sandbox, shell, storeOf } from "./testing/harness.ts"
 import { transcript } from "./testing/transcript.ts"
 
 /**
@@ -56,13 +56,16 @@ async function squashed() {
 }
 
 describe("rocky show, on a commit that GitHub squashed from a PR", () => {
-  it("lists the Sessions behind the PR's original commits", async () => {
-    const { squash, originals, show } = await squashed()
+  it("lists the Sessions behind the PR's original commits, with a way to each raw Transcript", async () => {
+    const { box, dir, agent, squash, originals, show } = await squashed()
 
     const { output, code } = await show(squash)
     const [, ...sessions] = (await show(originals[1]!)).output.split("\n")
     expect(output).toBe([`Amaze! Commit ${squash.slice(0, 10)} of app (merged from PR #7 on GitHub) has 1 session behind it.`, ...sessions].join("\n"))
     expect(code).toBe(0)
+    const stored = join(storeOf(box, dir), "sessions", agent.id, "transcript.jsonl.gz")
+    expect(output.split("\n").at(-1)).toBe(`  Raw transcript: gzip -dc '${stored}'`)
+    expect(shell(`gzip -dc '${stored}'`)).toBe(readFileSync(agent.path, "utf8").replace(/\n$/, ""))
   })
 })
 

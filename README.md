@@ -76,6 +76,8 @@ rocky log [<repo folder>]       # the repo's Snapshots, oldest first, with their
 rocky petrova [<repo folder>]   # the same
 ```
 
+Each Snapshot ends with the command that prints its session's raw transcript, `Raw transcript: gzip -dc '…/transcript.jsonl.gz'`.
+
 ## Commits
 
 rocky links each commit to the sessions behind it, with no git hook, trailer, note or ref. At each turn end and session start in a repo (and before compaction, at session end, and when a session is recorded on request), it reads the reflog of `HEAD` in each worktree of each clone it knows, and looks at the commits made since the last time. So a commit you make from a terminal is linked at the next turn end of an open session, or at the next session start. A commit links to:
@@ -91,7 +93,7 @@ Four cases are not covered. A commit that a script makes is linked only by the e
 rocky show <sha> [<repo folder>]   # the sessions behind a commit, with all their Snapshots and Notes
 ```
 
-`<sha>` can be short, or any name git knows, such as `HEAD~2`. When a commit has no session behind it, rocky asks GitHub whether it merged a PR as that commit (see **Squash merges**), and otherwise says so.
+Each session ends with the command that prints its raw transcript. `<sha>` can be short, or any name git knows, such as `HEAD~2`. When a commit has no session behind it, rocky asks GitHub whether it merged a PR as that commit (see **Squash merges**), and otherwise says so.
 
 ## Why
 
@@ -165,9 +167,10 @@ It finds the repo's recorded sessions by their title, their turns by the prompt 
 ```
 2026-12-07T12:01:00.000Z  Note  session 3f2a…, turn 2  snapshot 3fa9c1d2e4b5  main at 086b11eb1a, merge-base 086b11eb1a
     Decided: teal. Rejected: salmon, too loud.
+  Raw transcript: gzip -dc '…/sessions/3f2a…/transcript.jsonl.gz'
 ```
 
-Each match shows its time, what it is (Session, Turn or Note), its session and turn, a Snapshot with its Anchor, and the words around the match. A Note has its own Snapshot, and the turn it was taken in. A turn has the first Snapshot after it started, or else the session's last one; a session has its last one.
+Each match shows its time, what it is (Session, Turn or Note), its session and turn, a Snapshot with its Anchor, the words around the match, and the command that prints its raw transcript: for a turn, only that turn's lines, from its subagent run's transcript when it is in one; for a session or a Note, the session's whole transcript. A Note has its own Snapshot, and the turn it was taken in. A turn has the first Snapshot after it started, or else the session's last one; a session has its last one.
 
 ## Recall skill
 
@@ -214,7 +217,7 @@ In a commit's file, `at` is when the commit was made, and a commit that a rebase
 
 Every folder in the store is readable only by you (700), and every file too (600).
 
-`index.sqlite` has five tables, rebuilt from the files at any time: `sessions` (id, agent, cwd, started, ended), `turns` (session, run, turn, at, prompt), `tool_calls` (session, run, turn, id, tool, file, ended, added), `commits` (session, sha) and `texts`, the full-text table behind `rocky search` (text, kind, session, run, turn, snapshot, at). `run` is empty for the main transcript and `agent-<id>` for a subagent run; `file` is the file a tool call edited, `ended` is when its result came back, and `added` is the lines the edit added, as a JSON list. Delete the index whenever you like:
+`index.sqlite` has five tables, rebuilt from the files at any time: `sessions` (id, agent, cwd, started, ended), `turns` (session, run, turn, at, prompt), `tool_calls` (session, run, turn, id, tool, file, ended, added), `commits` (session, sha) and `texts`, the full-text table behind `rocky search` (text, kind, session, run, turn, snapshot, at, lines). `run` is empty for the main transcript and `agent-<id>` for a subagent run; `file` is the file a tool call edited, `ended` is when its result came back, and `added` is the lines the edit added, as a JSON list. A turn's `lines` are its first and last line in its transcript, from 1, as a JSON list. Delete the index whenever you like:
 
 ```sh
 rocky reindex [<repo folder>]   # "Amaze! Index rebuilt for human-hum: 12 sessions."
