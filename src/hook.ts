@@ -14,7 +14,8 @@ import { voice } from "./voice.ts"
  * Reads the hook payload from `stdin`, and returns what the hook prints: at
  * SessionStart in a Repo with no answer, context that asks the watch question.
  * At a turn end (Stop), before compaction (PreCompact) and at SessionEnd, the
- * Recorder stores the Session; `now` dates the Snapshot it may take.
+ * Recorder stores the Session; `now` dates the Snapshot it may take. At each of
+ * them, the Recorder also links the commits made since the last one.
  */
 export async function hook(
   event: string | undefined,
@@ -32,7 +33,16 @@ export async function hook(
       return fail(home, voice.hookNotJson(event, Buffer.byteLength(input)))
     }
     if (!isObject(payload)) return fail(home, voice.hookNotObject(event))
-    if (event === "session-start") return watchQuestion(payloadCwd(payload), home)
+    if (event === "session-start") {
+      const cwd = payloadCwd(payload)
+      try {
+        if (cwd && home) handle({ kind: "session-start", cwd }, home, now)
+      } catch (error) {
+        // The watch question does not need the index that linking does.
+        log(home, voice.hookFailed(event, error))
+      }
+      return watchQuestion(cwd, home)
+    }
     const session = sessionEvent(event, payload)
     if (!session) return fail(home, voice.hookNoSession(event))
     if (home) handle(session, home, now)

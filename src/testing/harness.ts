@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process"
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs"
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { dirname, join } from "node:path"
 import { Readable } from "node:stream"
@@ -8,6 +8,7 @@ import { gunzipSync } from "node:zlib"
 import { expect } from "vitest"
 
 import { main } from "../main.ts"
+import { type Clock, gitEnv } from "./clock.ts"
 
 /** A temp HOME to run rocky against, so no test touches the owner's own config. */
 export function sandbox() {
@@ -50,11 +51,25 @@ export function sandbox() {
   return { home, run, write, read, repo, git }
 }
 
-/** Runs git in `dir` as a test user, and returns its trimmed output. */
+/**
+ * Runs git in `dir` as a test user, and returns its trimmed output. The reflog
+ * dates it an hour before the Transcripts that tests write, so that no Session
+ * has edits yet; `gitOn` sets another time.
+ */
 function git(dir: string, ...args: string[]): string {
+  return runGit(dir, { GIT_COMMITTER_DATE: "2026-12-07T11:00:00Z" }, args)
+}
+
+/** git on a test's clock, to place its commits between the lines of a Transcript on the same clock. */
+export function gitOn(clock: Clock) {
+  return (dir: string, ...args: string[]) => runGit(dir, gitEnv(clock), args)
+}
+
+function runGit(dir: string, env: Record<string, string>, args: string[]): string {
   return execFileSync("git", ["-c", "user.name=Test", "-c", "user.email=test@example.com", ...args], {
     cwd: dir,
     encoding: "utf8",
+    env: { ...process.env, ...env },
     stdio: ["ignore", "pipe", "ignore"],
   }).trim()
 }
@@ -63,14 +78,15 @@ export type Sandbox = ReturnType<typeof sandbox>
 
 /** What Claude Code adds to the payload of each hook event that a Session's Transcript comes with. */
 const HOOK_PAYLOADS = {
+  "session-start": { hook_event_name: "SessionStart", source: "startup" },
   stop: { hook_event_name: "Stop", stop_hook_active: false },
   "pre-compact": { hook_event_name: "PreCompact", trigger: "auto", custom_instructions: null },
   "session-end": { hook_event_name: "SessionEnd", reason: "other" },
 }
 
 /**
- * Runs the hook Claude Code runs when a turn ends (Stop), before compaction or
- * when the Session ends, at the time `now` when given, and checks it stayed silent.
+ * Runs the hook Claude Code runs when a Session starts, a turn ends (Stop),
+ * before compaction or when the Session ends, at the time `now` when given, and checks it stayed silent.
  */
 export async function hookFor(
   { home, run }: Sandbox,
@@ -83,6 +99,13 @@ export async function hookFor(
   expect(await run(["hook", event], { stdin: JSON.stringify(payload), env })).toEqual({ output: "", code: 0 })
   const log = join(home, ".local/share/rocky/rocky.log")
   expect(existsSync(log) && readFileSync(log, "utf8")).toBe(false)
+}
+
+/** Every path in a repo, `.git` included, with each file's content. */
+export function everythingIn(dir: string): [string, string][] {
+  return readdirSync(dir, { recursive: true, encoding: "utf8" })
+    .sort()
+    .map((path) => [path, statSync(join(dir, path)).isFile() ? readFileSync(join(dir, path), "base64") : "folder"])
 }
 
 /** A Repo's store folder, named by its root commit. */

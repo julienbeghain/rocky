@@ -17,12 +17,14 @@ import {
 import { hook } from "./hook.ts"
 import { KINDS } from "./marks.ts"
 import { handle, markByHand, rescan } from "./recorder.ts"
-import { findRepo, type Repo } from "./repo.ts"
+import { commitNamed, findRepo, type Repo } from "./repo.ts"
 import {
   type Answer,
   checkStores,
   forget,
   hasSession,
+  linkedCommit,
+  linkedSha,
   type ListedSession,
   pendingSessions,
   reindex,
@@ -62,6 +64,8 @@ export async function main(argv: string[], io: Io): Promise<Result> {
     case "log":
     case "petrova":
       return log(arg, io)
+    case "show":
+      return show(arg, argv[2], io)
     case "search":
       return searchRepo(argv.slice(1), io)
     case "reindex":
@@ -192,6 +196,21 @@ function log(folder: string | undefined, io: Io): Result {
   return { output: snapshots.length > 0 ? snapshots.map(voice.snapshotEntry).join("\n") : voice.noSnapshots(found.repo.name), code: 0 }
 }
 
+/** Lists the Sessions behind a commit of the Repo that holds `folder` (the cwd by default), with their Snapshots and Notes. */
+function show(name: string | undefined, folder: string | undefined, io: Io): Result {
+  if (!name) return { output: voice.showWhich(), code: 1 }
+  const found = repoArgument("show", folder, io)
+  if ("code" in found) return found
+  const { home, repo } = found
+  const sha = commitNamed(repo.folder, name) ?? linkedSha(home, repo, name)
+  if (!sha) return { output: voice.noSuchCommit(name, repo.name), code: 1 }
+  const commit = linkedCommit(home, repo, sha)
+  if (!commit) return { output: voice.noSessionBehind(sha, repo.name), code: 0 }
+  const snapshots = storedSnapshots(home, repo)
+  const sessions = commit.sessions.map((id) => ({ id, snapshots: snapshots.filter(({ session }) => session === id) }))
+  return { output: voice.behindCommit(sha, repo.name, sessions), code: 0 }
+}
+
 const SEARCH_HITS = 20
 
 /** Lists the 20 best matches for a text among the Sessions, Turns and Notes of the Repo that holds `--repo` (the cwd by default). */
@@ -305,10 +324,14 @@ function commandProblems(file: string, shown: Shown): string[] {
   return hasCommand(file) ? [] : [voice.missingCommand(shown(file))]
 }
 
-/** Each store's Sessions that cannot be read, or else its drifted index: reindex works only once every Session can be read. */
+/** Each store's files that cannot be read, or else its drifted index: reindex works only once every file can be read. */
 function storeProblems(home: string, shown: Shown): string[] {
-  return checkStores(home).flatMap(({ name, store, damaged, drifted }) => {
-    if (damaged.length > 0) return damaged.map((folder) => voice.damagedSession(name, shown(folder)))
+  return checkStores(home).flatMap(({ name, store, damaged, damagedCommits, drifted }) => {
+    const unreadable = [
+      ...damaged.map((folder) => voice.damagedSession(name, shown(folder))),
+      ...damagedCommits.map((file) => voice.damagedCommit(name, shown(file))),
+    ]
+    if (unreadable.length > 0) return unreadable
     return drifted ? [voice.driftedIndex(name, shown(store))] : []
   })
 }

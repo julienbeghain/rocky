@@ -16,6 +16,7 @@ const counted = (count: number, noun: string) => `${count} ${noun}${count === 1 
 
 const SNAPSHOT_KINDS: Record<Snapshot["kind"], string> = {
   "by-hand": "by hand",
+  commit: "commit",
   "pre-compact": "before compaction",
   "session-end": "session end",
 }
@@ -26,6 +27,11 @@ const HIT_KINDS: Record<Hit["kind"], string> = { session: "Session", turn: "Turn
 function place({ head, branch, mergeBase }: Anchor): string {
   if (!head) return `${branch}, no commit yet`
   return `${branch ?? "detached"} at ${head.slice(0, 10)}, ${mergeBase ? `merge-base ${mergeBase.slice(0, 10)}` : "no merge-base"}`
+}
+
+/** A Snapshot in one line, then its Note, indented. */
+function snapshotLines({ id, at, kind, anchor, note }: Snapshot, after = ""): string[] {
+  return [`${at}  ${id}  ${SNAPSHOT_KINDS[kind]}  ${place(anchor)}${after}`, ...(note?.split("\n") ?? []).map((line) => `    ${line}`)]
 }
 
 /** A text on one line. */
@@ -47,7 +53,7 @@ export const voice = {
   usage: (command: string | undefined) =>
     `${command === undefined ? "Command, question?" : `Unknown command ${command}, question?`} ` +
     "Commands: rocky install, rocky doctor, rocky watch [<repo folder>], rocky ignore [<repo folder>], " +
-    'rocky snapshot [--repo <repo folder>] --note "<note>", rocky log [<repo folder>], ' +
+    'rocky snapshot [--repo <repo folder>] --note "<note>", rocky log [<repo folder>], rocky show <sha> [<repo folder>], ' +
     'rocky record [<repo folder>] --note "<note>", rocky pending [<repo folder>] [--record <session id>], ' +
     'rocky search "<text>" [--repo <repo folder>], ' +
     "rocky reindex [<repo folder>], rocky forget <session> [<repo folder>] [--yes], " +
@@ -98,9 +104,17 @@ export const voice = {
     taken: (id: string, name: string) =>
       `Fist my bump. This session is recorded in ${name}, with Snapshot ${id}. Later turns are added until it ends.`,
   },
-  snapshotEntry: ({ id, at, kind, anchor, note, session }: Snapshot & { session: string }) =>
-    [`${at}  ${id}  ${SNAPSHOT_KINDS[kind]}  ${place(anchor)}  session ${session}`, ...(note?.split("\n") ?? []).map((line) => `    ${line}`)].join("\n"),
+  snapshotEntry: (snapshot: Snapshot & { session: string }) => snapshotLines(snapshot, `  session ${snapshot.session}`).join("\n"),
   noSnapshots: (name: string) => `No Snapshots of ${name} yet. The Petrova line is dark.`,
+  showWhich: () => "Show which commit, question? Run: rocky show <sha> [<repo folder>].",
+  noSuchCommit: (commit: string, name: string) =>
+    `${BAD} ${name} has no commit ${commit} here, and rocky has no session behind it. Fix: check the SHA, or run git fetch.`,
+  noSessionBehind: (sha: string, name: string) => `No session behind commit ${sha.slice(0, 10)} of ${name}. rocky did not see why.`,
+  behindCommit: (sha: string, name: string, sessions: { id: string; snapshots: Snapshot[] }[]) =>
+    [
+      `Amaze! Commit ${sha.slice(0, 10)} of ${name} has ${counted(sessions.length, "session")} behind it.`,
+      ...sessions.flatMap(({ id, snapshots }) => [`Session ${id}`, ...snapshots.flatMap((snapshot) => snapshotLines(snapshot)).map((line) => `  ${line}`)]),
+    ].join("\n"),
   searchUsage: () => 'Search for what, question? Run: rocky search "<text>" [--repo <repo folder>].',
   hit: ({ kind, at, session, run, turn, snapshot, excerpt }: Hit) => {
     const where = snapshot ? `snapshot ${snapshot.id}  ${place(snapshot.anchor)}` : "no Snapshot yet"
@@ -121,7 +135,7 @@ export const voice = {
   reindexed: (name: string, sessions: number) => `Amaze! Index rebuilt for ${name}: ${counted(sessions, "session")}.`,
   forgetWhich: () => "Forget which session, question? Run: rocky forget <session> [<repo folder>] [--yes].",
   forgetQuestion: (session: string, name: string, folder: string) =>
-    `Forget session ${session} of ${name}, question? It deletes rocky's copy of its transcript, its Snapshots and their Notes for good. ` +
+    `Forget session ${session} of ${name}, question? It deletes rocky's copy of its transcript, its Snapshots and their Notes, and its links to commits, for good. ` +
     "If that session is still open, end it first, or its next turn end can record it again. " +
     `Nothing is deleted yet. To confirm, run: rocky forget ${session} ${quoted(folder)} --yes`,
   noSuchSession: (session: string, name: string) =>
@@ -130,6 +144,9 @@ export const voice = {
   damagedSession: (name: string, folder: string) =>
     `${BAD} rocky cannot read the files of a session of ${name} (${folder}). ` +
     `Fix: restore that folder from a backup, or delete it; then run rocky reindex in a clone of ${name}.`,
+  damagedCommit: (name: string, file: string) =>
+    `${BAD} rocky cannot read the links of a commit of ${name} (${file}). ` +
+    `Fix: restore that file from a backup, or delete it; then run rocky reindex in a clone of ${name}.`,
   driftedIndex: (name: string, store: string) =>
     `${BAD} The index of ${name} (${store}) does not match its files. Fix: run rocky reindex in a clone of ${name}.`,
 
