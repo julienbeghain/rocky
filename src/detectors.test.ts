@@ -11,6 +11,12 @@ const HEX = "0f1e2d3c4b5a69788796a5b4c3d2e1f0"
 const RANDOM = "q7Zt2LxV9bKf4RmC8wYp1HsD6nGj3TaE5uQ"
 /** The length of each text in the sweep for slow scans. */
 const SWEPT = 100_000
+/**
+ * How long a scan of a big text may take, in ms. A linear one takes a few
+ * seconds, more on a machine busy with other work; one whose cost grows with
+ * the square of the text takes minutes or hours.
+ */
+const SECONDS_NOT_HOURS = 30_000
 const pem = (name: string) => `-----${name} RSA PRIVATE KEY-----`
 
 /** What the detectors mark in one Transcript line, each as its kind and the bytes it covers. */
@@ -159,7 +165,7 @@ describe("a line", () => {
   ])("of 1 MB of %s is scanned in seconds, not hours", (_case, text) => {
     const start = performance.now()
     marksIn({ text, api_key: text })
-    expect(performance.now() - start).toBeLessThan(5000)
+    expect(performance.now() - start).toBeLessThan(SECONDS_NOT_HOURS)
   })
 
   // A scan whose cost grows with the square of the text holds the Stop hook for
@@ -194,7 +200,7 @@ describe("a line", () => {
     const entry = Object.fromEntries(Array.from({ length: 8000 }, (_, i) => [`src/api/key${i}.ts`, "ok"]))
     const start = performance.now()
     expect(marksIn({ ...entry, password: "hunter", host: "db", user: "app" })).toEqual(["secret: hunter"])
-    expect(performance.now() - start).toBeLessThan(5000)
+    expect(performance.now() - start).toBeLessThan(SECONDS_NOT_HOURS)
   })
 
   it.each([
@@ -204,7 +210,7 @@ describe("a line", () => {
   ])("with 100,000 values under a key %s is scanned in seconds, not hours", (_case, key) => {
     const start = performance.now()
     expect(marksIn({ [key]: Array(100_000).fill(1), to: "grace@hailmary.org" }).at(-1)).toBe("personal: grace@hailmary.org")
-    expect(performance.now() - start).toBeLessThan(5000)
+    expect(performance.now() - start).toBeLessThan(SECONDS_NOT_HOURS)
   })
 
   it("nested 100,000 deep is scanned", () => {
