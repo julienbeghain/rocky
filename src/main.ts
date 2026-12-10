@@ -4,16 +4,17 @@ import { text as readText } from "node:stream/consumers"
 import { parseArgs } from "node:util"
 
 import {
-  addCommand,
   addHooks,
+  addSkill,
   COMMAND,
   type ConfigEntry,
   configEntries,
   currentSession,
-  hasCommand,
+  hasSkill,
   missingHooks,
   ownersWords,
   readSession,
+  RECALL,
   SETTINGS,
   transcriptFiles,
   transcriptOf,
@@ -96,16 +97,20 @@ function now(env: Io["env"]): string {
   return env.ROCKY_NOW ?? new Date().toISOString()
 }
 
-/** Adds rocky's hooks and its `/rocky record` command to every user-level Claude Code config folder in use. */
+/** Adds rocky's hooks, its `/rocky record` command and its recall skill to every user-level Claude Code config folder in use. */
 function install(env: Io["env"]): Result {
-  const { settings, commands, shown } = userConfig(env)
+  const { settings, commands, recalls, shown } = userConfig(env)
   if (settings.length === 0) return { output: voice.noConfigFolder(), code: 1 }
   const steps = [
     ...settings.map((entry) => installIn(entry, shown, installHooks, voice.brokenLink)),
-    ...commands.map((entry) => installIn(entry, shown, installCommand, voice.brokenSkillLink)),
+    ...commands.map((entry) => installIn(entry, shown, installSkill(COMMAND, voice.command), voice.brokenSkillLink)),
+    ...recalls.map((entry) => installIn(entry, shown, installSkill(RECALL, voice.recall), voice.brokenSkillLink)),
   ]
-  return { output: steps.map(({ output }) => output).join("\n"), code: Math.max(...steps.map(({ code }) => code)) }
+  return { output: once(steps.map(({ output }) => output)).join("\n"), code: Math.max(...steps.map(({ code }) => code)) }
 }
+
+/** Lines without repeats: a broken link that both skills sit behind is named once. */
+const once = (lines: string[]) => [...new Set(lines)]
 
 type Shown = (path: string) => string
 
@@ -132,10 +137,13 @@ function installHooks(file: string, shown: Shown): Result {
   }
 }
 
-function installCommand(file: string, shown: Shown): Result {
-  const line = addCommand(file) === "written" ? voice.commandWritten : voice.commandAlreadyThere
-  return { output: line(shown(file)), code: 0 }
-}
+/** Writes rocky's skill at `path`, and says so in that skill's words. */
+const installSkill =
+  (path: string, said: typeof voice.command) =>
+  (file: string, shown: Shown): Result => {
+    const line = addSkill(file, path) === "written" ? said.written : said.alreadyThere
+    return { output: line(shown(file)), code: 0 }
+  }
 
 /** Stores the owner's answer to the watch question for the Repo that holds `folder` (the cwd by default). */
 function answerQuestion(answer: Answer, folder: string | undefined, io: Io): Result {
@@ -382,15 +390,16 @@ function repoArgument(command: string, folder: string | undefined, io: Io): { ho
 
 /** Says whether the install is whole, and names each problem with its fix. */
 function doctor(env: Io["env"]): Result {
-  const { settings, commands, shown } = userConfig(env)
+  const { settings, commands, recalls, shown } = userConfig(env)
   if (settings.length === 0) return { output: voice.noConfigFolder(), code: 1 }
   const problems = [
     ...settings.flatMap((entry) => problemsIn(entry, shown, hookProblems, voice.brokenLink)),
-    ...commands.flatMap((entry) => problemsIn(entry, shown, commandProblems, voice.brokenSkillLink)),
+    ...commands.flatMap((entry) => problemsIn(entry, shown, skillProblems(COMMAND, voice.command), voice.brokenSkillLink)),
+    ...recalls.flatMap((entry) => problemsIn(entry, shown, skillProblems(RECALL, voice.recall), voice.brokenSkillLink)),
   ]
   if (env.HOME) problems.push(...storeProblems(env.HOME, shown))
-  if (problems.length > 0) return { output: problems.join("\n"), code: 1 }
-  return { output: voice.wholeInstall(places(settings, shown), places(commands, shown)), code: 0 }
+  if (problems.length > 0) return { output: once(problems).join("\n"), code: 1 }
+  return { output: voice.wholeInstall(places(settings, shown), places(commands, shown), places(recalls, shown)), code: 0 }
 }
 
 /** What `check` finds in a real file. A link is checked through its target, and a broken one is a problem. */
@@ -411,9 +420,11 @@ function hookProblems(file: string, shown: Shown): string[] {
   return missing.map((event) => voice.missingHook(shown(file), event))
 }
 
-function commandProblems(file: string, shown: Shown): string[] {
-  return hasCommand(file) ? [] : [voice.missingCommand(shown(file))]
-}
+/** A file that lacks this version of rocky's skill at `path`, in that skill's words. */
+const skillProblems =
+  (path: string, said: typeof voice.command) =>
+  (file: string, shown: Shown): string[] =>
+    hasSkill(file, path) ? [] : [said.missing(shown(file))]
 
 /** Each store's files that cannot be read, or else its drifted index: reindex works only once every file can be read. */
 function storeProblems(home: string, shown: Shown): string[] {
@@ -433,14 +444,14 @@ function places(entries: ConfigEntry[], shown: Shown): { file: string; links: st
   return entries.flatMap((entry) => (entry.kind === "file" ? [{ file: shown(entry.file), links: links(entry.file) }] : []))
 }
 
-/** The user's Claude Code settings and `/rocky record` command files, and a way to show a path with HOME as `~`. */
-function userConfig(env: Io["env"]): { settings: ConfigEntry[]; commands: ConfigEntry[]; shown: Shown } {
-  if (!env.HOME) return { settings: [], commands: [], shown: (path) => path }
+/** The user's Claude Code settings, `/rocky record` command and recall skill files, and a way to show a path with HOME as `~`. */
+function userConfig(env: Io["env"]): { settings: ConfigEntry[]; commands: ConfigEntry[]; recalls: ConfigEntry[]; shown: Shown } {
+  if (!env.HOME) return { settings: [], commands: [], recalls: [], shown: (path) => path }
   const home = realpathSync(env.HOME)
   const shown = (path: string) => {
     const prefix = [home, env.HOME].find((dir) => path.startsWith(`${dir}/`))
     return prefix ? `~${path.slice(prefix.length)}` : path
   }
   const entries = (path: string) => configEntries(home, env.CLAUDE_CONFIG_DIR, path)
-  return { settings: entries(SETTINGS), commands: entries(COMMAND), shown }
+  return { settings: entries(SETTINGS), commands: entries(COMMAND), recalls: entries(RECALL), shown }
 }

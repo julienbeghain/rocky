@@ -396,7 +396,8 @@ describe("rocky doctor, on the stores", () => {
   const WHOLE = {
     output:
       "Fist my bump. rocky's hooks are in ~/.claude/settings.json. " +
-      "The /rocky record command is in ~/.claude/skills/rocky/SKILL.md.",
+      "The /rocky record command is in ~/.claude/skills/rocky/SKILL.md. " +
+      "The recall skill is in ~/.claude/skills/rocky-recall/SKILL.md.",
     code: 0,
   }
 

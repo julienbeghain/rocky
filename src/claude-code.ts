@@ -1,5 +1,5 @@
 // All knowledge of Claude Code's formats: where its user-level config folders
-// are, how hooks sit in their settings.json and a command in their skills, what a
+// are, how hooks sit in their settings.json and rocky's skills in their skills, what a
 // hook reads and prints, and how a Transcript is laid out.
 import { lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, statSync, writeFileSync } from "node:fs"
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path"
@@ -106,9 +106,14 @@ function configFolders(home: string, configDir: string | undefined): Set<string>
   return new Set([...named, ...others])
 }
 
-/** The file that holds rocky's hooks in a config folder, and the one that holds its `/rocky record` command. */
+/**
+ * The file that holds rocky's hooks in a config folder, the one that holds its
+ * `/rocky record` command and the one that holds its recall skill. A skill's path
+ * in a config folder is also its path in rocky's own repo.
+ */
 export const SETTINGS = "settings.json"
 export const COMMAND = "skills/rocky/SKILL.md"
+export const RECALL = "skills/rocky-recall/SKILL.md"
 
 /**
  * The file at `path` in each config folder in use. Those that resolve to the same
@@ -212,19 +217,22 @@ function replaceFile(file: string, content: string): void {
   renameSync(temp, file)
 }
 
-/** The `/rocky record` command as this version of rocky ships it: a skill, which Claude Code runs as a slash command. */
-const commandText = () => readFileSync(new URL(`../${COMMAND}`, import.meta.url), "utf8")
+/**
+ * A skill at `path` as this version of rocky ships it: the `/rocky record`
+ * command, which Claude Code runs as a slash command, or the recall skill, which the agent calls by itself.
+ */
+const skillText = (path: string) => readFileSync(new URL(`../${path}`, import.meta.url), "utf8")
 
-/** True when a file holds this version's `/rocky record` command. */
-export function hasCommand(file: string): boolean {
-  return exists(file, statSync) && readFileSync(file, "utf8") === commandText()
+/** True when a file holds this version's skill at `path`. */
+export function hasSkill(file: string, path: string): boolean {
+  return exists(file, statSync) && readFileSync(file, "utf8") === skillText(path)
 }
 
-/** Writes the `/rocky record` command to its real file, over any other version. */
-export function addCommand(file: string): "written" | "unchanged" {
-  if (hasCommand(file)) return "unchanged"
+/** Writes the skill at `path` to its real file, over any other version. */
+export function addSkill(file: string, path: string): "written" | "unchanged" {
+  if (hasSkill(file, path)) return "unchanged"
   mkdirSync(dirname(file), { recursive: true })
-  replaceFile(file, commandText())
+  replaceFile(file, skillText(path))
   return "written"
 }
 

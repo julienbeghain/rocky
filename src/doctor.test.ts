@@ -20,26 +20,35 @@ describe("rocky doctor", () => {
     expect(result).toEqual({
       output:
         "Fist my bump. rocky's hooks are in ~/.claude/settings.json (also through ~/.claude-work/settings.json). " +
-        "The /rocky record command is in ~/.claude/skills/rocky/SKILL.md (also through ~/.claude-work/skills/rocky/SKILL.md).",
+        "The /rocky record command is in ~/.claude/skills/rocky/SKILL.md (also through ~/.claude-work/skills/rocky/SKILL.md). " +
+        "The recall skill is in ~/.claude/skills/rocky-recall/SKILL.md (also through ~/.claude-work/skills/rocky-recall/SKILL.md).",
       code: 0,
     })
   })
 
   it.each([
-    ["missing", (file: string) => rmSync(file)],
-    ["of another version", (file: string) => writeFileSync(file, "an older version")],
-  ])("names a /rocky record command that is %s with its fix, and passes after it", async (_case, change) => {
+    [
+      "a /rocky record command",
+      ".claude/skills/rocky/SKILL.md",
+      "Bad bad bad. ~/.claude/skills/rocky/SKILL.md does not hold this version's /rocky record command. Fix: run rocky install.",
+    ],
+    [
+      "a recall skill",
+      ".claude/skills/rocky-recall/SKILL.md",
+      "Bad bad bad. ~/.claude/skills/rocky-recall/SKILL.md does not hold this version's recall skill. Fix: run rocky install.",
+    ],
+  ])("names %s that is missing or of another version with its fix, and passes after it", async (_skill, path, problem) => {
     const { home, run, write } = sandbox()
     write(".claude/settings.json", "{}")
     await run(["install"])
-    change(join(home, ".claude/skills/rocky/SKILL.md"))
+    const file = join(home, path)
 
-    expect(await run(["doctor"])).toEqual({
-      output: "Bad bad bad. ~/.claude/skills/rocky/SKILL.md does not hold this version's /rocky record command. Fix: run rocky install.",
-      code: 1,
-    })
-    await run(["install"])
-    expect(await run(["doctor"])).toMatchObject({ code: 0 })
+    for (const change of [() => rmSync(file), () => writeFileSync(file, "an older version")]) {
+      change()
+      expect(await run(["doctor"])).toEqual({ output: problem, code: 1 })
+      await run(["install"])
+      expect(await run(["doctor"])).toMatchObject({ code: 0 })
+    }
   })
 
   it("names each missing hook with its fix", async () => {

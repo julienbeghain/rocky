@@ -61,6 +61,7 @@ describe("rocky install", () => {
       [
         "Hooks already in ~/.claude/settings.json. Nothing to change.",
         "Command /rocky record already in ~/.claude/skills/rocky/SKILL.md. Nothing to change.",
+        "Recall skill already in ~/.claude/skills/rocky-recall/SKILL.md. Nothing to change.",
       ].join("\n")
     )
   })
@@ -112,6 +113,8 @@ describe("rocky install", () => {
         "~/.claude-work/settings.json links to ~/.claude/settings.json: handled there.",
         "Command /rocky record written to ~/.claude/skills/rocky/SKILL.md.",
         "Command /rocky record written to ~/.claude-work/skills/rocky/SKILL.md.",
+        "Recall skill written to ~/.claude/skills/rocky-recall/SKILL.md.",
+        "Recall skill written to ~/.claude-work/skills/rocky-recall/SKILL.md.",
       ].join("\n")
     )
   })
@@ -149,6 +152,8 @@ describe("rocky install", () => {
         "Bad bad bad. ~/.claude-work/settings.json is not settings rocky can read. Fix: make it valid JSON with a hooks object of lists, then run rocky install.",
         "Command /rocky record written to ~/.claude/skills/rocky/SKILL.md.",
         "Command /rocky record written to ~/.claude-work/skills/rocky/SKILL.md.",
+        "Recall skill written to ~/.claude/skills/rocky-recall/SKILL.md.",
+        "Recall skill written to ~/.claude-work/skills/rocky-recall/SKILL.md.",
       ].join("\n")
     )
   })
@@ -169,6 +174,29 @@ describe("rocky install", () => {
     expect(readdirSync(dir).sort()).toEqual([".git", "README.md"])
   })
 
+  it("adds the recall skill at user level: one the agent calls by itself, with one example each of rocky why, show and search", async () => {
+    const { home, run, read, repo } = sandbox()
+    mkdirSync(join(home, ".claude"))
+    const dir = repo("app")
+
+    const result = await run(["install"], { cwd: dir })
+
+    expect(result.code).toBe(0)
+    expect(result.output).toContain("Recall skill written to ~/.claude/skills/rocky-recall/SKILL.md.")
+    const [, frontmatter, body] = read(".claude/skills/rocky-recall/SKILL.md").split(/^---$/m)
+    expect(frontmatter).toContain("\nname: rocky-recall\n")
+    expect(frontmatter).toMatch(/\ndescription: .*\bwhy\b/)
+    expect(frontmatter).not.toContain("disable-model-invocation")
+    expect(frontmatter).toContain("\nallowed-tools: Bash(rocky why *) Bash(rocky show *) Bash(rocky search *)\n")
+    const examples = [...body!.matchAll(/^```sh\n(rocky .*)\n```$/gm)].map(([, line]) => [...line!.matchAll(/"([^"]*)"|(\S+)/g)].map(([, quoted, word]) => quoted ?? word!))
+    expect(examples.map(([, command]) => command)).toEqual(["why", "show", "search"])
+    for (const [, ...argv] of examples) {
+      // A command rocky takes: it looks for the line, the commit or the text, and asks no question back.
+      expect((await run(argv, { cwd: dir })).output).not.toContain("question?")
+    }
+    expect(readdirSync(dir).sort()).toEqual([".git", "README.md"])
+  })
+
   it("replaces an older /rocky record command, and keeps every other skill", async () => {
     const { run, write, read } = sandbox()
     write(".claude/skills/rocky/SKILL.md", "an older version")
@@ -181,7 +209,7 @@ describe("rocky install", () => {
     expect(read(".claude/skills/other/SKILL.md")).toBe("not rocky's")
   })
 
-  it("writes the command once through a skills folder that is a symlink to another", async () => {
+  it("writes the command and the recall skill once through a skills folder that is a symlink to another", async () => {
     const { home, run, write, read } = sandbox()
     mkdirSync(join(home, ".claude/skills"), { recursive: true })
     write(".claude-work/settings.json", "{}")
@@ -190,26 +218,39 @@ describe("rocky install", () => {
     const result = await run(["install"])
 
     expect(result.code).toBe(0)
-    expect(read(".claude/skills/rocky/SKILL.md")).toContain("name: rocky")
+    expect(read(".claude/skills/rocky/SKILL.md")).toContain("name: rocky\n")
+    expect(read(".claude/skills/rocky-recall/SKILL.md")).toContain("name: rocky-recall\n")
     expect(lstatSync(join(home, ".claude-work/skills")).isSymbolicLink()).toBe(true)
-    expect(result.output.split("\n").slice(-2)).toEqual([
+    expect(result.output.split("\n").slice(-4)).toEqual([
       "Command /rocky record written to ~/.claude/skills/rocky/SKILL.md.",
       "~/.claude-work/skills/rocky/SKILL.md links to ~/.claude/skills/rocky/SKILL.md: handled there.",
+      "Recall skill written to ~/.claude/skills/rocky-recall/SKILL.md.",
+      "~/.claude-work/skills/rocky-recall/SKILL.md links to ~/.claude/skills/rocky-recall/SKILL.md: handled there.",
     ])
   })
 
-  it("leaves a broken skills symlink alone, and names it with its fix", async () => {
-    const { home, run } = sandbox()
+  it("leaves a broken skills symlink alone, names it once with its fix, and names a broken link to one skill apart", async () => {
+    const { home, run, write } = sandbox()
     mkdirSync(join(home, ".claude"))
     symlinkSync(join(home, "gone"), join(home, ".claude/skills"))
+    write(".claude-work/settings.json", "{}")
+    mkdirSync(join(home, ".claude-work/skills"))
+    symlinkSync(join(home, "gone/recall"), join(home, ".claude-work/skills/rocky-recall"))
 
     const result = await run(["install"])
 
     expect(result.code).toBe(1)
     expect(existsSync(join(home, "gone"))).toBe(false)
-    expect(result.output).toContain(
-      "Bad bad bad. ~/.claude/skills links to ~/gone, which does not exist. " +
-        "Fix: point it at one that exists, or remove it; then run rocky install."
+    expect(result.output).toBe(
+      [
+        "Hooks added to ~/.claude/settings.json.",
+        "Hooks added to ~/.claude-work/settings.json.",
+        "Command /rocky record written to ~/.claude-work/skills/rocky/SKILL.md.",
+        "Bad bad bad. ~/.claude/skills links to ~/gone, which does not exist. " +
+          "Fix: point it at one that exists, or remove it; then run rocky install.",
+        "Bad bad bad. ~/.claude-work/skills/rocky-recall links to ~/gone/recall, which does not exist. " +
+          "Fix: point it at one that exists, or remove it; then run rocky install.",
+      ].join("\n")
     )
   })
 })
