@@ -528,6 +528,20 @@ describe("a commit made from a terminal", () => {
     expect(await show(head())).toMatch(/^No session behind commit/)
   })
 
+  it("links again to the Session whose commit git reset undid, put back, then undid again", async () => {
+    const { box, dir, git, agent, session, show, head } = await withUncommittedEdit()
+    agent.bash("git commit -qam 'Say goodbye'")
+    await hookFor(box, agent)
+    git(dir, "reset", "--hard", "HEAD~1")
+    git(dir, "reset", "--hard", "HEAD@{1}")
+    git(dir, "reset", "--soft", "HEAD~1")
+    git(dir, "commit", "-m", "Say goodbye, from a terminal")
+
+    await hookFor(box, session(), "session-start")
+
+    expect(await show(head())).toContain(agent.id)
+  })
+
   it("links again to the Session whose commit was rebased, then undone with git reset", async () => {
     const { box, dir, git, agent, session, show, head } = await withUncommittedEdit()
     git(dir, "checkout", "-b", "feat")
@@ -593,6 +607,27 @@ describe("a commit made from a terminal", () => {
       (git, file) => (appendFileSync(file, "function c() {\n  return null\n}\n"), git("commit", "-a", "--amend", "-m", "Amended"), git("reset", "--hard", "HEAD@{1}")),
     ],
     ["undone, then put back with git reset", (git) => (git("reset", "--hard", "HEAD~1"), git("reset", "--hard", "HEAD@{1}"))],
+    [
+      "undone, put back with git reset, then left for another branch",
+      (git) => (git("reset", "--hard", "HEAD~1"), git("reset", "--hard", "HEAD@{1}"), git("checkout", "main")),
+    ],
+    [
+      "on a detached HEAD only, undone, then put back with git reset",
+      (git) => (git("checkout", "--detach"), git("branch", "-D", "feat"), git("reset", "--hard", "HEAD~1"), git("reset", "--hard", "HEAD@{1}")),
+    ],
+    [
+      "still on its branch, after git reset took another branch to it and back",
+      (git) => (git("checkout", "main"), git("reset", "--hard", "feat"), git("reset", "--hard", "HEAD~1")),
+    ],
+    [
+      "amended with more by hand, put back with git reset, then left for another branch",
+      (git, file) => (
+        appendFileSync(file, "function c() {\n  return null\n}\n"),
+        git("commit", "-a", "--amend", "-m", "Amended"),
+        git("reset", "--hard", "HEAD@{1}"),
+        git("checkout", "main")
+      ),
+    ],
   ])("does not link a Session whose commit is %s, to a commit that adds a same line", async (_case, leave) => {
     const { box, dir, git, session, edit, show, head } = await watched()
     const file = join(dir, "README.md")

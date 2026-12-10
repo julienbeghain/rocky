@@ -73,6 +73,7 @@ export function inOneOrder(seen: SeenCommit[][]): SeenCommit[] {
  * at `commit`. A `git reset` that undid one may have left its edits in the
  * worktree, and the reflog does not say. So an undone commit, like those it
  * rewrites, lets a file go when `commit` puts back some of what the reset took out of it.
+ * It is not undone while `commit` or a branch holds it, as when another reset put it back.
  */
 export function stillHeld(linked: Commit[], commit: SeenCommit): Commit[] {
   const { sha, worktree, files, resets } = commit
@@ -84,13 +85,20 @@ export function stillHeld(linked: Commit[], commit: SeenCommit): Commit[] {
     const undone = new Set(git(worktree, "rev-list", from, `^${to}`)?.split("\n"))
     // A Set also goes through what is added on the way.
     for (const newer of undone) for (const old of linked.find((other) => other.sha === newer)?.from ?? []) undone.add(old)
-    const gone = shared.filter((other) => undone.has(other.sha) && git(worktree, "merge-base", other.sha, sha) !== other.sha)
+    const gone = notHeld(worktree, shared.filter((other) => undone.has(other.sha)), sha)
     return { gone, putBack: gone.length > 0 ? files.filter((file) => putsBack(worktree, file, sha, reset)) : [] }
   })
   return linked.map((other) => {
     const letGo = undoings.flatMap(({ gone, putBack }) => (gone.includes(other) ? putBack : []))
     return { ...other, files: other.files.filter((file) => !letGo.includes(file)) }
   })
+}
+
+/** The commits that neither `sha` nor any branch holds. */
+function notHeld(worktree: string, commits: Commit[], sha: string): Commit[] {
+  if (commits.length === 0) return []
+  const out = new Set(git(worktree, "rev-list", ...commits.map((commit) => commit.sha), `^${sha}`, "--not", "--branches")?.split("\n"))
+  return commits.filter((commit) => out.has(commit.sha))
 }
 
 /** True when a commit puts back in a file some of what a reset took out. */
