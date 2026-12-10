@@ -5,7 +5,7 @@ import { gunzipSync } from "node:zlib"
 
 import { describe, expect, it } from "vitest"
 
-import { hookFor, type Sandbox, sandbox, storeOf, unzipped } from "./testing/harness.ts"
+import { DAMAGES, hookFor, logged, REBUILT_APP, type Sandbox, sandbox, storeOf, unzipped } from "./testing/harness.ts"
 import { fixtureSession, transcript } from "./testing/transcript.ts"
 
 const LOG = ".local/share/rocky/rocky.log"
@@ -366,10 +366,7 @@ describe("rocky forget", () => {
     expect(indexRows(index)).toEqual(before)
   })
 
-  it.each<[string, (index: string) => void]>([
-    ["is not a database", (index) => writeFileSync(index, "not a database, not at all")],
-    ["has damaged tables", (index) => writeFileSync(index, readFileSync(index).fill(0xff, 4096))],
-  ])("deletes the Session and rebuilds the index when the index %s", async (_case, damage) => {
+  it.each(DAMAGES)("deletes the Session and rebuilds the index, once, when the index %s", async (_case, damage) => {
     const { box, dir, kept, forgotten, index, before } = await twoSessions()
     damage(index)
 
@@ -380,6 +377,7 @@ describe("rocky forget", () => {
 
     expect(sessionsOf(box, dir)).toEqual([kept.id])
     expect(indexRows(index)).toEqual(before)
+    expect(logged(box)).toEqual([REBUILT_APP])
   })
 
   it("asks which session when none is named", async () => {

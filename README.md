@@ -188,12 +188,12 @@ The store is part of rocky's interface: you and your agents can open and grep it
 
 ```
 ~/.local/share/rocky/
-  rocky.log                          hook errors, never the payload
+  rocky.log                          hook errors, never the payload, and each damaged index rocky rebuilt
   clients.txt                        your client rules; you write it, rocky only reads it
   blip-a/<root-sha>/                 one store per repo
     repo.json                        display name, remote URL, watch answer
     hand-marks.json                  the texts marked by hand: kind, text
-    index.sqlite                     a cache of the files below; rocky reindex rebuilds it
+    index.sqlite                     a cache of the files below; rocky rebuilds it when it is damaged, and rocky reindex on request
     worktrees.json                   the last move of HEAD rocky saw in each worktree, by folder (sha, at, action, detail)
     commits/<sha>.json               a linked commit: sha, at, worktree, files (those it changed), from (the commits it rewrites), sessions (the ids linked to it), hunks (its lines that a Turn wrote)
     sessions/<session-id>/
@@ -223,6 +223,8 @@ Every folder in the store is readable only by you (700), and every file too (600
 rocky reindex [<repo folder>]   # "Amaze! Index rebuilt for human-hum: 12 sessions."
 ```
 
+The first command or hook that finds the index damaged rebuilds it from the files, then goes on. It prints nothing more, and writes one line to `rocky.log`: `rocky rebuilt the Index of human-hum: it was damaged.` A rebuild reads every stored transcript, so on a large store that command or hook takes longer. When a store file cannot be read, the rebuild cannot finish: each command and hook that needs the index tries again and fails (a hook logs the error), until you fix the file that `rocky doctor` names.
+
 Sessions are kept until you delete one:
 
 ```sh
@@ -230,7 +232,7 @@ rocky forget <session-id> [<repo folder>]         # asks, and deletes nothing ye
 rocky forget <session-id> [<repo folder>] --yes   # "Session <session-id> is gone from human-hum. rocky forgets."
 ```
 
-It deletes the session's folder, with its Snapshots and their Notes, its links to commits and to their lines, and its rows in the index (a damaged index is rebuilt). Only this repo's store changes: a session recorded in two repos has a copy in each. Claude Code's own transcript stays. End a session before you forget it: while it is open, its next turn end can record it again, or list it as unrecorded.
+It deletes the session's folder, with its Snapshots and their Notes, its links to commits and to their lines, and its rows in the index. Only this repo's store changes: a session recorded in two repos has a copy in each. Claude Code's own transcript stays. End a session before you forget it: while it is open, its next turn end can record it again, or list it as unrecorded.
 
 One real session, measured: 3.4 MB of transcript (with one subagent run) takes 0.8 MB in the store; a long one of 24.8 MB (14 subagent runs) takes 6.0 MB.
 
@@ -244,6 +246,6 @@ One real session, measured: 3.4 MB of transcript (with one subagent run) takes 0
 pnpm check   # typecheck, tests, fallow
 ```
 
-The CLI enters through one function, `main(argv, { stdin, env, cwd, github })` in `src/main.ts`; `bin/rocky.ts` is a thin wrapper, which passes the `gh` adapter as `github`. `src/claude-code.ts` owns every Claude Code format, `src/recorder.ts` (`handle(event)`) is the only writer to the store, `src/watcher.ts` finds new commits in the reflogs (`src/rebase.ts` pairs a rebase's old and new ones), `src/linker.ts` holds the linking rule and the rule that links a line to its Turn, `src/store.ts` owns every read and write of the store files and the index, and `src/github.ts` is the GitHub port: one question, from a commit to the PR GitHub merged as it and that PR's original commits. Tests drive `main` against a temp HOME and temp git repos (`src/testing/harness.ts`), with GitHub faked at its port, with the time set through `ROCKY_NOW`, with a session trimmed from real transcripts and scrubbed (`src/testing/fixtures/claude-code/`, see its README), and made-up transcripts in the same shape for edge cases (`src/testing/transcript.ts`). Every string rocky shows lives in `src/voice.ts`, the `/rocky record` command in `skills/rocky/SKILL.md`, and the recall skill in `skills/rocky-recall/SKILL.md`.
+The CLI enters through one function, `main(argv, { stdin, env, cwd, github })` in `src/main.ts`; `bin/rocky.ts` is a thin wrapper, which passes the `gh` adapter as `github`. `src/claude-code.ts` owns every Claude Code format, `src/recorder.ts` (`handle(event)`) is the only writer to the store, `src/watcher.ts` finds new commits in the reflogs (`src/rebase.ts` pairs a rebase's old and new ones), `src/linker.ts` holds the linking rule and the rule that links a line to its Turn, `src/store.ts` owns every read and write of the store files, the index and rocky's log, and `src/github.ts` is the GitHub port: one question, from a commit to the PR GitHub merged as it and that PR's original commits. Tests drive `main` against a temp HOME and temp git repos (`src/testing/harness.ts`), with GitHub faked at its port, with the time set through `ROCKY_NOW`, with a session trimmed from real transcripts and scrubbed (`src/testing/fixtures/claude-code/`, see its README), and made-up transcripts in the same shape for edge cases (`src/testing/transcript.ts`). Every string rocky shows lives in `src/voice.ts`, the `/rocky record` command in `skills/rocky/SKILL.md`, and the recall skill in `skills/rocky-recall/SKILL.md`.
 
 `src/marks.ts` finds what is sensitive, with no reads or writes of its own. Its secret passes (`src/secrets.ts`) are ported, and its email, phone and street address rules (`src/personal.ts`) adapted, from [Entire's CLI](https://github.com/entireio/cli) (MIT, Copyright (c) 2026 Entire Inc.); the licence is at the top of both files and stays there.

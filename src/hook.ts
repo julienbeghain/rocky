@@ -1,13 +1,11 @@
 // `rocky hook <event>`: what Claude Code runs at each hook. It must never block
 // or fail the agent, so every error goes to rocky's log and the hook exits 0.
-import { appendFileSync, mkdirSync } from "node:fs"
-import { join } from "node:path"
 import { text } from "node:stream/consumers"
 
 import { isObject, isRockyHookEvent, payloadCwd, sessionEvent, sessionStartContext } from "./claude-code.ts"
 import { handle } from "./recorder.ts"
 import { findRepo } from "./repo.ts"
-import { answerFor } from "./store.ts"
+import { answerFor, log } from "./store.ts"
 import { voice } from "./voice.ts"
 
 /**
@@ -64,19 +62,4 @@ function watchQuestion(cwd: string | null, home: string | undefined): string {
 function fail(home: string | undefined, line: string): string {
   log(home, line)
   return ""
-}
-
-/**
- * Appends a line to rocky's log, readable only by its owner. With no HOME, or
- * a log that cannot be written, the line is let go: never a file in the cwd.
- */
-function log(home: string | undefined, line: string): void {
-  if (!home) return
-  try {
-    const folder = join(home, ".local/share/rocky")
-    mkdirSync(folder, { recursive: true, mode: 0o700 })
-    appendFileSync(join(folder, "rocky.log"), `${new Date().toISOString()} ${line}\n`, { mode: 0o600 })
-  } catch {
-    // Nowhere left to report it, and the hook must still exit 0.
-  }
 }

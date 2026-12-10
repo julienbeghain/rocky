@@ -1,8 +1,9 @@
-// Every read and write of a Repo's store, under ~/.local/share/rocky/blip-a/.
+// Every read and write of a Repo's store, under ~/.local/share/rocky/blip-a/,
+// and of rocky's log beside it.
 // A Repo's store is named by its root commit SHA. Before its first commit, it
 // is named by its folder (`folder-<hash>`), and moves to the SHA once one exists.
 // Its plain files are the source of truth; its SQLite index is a cache that
-// rocky rebuilds from them.
+// rocky rebuilds from them, also when it finds the index damaged.
 import { createHash } from "node:crypto"
 import {
   appendFileSync,
@@ -25,6 +26,7 @@ import { type Opening, readSession, type Session, type TranscriptFile, type Turn
 import type { Edit, Hunk, TurnEdit } from "./linker.ts"
 import { type Detector, findFileMarks, findMarks, type HandMark, type Mark } from "./marks.ts"
 import type { Anchor, Repo } from "./repo.ts"
+import { voice } from "./voice.ts"
 import type { Commit, Move } from "./watcher.ts"
 
 /** The owner's answer to the watch question. */
@@ -97,7 +99,7 @@ export function storeSession(
   const folder = join(store, "sessions", session.id)
   if (!existsSync(join(store, "repo.json"))) writeRepoFile(store, repo, {})
   // The index's write lock also keeps two hooks, such as a Stop and the SessionEnd after it, from appending at once.
-  withIndex(store, (db) => {
+  withIndex(home, repo, (db) => {
     const before = sessionFile(store, session.id)
     const copied = appendAll(folder, files, before?.copied)
     const { id, transcript, requested = before?.requested } = session
@@ -170,7 +172,7 @@ export function linkCommit(
   if (sessions.length === 0) return
   const store = storeOf(home, repo)
   const { sha, at, worktree, files } = commit
-  withIndex(store, (db) => {
+  withIndex(home, repo, (db) => {
     const linked = commitFile(store, sha) ?? { sha, at, worktree, files, from: [], sessions: [] }
     const added = [...new Set(sessions)].filter((id) => !linked.sessions.includes(id) && sessionFile(store, id))
     const from = [...new Set([...linked.from, ...commit.from])]
@@ -202,13 +204,13 @@ function commitFile(store: string, sha: string): LinkedCommit | null {
 /** The commits linked to a Session. */
 export function commitsLinkedTo(home: string, repo: Repo, session: string): LinkedCommit[] {
   const store = storeOf(home, repo)
-  const rows = withIndex(store, (db) => db.prepare("SELECT sha FROM commits WHERE session = ?").all(session))
+  const rows = withIndex(home, repo, (db) => db.prepare("SELECT sha FROM commits WHERE session = ?").all(session))
   return rows.flatMap(({ sha }) => commitFile(store, String(sha)) ?? [])
 }
 
 /** The edits that Sessions in a Repo's store made, with the lines each one added, and the file's path as the Transcript gives it. */
 export function storedTurnEdits(home: string, repo: Repo, sessions: string[]): TurnEdit[] {
-  return withIndex(storeOf(home, repo), (db) => editsOf(db, sessions))
+  return withIndex(home, repo, (db) => editsOf(db, sessions))
 }
 
 /** The edits that Sessions made, with the lines each one added, and the file's path as the Transcript gives it. */
@@ -229,7 +231,7 @@ function editsOf(db: DatabaseSync, sessions: string[]): TurnEdit[] {
 
 /** Every edit the Sessions in a Repo's store made, with the file's path as the Transcript gives it. */
 export function storedEdits(home: string, repo: Repo): Edit[] {
-  const rows = withIndex(storeOf(home, repo), (db) =>
+  const rows = withIndex(home, repo, (db) =>
     db.prepare("SELECT session, file, ended FROM tool_calls WHERE file IS NOT NULL AND ended IS NOT NULL").all()
   )
   return rows.map(({ session, file, ended }) => ({ session: String(session), file: String(file), at: String(ended) }))
@@ -249,7 +251,7 @@ export function setLastMove(home: string, repo: Repo, worktree: string, move: Mo
 export function sessionTimes(home: string, repo: Repo): Map<string, { started: string; ended: string }> {
   const store = storeOf(home, repo)
   if (storedSessions(store).length === 0) return new Map()
-  const rows = withIndex(store, (db) => db.prepare("SELECT id, started, ended FROM sessions WHERE started IS NOT NULL").all())
+  const rows = withIndex(home, repo, (db) => db.prepare("SELECT id, started, ended FROM sessions WHERE started IS NOT NULL").all())
   return new Map(rows.map(({ id, started, ended }) => [String(id), { started: String(started), ended: String(ended) }]))
 }
 
@@ -293,13 +295,28 @@ export function handMarks(home: string, repo: Repo): HandMark[] {
 export function addHandMark(home: string, repo: Repo, { kind, text }: HandMark): void {
   const store = storeOf(home, repo)
   if (!existsSync(join(store, "repo.json"))) writeRepoFile(store, repo, {})
-  withIndex(store, () => {
+  withIndex(home, repo, () => {
     const marks = handMarks(home, repo)
     if (!marks.some((mark) => mark.kind === kind && mark.text === text)) writeJson(handMarksFile(store), [...marks, { kind, text }])
   })
 }
 
 const handMarksFile = (store: string) => join(store, "hand-marks.json")
+
+/**
+ * Appends a line to rocky's log, readable only by its owner. With no HOME, or
+ * a log that cannot be written, the line is let go: never a file in the cwd.
+ */
+export function log(home: string | undefined, line: string): void {
+  if (!home) return
+  try {
+    const folder = join(home, ".local/share/rocky")
+    mkdirSync(folder, { recursive: true, mode: 0o700 })
+    appendFileSync(join(folder, "rocky.log"), `${new Date().toISOString()} ${line}\n`, { mode: 0o600 })
+  } catch {
+    // Nowhere left to report it, and the caller, such as a hook, must still go on.
+  }
+}
 
 /**
  * A Session's Sensitive marks, for each stored Transcript file and each Snapshot
@@ -328,7 +345,7 @@ export function addMarks(home: string, repo: Repo, id: string, detect: Detector,
   const snapshots = snapshotFiles(folder).map((name) => ({ name, marks: findFileMarks(detect, readFileSync(join(folder, name), "utf8")) }))
   const scans: ({ name: string } & MarksFile[string])[] = [...transcripts, ...snapshots.filter(({ marks }) => marks.length > 0)]
   let added = 0
-  withIndex(store, () => {
+  withIndex(home, repo, () => {
     // Never bring back the folder of a Session deleted during the scan.
     if (!existsSync(join(folder, "session.json"))) return
     const marks = readJson<MarksFile>(file) ?? {}
@@ -366,27 +383,14 @@ type TextRow = {
 /** A Session, Turn or Note that matches a search, with the words around the match and the Snapshot that gives its place. */
 export type Hit = Omit<TextRow, "snapshot"> & { excerpt: string; snapshot: Snapshot | null }
 
-/**
- * The titles, Turns and Notes in a Repo's store that hold any word of `query`,
- * the best match first and `limit` at most. A damaged index is rebuilt first.
- */
+/** The titles, Turns and Notes in a Repo's store that hold any word of `query`, the best match first and `limit` at most. */
 export function search(home: string, repo: Repo, query: string, limit: number): Hit[] {
   const store = storeOf(home, repo)
   if (storedSessions(store).length === 0) return []
-  try {
-    return findTexts(store, query, limit)
-  } catch (error) {
-    if (!isDamagedIndex(error)) throw error
-    reindex(home, repo)
-    return findTexts(store, query, limit)
-  }
-}
-
-function findTexts(store: string, query: string, limit: number): Hit[] {
   // Each word is quoted, so that FTS5 reads none as an operator.
   const match = query.split(/\s+/).map((word) => `"${word.replaceAll('"', '""')}"`).join(" OR ")
   // Equal matches are put in an order that does not depend on when each one was indexed.
-  const rows = withIndex(store, (db) =>
+  const rows = withIndex(home, repo, (db) =>
     db
       .prepare(
         `SELECT *, snippet(texts, 0, '', '', '…', 24) AS excerpt FROM texts WHERE texts MATCH ?
@@ -411,9 +415,14 @@ function snapshotFor({ kind, snapshot, at }: Pick<TextRow, "kind" | "snapshot" |
 export function reindex(home: string, repo: Repo): number {
   const store = storeOf(home, repo)
   if (!existsSync(store)) return 0
-  for (const file of ["index.sqlite", "index.sqlite-journal"]) rmSync(join(store, file), { force: true })
-  withIndex(store, () => {})
+  deleteIndex(store)
+  withIndex(home, repo, () => {})
   return storedSessions(store).length
+}
+
+/** Deletes a store's index, with SQLite's journal beside it. */
+function deleteIndex(store: string): void {
+  for (const file of ["index.sqlite", "index.sqlite-journal"]) rmSync(join(store, file), { force: true })
 }
 
 /** True when a Repo's store holds the Session with this id. */
@@ -421,24 +430,13 @@ export function hasSession(home: string, repo: Repo, session: string): boolean {
   return storedSessions(storeOf(home, repo)).includes(session)
 }
 
-/**
- * Deletes a Session that a Repo's store holds: its links to commits, its folder,
- * then its rows in the index. An index too damaged for that is rebuilt from the
- * files that are left.
- */
+/** Deletes a Session that a Repo's store holds: its links to commits, its folder, then its rows in the index. */
 export function forget(home: string, repo: Repo, session: string): void {
   const store = storeOf(home, repo)
-  try {
-    withIndex(store, (db) => {
-      for (const sha of deleteSession(store, session)) indexCommit(db, store, sha)
-      indexSession(db, store, session)
-    })
-  } catch (error) {
-    if (!isDamagedIndex(error)) throw error
-    // The damage may show before or after the files are deleted.
-    deleteSession(store, session)
-    reindex(home, repo)
-  }
+  withIndex(home, repo, (db) => {
+    for (const sha of deleteSession(store, session)) indexCommit(db, store, sha)
+    indexSession(db, store, session)
+  })
 }
 
 /** Deletes a Session's files, its folder last, and returns the commits it was linked to. A commit left with no Session loses its file. */
@@ -575,10 +573,27 @@ const INDEX_TABLES = `
 `
 
 /**
- * Runs `use` on a store's index in one transaction, after building the index
+ * Runs `use` on a Repo's index in one transaction, after building the index
  * from the files when it is new or of another version, and returns its result.
+ * A damaged index is deleted, built again from the files and logged, once; `use`
+ * then runs again. So each `use` must give the same result when the damage
+ * stopped it after it changed files: it then runs on an index built from them.
  */
-function withIndex<T>(store: string, use: (db: DatabaseSync) => T): T {
+function withIndex<T>(home: string, repo: Repo, use: (db: DatabaseSync) => T): T {
+  const store = storeOf(home, repo)
+  try {
+    return inIndex(store, use)
+  } catch (error) {
+    if (!isDamagedIndex(error)) throw error
+    deleteIndex(store)
+    const result = inIndex(store, use)
+    log(home, voice.indexRebuilt(repo.name))
+    return result
+  }
+}
+
+/** Runs `use` on a store's index in one transaction, as `withIndex` does, without looking for damage. */
+function inIndex<T>(store: string, use: (db: DatabaseSync) => T): T {
   const file = join(store, "index.sqlite")
   // Create the file first, so that it and SQLite's journal beside it are readable only by the owner.
   writeFileSync(file, "", { flag: "a", mode: 0o600 })
