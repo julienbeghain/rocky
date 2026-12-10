@@ -1,5 +1,5 @@
 import { existsSync, readFileSync, realpathSync } from "node:fs"
-import { dirname, relative, resolve } from "node:path"
+import { dirname, join, relative, resolve } from "node:path"
 import { text as readText } from "node:stream/consumers"
 import { parseArgs } from "node:util"
 
@@ -19,8 +19,9 @@ import {
   transcriptOf,
   type Turn,
 } from "./claude-code.ts"
+import type { GitHub, PullRequest } from "./github.ts"
 import { hook } from "./hook.ts"
-import { type TurnEdit, writersOf } from "./linker.ts"
+import { hunksOf, type TurnEdit, writersOf } from "./linker.ts"
 import { KINDS } from "./marks.ts"
 import { handle, markByHand, rescan } from "./recorder.ts"
 import { blame, type Blamed, commitNamed, findRepo, realPath, type Repo } from "./repo.ts"
@@ -29,6 +30,7 @@ import {
   checkStores,
   forget,
   hasSession,
+  type LinkedCommit,
   linkedCommit,
   linkedSha,
   type ListedSession,
@@ -38,14 +40,17 @@ import {
   setAnswer,
   storedSnapshots,
   storedTranscript,
+  storedTurnEdits,
   storedTurns,
 } from "./store.ts"
-import { type FileLine, voice } from "./voice.ts"
+import { type FileLine, type Of, voice } from "./voice.ts"
+import { linesAdded } from "./watcher.ts"
 
 type Io = {
   stdin: AsyncIterable<string | Uint8Array>
   env: Record<string, string | undefined>
   cwd: string
+  github: GitHub
 }
 
 type Result = { output: string; code: number }
@@ -214,11 +219,57 @@ function show(name: string | undefined, folder: string | undefined, io: Io): Res
   const { home, repo } = found
   const sha = commitNamed(repo.folder, name) ?? linkedSha(home, repo, name)
   if (!sha) return { output: voice.noSuchCommit(name, repo.name), code: 1 }
-  const commit = linkedCommit(home, repo, sha)
-  if (!commit) return { output: voice.noSessionBehind(sha, repo.name), code: 0 }
+  const links = linksOf(found, sha, io.github)
+  if ("code" in links) return links
   const snapshots = storedSnapshots(home, repo)
-  const sessions = commit.sessions.map((id) => ({ id, snapshots: snapshots.filter(({ session }) => session === id) }))
-  return { output: voice.behindCommit(sha, repo.name, sessions), code: 0 }
+  const sessions = links.commit.sessions.map((id) => ({ id, snapshots: snapshots.filter(({ session }) => session === id) }))
+  return { output: voice.behindCommit(links.of, sessions), code: 0 }
+}
+
+/**
+ * The links of a commit, with the commit as rocky names it: those in the store,
+ * else those of the original commits of the PR that GitHub merged as it, as a
+ * squash merge does, with the lines it added to `file` linked again. Or what
+ * rocky says when there are none.
+ */
+function linksOf({ home, repo }: Found, sha: string, github: GitHub, file?: string): { commit: LinkedCommit; of: Of } | Result {
+  const of = { sha, name: repo.name }
+  const stored = linkedCommit(home, repo, sha)
+  if (stored) return { commit: stored, of }
+  let pr: PullRequest | null = null
+  try {
+    // GitHub knows only a repo with a remote.
+    if (repo.remote) pr = github.mergedAs(repo.folder, sha)
+  } catch (error) {
+    return { output: voice.gitHubFailed(of, error instanceof Error ? error.message : String(error)), code: 0 }
+  }
+  // A PR merged by rebase can keep its last commit as it was: that one holds only its own work.
+  if (pr?.commits.includes(sha)) pr = null
+  const originals = pr?.commits.flatMap((original) => linkedCommit(home, repo, original) ?? []) ?? []
+  const merged = { ...of, ...(pr ? { pr: pr.number } : {}) }
+  if (originals.length === 0) return { output: voice.noSessionBehind(merged), code: 0 }
+  return { commit: mergedFrom({ home, repo }, sha, originals, file), of: merged }
+}
+
+/**
+ * A commit that holds the work of `originals`, as a squash merge does: their
+ * Sessions, and each line it added to `file` linked to the Turn whose edit wrote
+ * it, among the edits that the originals link their own lines to. A line is found
+ * by its text, as it may have moved since.
+ */
+function mergedFrom({ home, repo }: Found, sha: string, originals: LinkedCommit[], file: string | undefined): LinkedCommit {
+  const sessions = [...new Set(originals.flatMap(({ sessions }) => sessions))]
+  // Each edit an original links to came before it, so before the last one.
+  const at = originals.map((original) => original.at).sort().at(-1)!
+  const commit = { sha, at, worktree: repo.folder, files: file === undefined ? [] : [file], from: [], sessions }
+  if (file === undefined) return commit
+  // An original may have been made in another worktree: its lines name each edit's file by its path in the repo.
+  const paths = new Map(originals.flatMap(({ hunks = [] }) => hunks.map((hunk) => [`${hunk.session} ${hunk.call}`, hunk.file] as const)))
+  const edits = storedTurnEdits(home, repo, sessions).flatMap((edit) => {
+    const path = paths.get(`${edit.session} ${edit.call}`)
+    return path === undefined ? [] : { ...edit, file: join(repo.folder, path) }
+  })
+  return { ...commit, hunks: hunksOf(commit, linesAdded(repo.folder, sha, file), edits) }
 }
 
 /**
@@ -237,7 +288,7 @@ function why(args: string[], io: Io): Result {
   if ("code" in found) return found
   const place = { file: relative(found.repo.folder, file), line: asked.line }
   const blamed = blame(file, asked.line)
-  return blamed?.sha ? committed(found, { ...blamed, sha: blamed.sha }, place) : uncommitted(found.home, file, lines, place, io)
+  return blamed?.sha ? committed(found, { ...blamed, sha: blamed.sha }, place, io.github) : uncommitted(found.home, file, lines, place, io)
 }
 
 /** The file and the line that `rocky why` takes, as `<file>:<line>`, or null when it is given no such one. */
@@ -247,13 +298,14 @@ function lineArgument(args: string[]): { path: string; line: number } | null {
 }
 
 /** Explains a committed line: the Turn its commit links it to, else the Sessions behind that commit. */
-function committed({ home, repo }: { home: string; repo: Repo }, blamed: Blamed & { sha: string }, place: FileLine): Result {
-  const commit = linkedCommit(home, repo, blamed.sha)
-  if (!commit) return { output: voice.noSessionBehind(blamed.sha, repo.name), code: 0 }
+function committed(found: Found, blamed: Blamed & { sha: string }, place: FileLine, github: GitHub): Result {
+  const links = linksOf(found, blamed.sha, github, blamed.file)
+  if ("code" in links) return links
+  const { home, repo } = found
+  const { commit, of: from } = links
   const hunk = commit.hunks?.find(({ file, start, end }) => file === blamed.file && start <= blamed.line && blamed.line <= end)
   const turns = hunk && storedTurns(home, repo, hunk.session, hunk.run)
   const turn = hunk && turns?.find((each) => each.turn === hunk.turn)
-  const from = { sha: commit.sha, name: repo.name }
   if (hunk && turns && turn) {
     const raw = { file: storedTranscript(home, repo, hunk.session, hunk.run), zipped: true }
     return { output: voice.turnFound({ ...place, commit: from, session: hunk.session, ...spoken(turn, turns), wrote: hunk.call, raw }), code: 0 }
@@ -371,8 +423,11 @@ function parse(args: string[], names: string[]): { positionals: string[]; values
   return texts.length === Object.keys(values).length ? { positionals, values: Object.fromEntries(texts) } : null
 }
 
+/** A Repo, with the HOME its store is under. */
+type Found = { home: string; repo: Repo }
+
 /** The Repo that holds `folder` (the cwd by default), with HOME; or the failure `command` shows. */
-function repoArgument(command: string, folder: string | undefined, io: Io): { home: string; repo: Repo } | Result {
+function repoArgument(command: string, folder: string | undefined, io: Io): Found | Result {
   if (!io.env.HOME) return { output: voice.noHome(), code: 1 }
   const path = resolve(io.cwd, folder ?? ".")
   const repo = findRepo(path)

@@ -8,6 +8,7 @@ process.removeAllListeners("warning")
 process.on("warning", (warning) => warning.name === "ExperimentalWarning" || printWarning?.(warning))
 
 const { main } = await import("../src/main.ts")
-const { output, code } = await main(process.argv.slice(2), { stdin: process.stdin, env: process.env, cwd: process.cwd() })
+const { gh } = await import("../src/github.ts")
+const { output, code } = await main(process.argv.slice(2), { stdin: process.stdin, env: process.env, cwd: process.cwd(), github: gh })
 if (output) (code === 0 ? process.stdout : process.stderr).write(`${output}\n`)
 process.exitCode = code
