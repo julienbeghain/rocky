@@ -1,5 +1,5 @@
-import { realpathSync } from "node:fs"
-import { resolve } from "node:path"
+import { existsSync, readFileSync, realpathSync } from "node:fs"
+import { dirname, relative, resolve } from "node:path"
 import { text as readText } from "node:stream/consumers"
 import { parseArgs } from "node:util"
 
@@ -12,12 +12,18 @@ import {
   currentSession,
   hasCommand,
   missingHooks,
+  ownersWords,
+  readSession,
   SETTINGS,
+  transcriptFiles,
+  transcriptOf,
+  type Turn,
 } from "./claude-code.ts"
 import { hook } from "./hook.ts"
+import { type TurnEdit, writersOf } from "./linker.ts"
 import { KINDS } from "./marks.ts"
 import { handle, markByHand, rescan } from "./recorder.ts"
-import { commitNamed, findRepo, type Repo } from "./repo.ts"
+import { blame, type Blamed, commitNamed, findRepo, realPath, type Repo } from "./repo.ts"
 import {
   type Answer,
   checkStores,
@@ -31,8 +37,10 @@ import {
   search,
   setAnswer,
   storedSnapshots,
+  storedTranscript,
+  storedTurns,
 } from "./store.ts"
-import { voice } from "./voice.ts"
+import { type FileLine, voice } from "./voice.ts"
 
 type Io = {
   stdin: AsyncIterable<string | Uint8Array>
@@ -66,6 +74,8 @@ export async function main(argv: string[], io: Io): Promise<Result> {
       return log(arg, io)
     case "show":
       return show(arg, argv[2], io)
+    case "why":
+      return why(argv.slice(1), io)
     case "search":
       return searchRepo(argv.slice(1), io)
     case "reindex":
@@ -209,6 +219,87 @@ function show(name: string | undefined, folder: string | undefined, io: Io): Res
   const snapshots = storedSnapshots(home, repo)
   const sessions = commit.sessions.map((id) => ({ id, snapshots: snapshots.filter(({ session }) => session === id) }))
   return { output: voice.behindCommit(sha, repo.name, sessions), code: 0 }
+}
+
+/**
+ * Explains a line of a file: the Turn whose edit wrote it, found through the
+ * commit `git blame` names, else the Sessions behind that commit. A line not
+ * committed yet is explained from the edits of the current Session.
+ */
+function why(args: string[], io: Io): Result {
+  const asked = lineArgument(args)
+  if (!asked) return { output: voice.whyUsage(), code: 1 }
+  const given = resolve(io.cwd, asked.path)
+  const file = realPath(given)
+  const lines = linesOf(file)
+  if (!lines || asked.line < 1 || asked.line > lines.length) return { output: voice.noSuchLine(asked.path, asked.line), code: 1 }
+  const found = repoArgument("why", dirname(given), io)
+  if ("code" in found) return found
+  const place = { file: relative(found.repo.folder, file), line: asked.line }
+  const blamed = blame(file, asked.line)
+  return blamed?.sha ? committed(found, { ...blamed, sha: blamed.sha }, place) : uncommitted(found.home, file, lines, place, io)
+}
+
+/** The file and the line that `rocky why` takes, as `<file>:<line>`, or null when it is given no such one. */
+function lineArgument(args: string[]): { path: string; line: number } | null {
+  const [, path, line] = (args.length === 1 && /^(.+):(\d+)$/.exec(args[0]!)) || []
+  return path && line ? { path, line: Number(line) } : null
+}
+
+/** Explains a committed line: the Turn its commit links it to, else the Sessions behind that commit. */
+function committed({ home, repo }: { home: string; repo: Repo }, blamed: Blamed & { sha: string }, place: FileLine): Result {
+  const commit = linkedCommit(home, repo, blamed.sha)
+  if (!commit) return { output: voice.noSessionBehind(blamed.sha, repo.name), code: 0 }
+  const hunk = commit.hunks?.find(({ file, start, end }) => file === blamed.file && start <= blamed.line && blamed.line <= end)
+  const turns = hunk && storedTurns(home, repo, hunk.session, hunk.run)
+  const turn = hunk && turns?.find((each) => each.turn === hunk.turn)
+  const from = { sha: commit.sha, name: repo.name }
+  if (hunk && turns && turn) {
+    const raw = { file: storedTranscript(home, repo, hunk.session, hunk.run), zipped: true }
+    return { output: voice.turnFound({ ...place, commit: from, session: hunk.session, ...spoken(turn, turns), wrote: hunk.call, raw }), code: 0 }
+  }
+  const snapshots = storedSnapshots(home, repo)
+  const sessions = commit.sessions.map((id) => ({
+    id,
+    snapshots: snapshots.filter(({ session }) => session === id),
+    transcript: storedTranscript(home, repo, id, null),
+  }))
+  return { output: voice.noTurnFound(place, from, sessions), code: 0 }
+}
+
+/** The lines of a file, or null when it does not exist. */
+function linesOf(file: string): string[] | null {
+  if (!existsSync(file)) return null
+  const lines = readFileSync(file, "utf8").split("\n")
+  // A last newline ends the last line: the empty text after it is no line.
+  return lines.at(-1) === "" ? lines.slice(0, -1) : lines
+}
+
+/** Explains a line not committed yet, of a file and its `lines`, from the edits of the Session whose agent runs rocky. */
+function uncommitted(home: string, file: string, lines: string[], place: FileLine, io: Io): Result {
+  const source = currentSession(home, io.env)
+  if (!source) return { output: voice.uncommittedNoSession(place), code: 0 }
+  const { turns } = readSession(transcriptFiles(source))
+  const edits = turns.flatMap(({ run, turn, calls }) =>
+    calls.flatMap(({ id, file: edited, ended, added }): TurnEdit[] =>
+      edited && ended && added ? [{ session: source.session, run, turn, call: id, file: realPath(edited), at: ended, added }] : []
+    )
+  )
+  const edit = writersOf(file, lines, edits)[place.line - 1]
+  const turn = edit && turns.find((each) => each.run === edit.run && each.turn === edit.turn)
+  if (!edit || !turn) return { output: voice.uncommittedNotWritten(place, source.session), code: 0 }
+  const raw = { file: transcriptOf(source, edit.run), zipped: false }
+  return { output: voice.turnFound({ ...place, commit: null, session: source.session, ...spoken(turn, turns), wrote: edit.call, raw }), code: 0 }
+}
+
+/**
+ * A Turn with the owner's own words as its prompt, without what Claude Code adds.
+ * A Turn that a notice on background work started has none: it gets those of
+ * the last Turn before it that has some (`askedIn`), as the owner asked for that work there.
+ */
+function spoken(turn: Turn, turns: Turn[]): { turn: Turn; askedIn?: number } {
+  const asked = turns.findLast((each) => each.run === turn.run && each.turn <= turn.turn && ownersWords(each.prompt) !== "")
+  return { turn: { ...turn, prompt: asked ? ownersWords(asked.prompt) : "" }, ...(asked && asked !== turn ? { askedIn: asked.turn } : {}) }
 }
 
 const SEARCH_HITS = 20

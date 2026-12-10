@@ -1,6 +1,7 @@
 // The commit watcher: reads the reflog of each worktree's HEAD, which says every
 // move HEAD made, and finds the commits made since rocky last looked. It only
 // reads the repo.
+import type { Added } from "./linker.ts"
 import { isRebaseStart, isRebaseStep, type Rewrite, rewritesOf } from "./rebase.ts"
 import { branchOf, git, gitWith } from "./repo.ts"
 
@@ -109,11 +110,25 @@ function putsBack(worktree: string, file: string, sha: string, { from, to }: Res
 
 /** What a commit put in a file, or what changed in it between two: the lines added that hold a word, and the id of the whole content. */
 function contentPut(worktree: string, file: string, ...commits: string[]): string[] {
-  const options = ["-r", "--root", "--no-commit-id", "-p", "-U0", "--full-index", "--no-renames", "--no-ext-diff", "--no-textconv"]
-  const patch = git(worktree, "--literal-pathspecs", "diff-tree", ...options, ...commits, "--", file) ?? ""
-  const [header = "", ...hunks] = patch.split(/^(?=@@ )/m)
+  const [header = "", ...hunks] = patchOf(worktree, file, ...commits)
   const id = /^index \w+\.\.(\w+)/m.exec(header)?.[1]
   return [...(id ? [id] : []), ...hunks.join("").split("\n").filter((line) => /^\+.*\w/.test(line))]
+}
+
+/** The lines a commit added to a file, by its path in the repo, in runs, each from its line in the new content. A merge adds none. */
+export function linesAdded(worktree: string, sha: string, file: string): Added[] {
+  const [, ...hunks] = patchOf(worktree, file, sha)
+  return hunks.map((hunk) => {
+    const [header = "", ...lines] = hunk.split("\n")
+    const start = Number(/^@@ -\S+ \+(\d+)/.exec(header)?.[1])
+    return { file, start, lines: lines.flatMap((line) => (line.startsWith("+") ? line.slice(1) : [])) }
+  })
+}
+
+/** The patch of a file in a commit, or between two, with no lines around each change: its header, then each hunk. */
+function patchOf(worktree: string, file: string, ...commits: string[]): string[] {
+  const options = ["-r", "--root", "--no-commit-id", "-p", "-U0", "--full-index", "--no-renames", "--no-ext-diff", "--no-textconv"]
+  return (git(worktree, "--literal-pathspecs", "diff-tree", ...options, ...commits, "--", file) ?? "").split(/^(?=@@ )/m)
 }
 
 /** The commits rewritten by the rebase whose last step is the move at `last`, if it is one and any of its moves is new. */

@@ -2,7 +2,7 @@
 // are, how hooks sit in their settings.json and a command in their skills, what a
 // hook reads and prints, and how a Transcript is laid out.
 import { lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, statSync, writeFileSync } from "node:fs"
-import { basename, dirname, isAbsolute, join, resolve } from "node:path"
+import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path"
 
 /** The Claude Code hook events rocky listens to, and the `rocky hook` event each one runs. */
 const ROCKY_HOOKS = {
@@ -237,17 +237,23 @@ export type TranscriptFile = { run: string | null; lines: Buffer }
 
 /** A Session's Transcript files: the main one, then each Subagent run in `<session>/subagents/`. */
 export function transcriptFiles(event: SessionSource): TranscriptFile[] {
-  const folder = join(dirname(event.transcript), event.session, "subagents")
+  const folder = subagentsOf(event)
   const runs = isFolder(folder)
     ? readdirSync(folder, { withFileTypes: true })
         .filter((entry) => entry.isFile() && /^agent-[\w-]+\.jsonl$/.test(entry.name))
-        .map((entry) => entry.name)
+        .map((entry) => entry.name.slice(0, -".jsonl".length))
         .sort()
     : []
-  return [
-    { run: null, lines: completeLines(event.transcript) },
-    ...runs.map((name) => ({ run: name.slice(0, -".jsonl".length), lines: completeLines(join(folder, name)) })),
-  ]
+  return [null, ...runs].map((run) => ({ run, lines: completeLines(transcriptOf(event, run)) }))
+}
+
+/** Where Claude Code keeps the Transcript file of a Session's main Transcript (`run` null) or of one of its Subagent runs. */
+export function transcriptOf(source: SessionSource, run: string | null): string {
+  return run === null ? source.transcript : join(subagentsOf(source), `${run}.jsonl`)
+}
+
+function subagentsOf({ session, transcript }: SessionSource): string {
+  return join(dirname(transcript), session, "subagents")
 }
 
 function completeLines(file: string): Buffer {
@@ -257,10 +263,20 @@ function completeLines(file: string): Buffer {
 
 /**
  * A tool the agent called in a Turn: when it called it (`at`), when the result
- * came back, or when a background call was over or stopped (`ended`), the file it
- * edited, if it edited one, and what it ran, if it ran Bash.
+ * came back, or when a background call was over or stopped (`ended`), what it
+ * acted on (`input`, such as a file or a command), the file it edited, if it
+ * edited one, with the lines it `added`, and what it ran, if it ran Bash.
  */
-export type ToolCall = { id: string; at: string | null; ended: string | null; tool: string; file: string | null; bash: BashRun | null }
+export type ToolCall = {
+  id: string
+  at: string | null
+  ended: string | null
+  tool: string
+  input: string
+  file: string | null
+  added: string[] | null
+  bash: BashRun | null
+}
 
 /**
  * A Bash call's command, the folder it started in, what it printed, and whether it
@@ -269,10 +285,19 @@ export type ToolCall = { id: string; at: string | null; ended: string | null; to
 type BashRun = { command: string; cwd: string; output: string; background: boolean; task: string | null }
 
 /**
- * One prompt and the agent's work until it stops, with the text it wrote (`said`)
- * and its tool calls: in the main Transcript (`run` null) or in a Subagent run.
+ * One prompt and the agent's work until it stops: the text it wrote and its tool
+ * calls in order (`work`), and its tool calls alone. It is in the main Transcript
+ * (`run` null) or in a Subagent run, and takes the `lines` from its first to its last there, from 1.
  */
-type Turn = { run: string | null; turn: number; at: string | null; prompt: string; said: string[]; calls: ToolCall[] }
+export type Turn = {
+  run: string | null
+  turn: number
+  at: string | null
+  prompt: string
+  work: (string | ToolCall)[]
+  calls: ToolCall[]
+  lines: [number, number]
+}
 
 /** What rocky reads from a Session's Transcript files. */
 export type Session = { title: string | null; cwd: string | null; started: string | null; ended: string | null; turns: Turn[] }
@@ -307,16 +332,27 @@ export function typed(prompt: string): string {
   return command && /^<command-(name|message)>/.test(prompt) ? `${command} ${args ?? ""}`.trim() : prompt
 }
 
+/** What Claude Code adds to a prompt for the agent: reminders, notices on background work, and what a command the owner ran printed. */
+const HARNESS = /<(system-reminder|task-notification|local-command-caveat|local-command-stdout|local-command-stderr|bash-stdout|bash-stderr)>.*?<\/\1>/gs
+
+/** The owner's own words in a prompt: as typed, without what Claude Code adds. */
+export function ownersWords(prompt: string): string {
+  return typed(prompt.replaceAll(HARNESS, "").trim())
+}
+
 /** One Transcript file's Turns. The main file also gives the Session its title, folder and times. */
 function readTurns({ run, lines }: TranscriptFile, session: Session, ends: Ends): Turn[] {
   const turns: Turn[] = []
   const waiting: Waiting = new Map()
-  const entries = lines.toString("utf8").split("\n").flatMap(parseLine)
-  if (run === null) session.title = titleOf(entries)
-  for (const entry of entries) {
+  // The lines end with a newline, so the text after the last one is no line.
+  const texts = lines.toString("utf8").split("\n").slice(0, -1)
+  const entries = texts.flatMap((text, i) => parseLine(text).map((entry) => ({ entry, line: i + 1 })))
+  if (run === null) session.title = titleOf(entries.map(({ entry }) => entry))
+  for (const { entry, line } of entries) {
     if (run === null) noteSession(session, entry)
-    readEntry(entry, run, turns, waiting, ends)
+    readEntry(entry, line, run, turns, waiting, ends)
   }
+  for (const [i, turn] of turns.entries()) turn.lines[1] = (turns[i + 1]?.lines[0] ?? texts.length + 1) - 1
   return turns
 }
 
@@ -327,23 +363,30 @@ function titleOf(entries: Record<string, unknown>[]): string | null {
   return typeof title === "string" ? title : null
 }
 
-/** Calls waiting for their result, by tool call id, with the file that an Edit or Write call names, and the task a TaskStop call `stops`. */
+/**
+ * Calls waiting for their result, by tool call id, with the file that an Edit or
+ * Write call names and the lines its input adds, and the task a TaskStop call `stops`.
+ */
 type Waiting = Map<string, WaitingCall>
-type WaitingCall = { call: ToolCall; file: string | null; stops: string | null }
+type WaitingCall = { call: ToolCall; edit: { file: string; added: string[] } | null; stops: string | null }
 
 /** When background work ended, by the id of its tool call or of its task: the first notice that it is over, or the TaskStop call that stopped it. */
 type Ends = Map<string, string>
 
-const EDIT_TOOLS = new Set(["Edit", "Write"])
+/** The edit tools, with the input that holds the text each one writes. */
+const EDIT_TOOLS = new Map([
+  ["Edit", "new_string"],
+  ["Write", "content"],
+])
 
-/** Adds what one Transcript line holds: a prompt that starts a Turn, the agent's text, tool calls, or tool results. */
-function readEntry(entry: Record<string, unknown>, run: string | null, turns: Turn[], waiting: Waiting, ends: Ends): void {
+/** Adds what one Transcript line, at `line` in its file, holds: a prompt that starts a Turn, the agent's text, tool calls, or tool results. */
+function readEntry(entry: Record<string, unknown>, line: number, run: string | null, turns: Turn[], waiting: Waiting, ends: Ends): void {
   noteNotices(entry, ends)
   const content = isObject(entry.message) ? entry.message.content : undefined
   if (entry.type === "user" && isPrompt(entry, content)) {
-    turns.push({ run, turn: (turns.at(-1)?.turn ?? 0) + 1, at: timestamp(entry), prompt: texts(content).join("\n"), said: [], calls: [] })
+    turns.push({ run, turn: (turns.at(-1)?.turn ?? 0) + 1, at: timestamp(entry), prompt: texts(content).join("\n"), work: [], calls: [], lines: [line, line] })
   } else if (entry.type === "assistant") {
-    addWork(entry, content, () => lastTurn(turns, run, entry), waiting)
+    addWork(entry, content, () => lastTurn(turns, run, entry, line), waiting)
   } else if (entry.type === "user") {
     addResults(content, entry, waiting, ends)
   }
@@ -351,24 +394,53 @@ function readEntry(entry: Record<string, unknown>, run: string | null, turns: Tu
 
 /** Adds the agent's text and tool calls in one line to their Turn. A line with neither, such as thinking, starts no Turn. */
 function addWork(entry: Record<string, unknown>, content: unknown, turn: () => Turn, waiting: Waiting): void {
-  for (const text of texts(content)) turn().said.push(text)
+  for (const text of texts(content)) turn().work.push(text)
   for (const block of toolUses(content)) addCall(block, turn(), entry, waiting)
 }
 
 /** Adds a tool call to its Turn. It then waits for its result. */
 function addCall(block: ToolUse, turn: Turn, entry: Record<string, unknown>, waiting: Waiting): void {
-  const { file_path: file, command, run_in_background: background, task_id: task } = isObject(block.input) ? block.input : {}
+  const input = isObject(block.input) ? block.input : {}
+  const { command, run_in_background: background, task_id: task } = input
   const cwd = cwdOf(entry)
   const bash = block.name === "Bash" && typeof command === "string" ? { command, cwd, output: "", background: background === true, task: null } : null
-  const call: ToolCall = { id: block.id, at: timestamp(entry), ended: null, tool: block.name, file: null, bash }
+  const call: ToolCall = { id: block.id, at: timestamp(entry), ended: null, tool: block.name, input: inputOf(input, cwd), file: null, added: null, bash }
+  turn.work.push(call)
   turn.calls.push(call)
   const stops = call.tool === "TaskStop" && typeof task === "string" ? task : null
-  waiting.set(call.id, { call, file: EDIT_TOOLS.has(call.tool) && typeof file === "string" ? resolve(cwd, file) : null, stops })
+  waiting.set(call.id, { call, edit: editOf(call.tool, input, cwd), stops })
+}
+
+/** The file an Edit or Write call names, and the lines its input adds, or null for any other call. */
+function editOf(tool: string, input: Record<string, unknown>, cwd: string): WaitingCall["edit"] {
+  const writes = EDIT_TOOLS.get(tool)
+  const [file, written] = writes ? [input.file_path, input[writes]] : []
+  return typeof file === "string" ? { file: resolve(cwd, file), added: linesOf(typeof written === "string" ? written : "") } : null
+}
+
+/** The inputs that name what a tool call acts on, the most telling first. */
+const INPUT_NAMES = ["file_path", "notebook_path", "command", "pattern", "url", "query", "skill", "description", "task_id", "prompt"]
+
+/**
+ * What a tool call acts on: the first input that names it, else its first text
+ * input, else nothing. A path inside the folder the call ran in is given from there.
+ */
+function inputOf(input: Record<string, unknown>, cwd: string): string {
+  const name = [...INPUT_NAMES, ...Object.keys(input)].find((key) => typeof input[key] === "string")
+  const value = name ? String(input[name]) : ""
+  const inside = relative(cwd, resolve(cwd, value))
+  return name?.endsWith("_path") && inside && !/^\.\.(\/|$)/.test(inside) && !isAbsolute(inside) ? inside : value
+}
+
+/** A text's lines, without the empty one after a last newline. */
+function linesOf(text: string): string[] {
+  const lines = text.split("\n")
+  return lines.at(-1) === "" ? lines.slice(0, -1) : lines
 }
 
 /** The Turn under way; the agent's text and tool calls before the first prompt go in a Turn 0 with no prompt. */
-function lastTurn(turns: Turn[], run: string | null, entry: Record<string, unknown>): Turn {
-  if (turns.length === 0) turns.push({ run, turn: 0, at: timestamp(entry), prompt: "", said: [], calls: [] })
+function lastTurn(turns: Turn[], run: string | null, entry: Record<string, unknown>, line: number): Turn {
+  if (turns.length === 0) turns.push({ run, turn: 0, at: timestamp(entry), prompt: "", work: [], calls: [], lines: [line, line] })
   return turns.at(-1)!
 }
 
@@ -410,17 +482,27 @@ function addResults(content: unknown, entry: Record<string, unknown>, waiting: W
 
 /**
  * Ends a call with its result: an Edit or Write call without an error gets its
- * file, and a Bash call what it printed, even when it failed. A background call
+ * file and the lines it added, and a Bash call what it printed, even when it failed. A background call
  * goes on after its result, unless it failed. A TaskStop call without an error ends the task it names.
  */
-function addResult({ call, file, stops }: WaitingCall, block: Record<string, unknown>, entry: Record<string, unknown>, ends: Ends): void {
+function addResult({ call, edit, stops }: WaitingCall, block: Record<string, unknown>, entry: Record<string, unknown>, ends: Ends): void {
   const failed = block.is_error === true
   if (!failed) {
-    call.file = file
+    if (edit) Object.assign(call, { file: edit.file, added: patched(call.tool, entry) ?? edit.added })
     if (stops) noteEnd(ends, stops, timestamp(entry))
   }
   if (call.bash) addOutput(call.bash, block.content, entry, failed)
   if (!call.bash?.background) call.ended = timestamp(entry)
+}
+
+/**
+ * The lines an Edit call added, by its patch record, or null without one, as in a
+ * Subagent run: its input then gives them. A Write call adds the whole content it writes.
+ */
+function patched(tool: string, { toolUseResult }: Record<string, unknown>): string[] | null {
+  if (tool !== "Edit" || !isObject(toolUseResult) || !Array.isArray(toolUseResult.structuredPatch)) return null
+  const lines = toolUseResult.structuredPatch.flatMap((hunk) => (isObject(hunk) && Array.isArray(hunk.lines) ? hunk.lines : []))
+  return lines.flatMap((line) => (typeof line === "string" && line.startsWith("+") ? line.slice(1) : []))
 }
 
 /** Keeps what a Bash call printed, and the task it goes on as in the background, unless it failed. */
