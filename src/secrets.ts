@@ -1,0 +1,659 @@
+// Finds secrets in one text of a Transcript. Ported from the `redact` package of
+// Entire's CLI (https://github.com/entireio/cli, commit a1966955, files
+// redact.go, providers.go and authheader.go), under this licence:
+//
+//   MIT License
+//
+//   Copyright (c) 2026 Entire Inc.
+//
+//   Permission is hereby granted, free of charge, to any person obtaining a copy
+//   of this software and associated documentation files (the "Software"), to deal
+//   in the Software without restriction, including without limitation the rights
+//   to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+//   copies of the Software, and to permit persons to whom the Software is
+//   furnished to do so, subject to the following conditions:
+//
+//   The above copyright notice and this permission notice shall be included in all
+//   copies or substantial portions of the Software.
+//
+//   THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+//   IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+//   FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+//   AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+//   LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+//   OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+//   SOFTWARE.
+//
+// What differs from Entire:
+// - Entire also runs betterleaks, a Go library with several hundred vendor rules.
+//   `vendorTokens` and `looseCredentials` are rocky's own stand-in for it, for the
+//   formats that Entire's other passes miss.
+// - Entire leaves out texts under path keys and every key that ends in "id", so as
+//   not to damage them. A mark damages nothing: here an id or a signature is still
+//   scanned, for all but entropy.
+// - Go's regexes run in linear time and JavaScript's do not, so each repeat that
+//   could go quadratic on a long text has an upper bound here, and the runs that
+//   can be as long as the text (`runs`, `isImage`) are found without a repeat.
+// - Entire knows a password by its bare key or a database's. Here any prefix will do.
+
+/** A span of a text, and the name of the pass that found it. */
+export type Found = { start: number; end: number; by: string }
+
+type Span = { start: number; end: number }
+
+/**
+ * The secrets in `text`, as spans that do not overlap. `writtenKey` is the JSON key the
+ * text sits under, if any, and `inCredentials` says whether it is inside an object
+ * that names a host and a user, where a bare `password` key is a credential.
+ */
+export function findSecrets(text: string, writtenKey: string | null, inCredentials: () => boolean): Found[] {
+  if (isImage(text)) return []
+  // A key is read again for each text under it, so one longer than any name counts as none.
+  const key = writtenKey !== null && isLong(writtenKey) ? null : writtenKey
+  if (key !== null && isStructuralKey(key)) return merged(scan(text, KNOWN_SHAPES))
+  if (key === null || !CREDENTIAL_KEY_WORD.test(key)) return merged(scan(text))
+  const whole = [{ start: 0, end: text.length, by: "credential-key" }]
+  if (text.length >= 6 && isLooseCredential(key, text)) return whole
+  const found = [...scan(text), ...scanUnderKey(text, key)]
+  if (found.length === 0 && isCredentialKey(key, isEnvPassword(key) || inCredentials()) && isRealValue(key, text)) return whole
+  return merged(found)
+}
+
+/** True when an object with these keys describes a connection: it names a host and a user. */
+export function isCredentialObject(keys: string[]): boolean {
+  const forms = new Set(keys.flatMap(keyForms))
+  const names = (words: string[]) => words.some((word) => forms.has(word))
+  return (
+    names(["host", "hostname", "server", "addr", "address", "datasource", "data_source"]) &&
+    names(["user", "username", "userid", "user_id", "uid"])
+  )
+}
+
+type Pass = [name: string, pass: (text: string) => Span[]]
+
+const KNOWN_SHAPES: Pass[] = [
+  ["provider-token", providerTokens],
+  ["vendor-token", vendorTokens],
+  ["credentialed-uri", credentialedUris],
+  ["connection-string", connectionStrings],
+  ["shell-stdin", shellStdinSecrets],
+  ["credential-value", credentialValues],
+  ["credential-value", looseCredentials],
+]
+const PASSES: Pass[] = [["entropy", highEntropy], ...KNOWN_SHAPES]
+
+/** The length of `pgpwd=x`, the shortest text in which a pass finds anything. */
+const SHORTEST = 7
+
+function scan(text: string, passes = PASSES): Found[] {
+  if (text.length < SHORTEST) return []
+  return passes.flatMap(([by, pass]) => pass(text).map(({ start, end }) => ({ start, end, by })))
+}
+
+/** Scans a text as the `"key":"text"` it came from, so that a key such as Authorization counts. */
+function scanUnderKey(text: string, key: string): Found[] {
+  if (text.length < SHORTEST) return []
+  const prefix = `"${key}":"`
+  return scan(`${prefix}${text}"`)
+    .map(({ start, end, by }) => ({
+      start: Math.max(start - prefix.length, 0),
+      end: Math.min(end - prefix.length, text.length),
+      by,
+    }))
+    .filter(({ start, end }) => start < end)
+}
+
+/** Joins spans that touch or overlap; each keeps the pass of its first, largest span. */
+export function merged(found: Found[]): Found[] {
+  const spans: Found[] = []
+  for (const next of found.filter(({ start, end }) => start < end).sort((a, b) => a.start - b.start || b.end - a.end)) {
+    const last = spans.at(-1)
+    if (last && next.start <= last.end) last.end = Math.max(last.end, next.end)
+    else spans.push({ ...next })
+  }
+  return spans
+}
+
+/**
+ * The spans of a pattern's matches, or of the group `value` when the pattern has
+ * the `d` flag, each as `pick` gives it. A match that `pick` drops is not kept in
+ * memory: a long text can have millions.
+ */
+export function spansOf(
+  text: string,
+  pattern: RegExp,
+  pick: (span: Span, match: RegExpExecArray) => Span | null = (span) => span
+): Span[] {
+  const spans: Span[] = []
+  for (const match of text.matchAll(pattern)) {
+    const [start, end] = match.indices?.groups?.value ?? [match.index, match.index + match[0].length]
+    const span = pick({ start, end }, match)
+    if (span) spans.push(span)
+  }
+  return spans
+}
+
+// Keys
+
+/** Stems of the words that make a key worth scanning together with its value. */
+const CREDENTIAL_KEY_WORD = /access|api|auth|cred|key|secret|token|pass|psw|pw/i
+
+/**
+ * Keys whose text may read as random and be no secret: signatures and ids. An AWS
+ * access key id is a credential in spite of its suffix.
+ */
+function isStructuralKey(key: string): boolean {
+  const form = camelForm(key)
+  return /signature$/.test(form) || (/(?:^|_)(?:uu)?ids?$/.test(form) && !isAccessKeyId(form))
+}
+
+const IMAGE_HEAD = /^(?:data:[a-z]{1,40}\/[a-z]{1,40};base64,)?(?:iVBORw0KGgo|\/9j\/|R0lGOD|UklGR|JVBERi0)[A-Za-z0-9+/]{100}/
+
+/** True for a whole text that is a base64 PNG, JPEG, GIF, WebP or PDF, as a tool result holds it. */
+function isImage(text: string): boolean {
+  const head = IMAGE_HEAD.exec(text)?.[0]
+  if (head === undefined) return false
+  const rest = text.slice(head.length)
+  const end = rest.search(/[^A-Za-z0-9+/]/)
+  return end === -1 || /^={1,2}$/.test(rest.slice(end))
+}
+
+const DB_PASSWORD_KEY =
+  "(?:db|database|pg|postgres|postgresql|mysql|mariadb|redis|mongo|mongodb|sqlserver|mssql|jdbc)" +
+  "(?:[_-]{1,4}[a-z0-9]{1,40}){0,8}[_-]{0,4}(?:password|passwd|pwd)"
+
+/** Explicit credential names, with any prefix; a bare `secret` or `token` counts only after a prefix. */
+const SECRET_KEY =
+  "(?:(?:[a-z0-9]+[_-]+)*(?:api[_-]*key|auth[_-]*token|access[_-]*token|refresh[_-]*token|client[_-]*secret|" +
+  "consumer[_-]*secret|secret[_-]*key|secret[_-]*access[_-]*key|private[_-]*key|ssh[_-]*key)|(?:[a-z0-9]+[_-]+)+(?:secret|token))"
+
+const SENSITIVE_KEY = new RegExp(`^(?:${DB_PASSWORD_KEY}|${SECRET_KEY})$`)
+/** A password's key, with any prefix: `smtp_password`, `user_pass`. Entire knows only the bare names. */
+const PASSWORD_KEY = /(?:^|_)(?:password|passwd|pwd|pass|passphrase)$/
+/** Names an env file gives a password, whatever the value looks like. */
+const ENV_PASSWORD = /^(?:[A-Z0-9_]+_)?(?:PASSWORD|PASSWD|PASSPHRASE)$/
+const PASSWORD_WORD = /(?:^|_)(?:pass|passwd|password|pwd|passphrase)(?:_|$)/
+const ACCESS_KEY_STEM = /^(?:[a-z0-9]+_)*access_key_(?:id|account)$/
+/** `next_page_token` and the like: pagination and debug handles, not credentials. */
+const HARMLESS_TOKEN = /^(?:(?:cancel|continuation|cursor|idempotency|next|page|pagination|prev|previous|sync)_)+token$/
+
+/** A key in snake case: `clientSecret`, `client-secret` and `client.secret` all give `client_secret`. */
+function camelForm(key: string): string {
+  return flatForm(key.trim().replace(/([a-z])(?=[A-Z])|([A-Z])(?=[A-Z][a-z])/g, "$1$2_"))
+}
+
+function flatForm(key: string): string {
+  return key.trim().toLowerCase().replace(/[-. ]/g, "_")
+}
+
+/** Both forms of a key, so that `MySQLPassword` is known as `mysqlpassword` too. */
+function keyForms(key: string): string[] {
+  return [...new Set([camelForm(key), flatForm(key)])]
+}
+
+function isCredentialKey(key: string, passwordContext: boolean): boolean {
+  return keyForms(key).some(
+    (form) =>
+      !HARMLESS_TOKEN.test(form) && (SENSITIVE_KEY.test(form) || isAccessKeyId(form) || (passwordContext && PASSWORD_KEY.test(form)))
+  )
+}
+
+const isEnvPassword = (key: string) => ENV_PASSWORD.test(key)
+
+function isAccessKeyId(form: string): boolean {
+  return ACCESS_KEY_STEM.test(form)
+}
+
+const namesId = (form: string) => /(?:^|_)(?:id|account)$/.test(form)
+const CREDENTIAL_WORD = /(?:^|_)(?:key|token|secret|pass|passwd|password|pwd)(?:_|$)/
+/** Ids that can double as a bearer credential. */
+const BEARER_ID = /(?:^|_)(?:session|sess|sid|request|req|nonce|csrf|xsrf|cookie|jti)(?:_|$)/
+
+/** True for an id or account key that names no credential, such as CLIENT_ID. */
+function isPlainIdKey(key: string): boolean {
+  const form = camelForm(key)
+  return namesId(form) && !CREDENTIAL_WORD.test(form) && !BEARER_ID.test(form)
+}
+
+// Placeholders: values that stand where a secret would be.
+
+const PLACEHOLDER_WORDS = new Set([
+  "redacted",
+  "[redacted]",
+  "<redacted>",
+  "changeme",
+  "example",
+  "placeholder",
+  "your_password",
+  "your_db_password",
+  "your_secret",
+  "secret_here",
+])
+
+/** `<your-token>`: a digit or a capital inside means a real value. */
+const BRACKETED = /^<[a-z][a-z_-]{2,}>$/
+/** A run of one masking character. */
+const MASK = /^(?:\*{3,}|x{3,}|\.{3,}|-{3,})$/i
+/** A whole interpolation: `%s`, `%(password)s`, `{}`, `{password}`, `$DB_PASSWORD`. */
+const TEMPLATE = /^(?:%[svq]|%\([A-Za-z_]\w*\)s|\{\}|\{[a-z_][a-z_.]*\}|\$[A-Z_][A-Z0-9_]*)$/
+
+const unquoted = (value: string) => value.trim().replace(/^["']+|["']+$/g, "")
+const isLiteralPlaceholder = (value: string) =>
+  value === "" || BRACKETED.test(value) || MASK.test(value) || PLACEHOLDER_WORDS.has(value.toLowerCase())
+
+/** Longer than any placeholder or name of a key. The shapes below then never run on a long text, where some go quadratic. */
+const isLong = (value: string) => value.length > 256
+
+function isPlaceholder(value: string): boolean {
+  if (isLong(value)) return false
+  const bare = unquoted(value)
+  if (bare.startsWith("${") && bare.endsWith("}")) return isPlaceholderExpansion(bare)
+  return isLiteralPlaceholder(bare) || TEMPLATE.test(bare)
+}
+
+/**
+ * True for a `${…}` that is one plain reference. `${DB_PASSWORD:-hunter2}` and
+ * the other shell operators that can carry a literal are not.
+ */
+function isPlaceholderExpansion(value: string): boolean {
+  if (!isOneBraceExpression(value)) return false
+  const word = /^\$\{[A-Za-z_]\w*:?[-=+](.*)\}$/s.exec(value)
+  if (word) return isPlaceholder(word[1]!)
+  return !/^\$\{[A-Za-z_]\w*(?:[/#%^,]|:[-0-9 ])/.test(value)
+}
+
+function isOneBraceExpression(value: string): boolean {
+  let depth = 0
+  for (let i = 1; i < value.length; i++) {
+    if (value[i] === "{") depth++
+    else if (value[i] === "}" && --depth === 0) return i === value.length - 1
+  }
+  return false
+}
+
+/** `your_api_key_here`, `your-token`, `paste_key_here`. */
+const FILL_IN =
+  /^(?:your[_-](?:[a-z]+[_-])*(?:api[_-]?key|key|token|secret|password|passphrase|pat)(?:[_-](?:goes[_-])?here)?|[a-z_-]*(?:key|token|secret|password)[_-](?:goes[_-])?here)$/
+/** `sk-ant-...`: a vendor prefix before an ellipsis. */
+const ELLIPSIS = /^(?:[a-z]{1,10}(?:[-_][a-z]{1,10}){0,2}[-_])?\.\.\.$/
+/** `$(op read …)`: where the secret lives, not the secret. Quotes and redirection can carry a literal. */
+const RECIPE =
+  /^\$\(\s*(?:cat|printenv|gh|op|vault|aws|gcloud|az|security|pass|doppler|bw|lpass|secret-tool|kubectl|infisical)(?:\s[^"'<`$|;&]*)?\)$/
+const GO_TEMPLATE = /^\{\{[ \t]*\.[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)+[ \t]*\}\}$/
+/** What a credential key meets in code and in tool output; under a password key, it can be the password. */
+const CODE_LITERAL = /^(?:none|null|nil|undefined|true|false|hidden|\(value hidden\))$/i
+
+/** True when `value` under `key` is a real credential. Inside single quotes, a shell expands nothing. */
+function isRealValue(key: string, value: string, singleQuoted = false): boolean {
+  if (isLong(value)) return true
+  const bare = unquoted(value)
+  if (singleQuoted) return !isLiteralPlaceholder(bare) && (namesPassword(key) || !CODE_LITERAL.test(bare))
+  if (isPlaceholder(value)) return false
+  if (namesPassword(key)) return true
+  return ![CODE_LITERAL, /^<[A-Z][A-Z_-]{2,}>$/, RECIPE, GO_TEMPLATE].some((shape) => shape.test(bare)) && !isFillIn(bare.toLowerCase())
+}
+
+const isFillIn = (value: string) => FILL_IN.test(value) || ELLIPSIS.test(value)
+
+function namesPassword(key: string): boolean {
+  return keyForms(key).some((form) => PASSWORD_WORD.test(form) || /(?:password|passwd|pwd)$/.test(form))
+}
+
+// Entropy
+
+const TOKEN = /[A-Za-z0-9+_=-]{10,}/g
+
+/**
+ * The runs of at least `min` characters between matches of `other`. A pattern for
+ * the run itself, such as TOKEN, overflows the stack on a run of several MB.
+ */
+function runs(text: string, other: RegExp, min: number): Span[] {
+  const spans: Span[] = []
+  let start = 0
+  for (const { index } of text.matchAll(other)) {
+    if (index - start >= min) spans.push({ start, end: index })
+    start = index + 1
+  }
+  return text.length - start >= min ? [...spans, { start, end: text.length }] : spans
+}
+
+/** Above this many bits of Shannon entropy per character, a token reads as random. */
+const ENTROPY_THRESHOLD = 4.5
+
+function entropy(text: string): number {
+  const counts = new Map<string, number>()
+  for (const char of text) counts.set(char, (counts.get(char) ?? 0) + 1)
+  return [...counts.values()].reduce((sum, count) => sum - (count / text.length) * Math.log2(count / text.length), 0)
+}
+
+const isRandom = (text: string) => entropy(text) > ENTROPY_THRESHOLD
+
+/**
+ * Hashes of public content: go.sum lines and Subresource Integrity values, as in
+ * lockfiles. They read as random but are no secret.
+ */
+const CONTENT_DIGEST =
+  /\b(?:h1:[A-Za-z0-9+/]{43}=|sha1-[A-Za-z0-9+/]{27}=|sha256-[A-Za-z0-9+/]{43}=|sha384-[A-Za-z0-9+/]{64}|sha512-[A-Za-z0-9+/]{86}==)(?![A-Za-z0-9+/=_-])/g
+
+/** Tokens, and base64 runs that contain a slash, that read as random. */
+function highEntropy(whole: string): Span[] {
+  const text = whole.replace(CONTENT_DIGEST, (digest) => " ".repeat(digest.length))
+  const tokens = runs(text, /[^A-Za-z0-9+_=-]/g, 10)
+    .map(({ start, end }) => ({ start: afterEscape(text, start), end }))
+    .filter(({ start, end }) => isRandomToken(text.slice(start, end)))
+  return [...tokens, ...slashedBase64(text)]
+}
+
+/** The ids of Claude's tool calls, messages and requests score just above the threshold. */
+const CLAUDE_ID = /^(?:toolu|msg|req)_01[A-Za-z0-9]{22}$/
+
+function isRandomToken(token: string): boolean {
+  // Cheap first: a token cannot hold more bits per character than its length allows.
+  if (Math.log2(token.length) <= ENTROPY_THRESHOLD || !isRandom(token)) return false
+  return !CLAUDE_ID.test(token) && !isPlainIdAssignment(token)
+}
+
+/** True for `client_id=…` whose value alone does not read as random. */
+function isPlainIdAssignment(token: string): boolean {
+  const equal = token.indexOf("=")
+  if (equal <= 0 || equal === token.length - 1) return false
+  return isPlainIdKey(token.slice(0, equal)) && !(token.slice(equal + 1).match(TOKEN) ?? []).some(isRandom)
+}
+
+/** `start`, moved past the letter of a JSON escape left in the text, such as the n of `\nname`. */
+function afterEscape(text: string, start: number): number {
+  return text[start - 1] === "\\" && /[ntrbfu/]/.test(text[start]!) ? start + 1 : start
+}
+
+/** A path part that random base64 almost never holds: a word, a long hex name, or a version with a build suffix. */
+const PATH_PART = /^(?:[A-Z]?[a-z]{3,}|[0-9a-f]{16,}|[0-9]+\+[a-z]{3,})$/
+
+/** No path is longer than 4096 characters, and base64 that is has such a part by chance. */
+const isPath = (run: string) => run.length <= 4096 && run.split("/").some((part) => PATH_PART.test(part))
+
+/** Base64 runs scored whole across their slashes: the parts between slashes are often too short to score. */
+function slashedBase64(text: string): Span[] {
+  return runs(text, /[^A-Za-z0-9+/]/g, 18)
+    .map(({ start, end }) => ({ start: afterEscape(text, start), end: end + /^={0,2}/.exec(text.slice(end, end + 2))![0].length }))
+    .filter(({ start, end }) => {
+      const run = text.slice(start, end)
+      return run.length >= 20 && run.includes("/") && !isPath(run) && isRandom(run)
+    })
+}
+
+// Tokens with a known shape
+
+/** Before a token: the start, a character that is not a letter or digit, or a JSON escape left in the text. */
+const BOUNDARY = String.raw`(?<=^|[^A-Za-z0-9]|\\[bfnrt]|\\u[0-9A-Fa-f]{4})`
+
+const PROVIDER_TOKENS: { pattern: RegExp; keep?: (token: string) => boolean }[] = [
+  { pattern: /sb_secret_[A-Za-z0-9_-]{20,}/g },
+  { pattern: /sbp_[a-z0-9_-]{20,}/g },
+  // A digit or capital in the body keeps kebab-case names out.
+  { pattern: new RegExp(`${BOUNDARY}sk-[A-Za-z0-9_-]{20,}`, "g"), keep: (token) => /[0-9A-Z]/.test(token) },
+  {
+    pattern: new RegExp(`${BOUNDARY}(?:A3T[A-Z0-9]|AKIA|ASIA|ABIA|ACCA)[A-Z2-7]{16}(?![A-Za-z0-9])`, "g"),
+    keep: (id) => !id.endsWith("EXAMPLE") && entropy(id) > 3,
+  },
+  // Tableau personal access tokens.
+  { pattern: new RegExp(`${BOUNDARY}[A-Za-z0-9+/]{22}==:[A-Za-z0-9]{32}(?![A-Za-z0-9])`, "g"), keep: (token) => entropy(token) >= 3.5 },
+  // Salesforce access tokens; a body stops where the next token's org id starts.
+  {
+    pattern: new RegExp(`${BOUNDARY}00[A-Za-z0-9]{13}!(?:(?!00[A-Za-z0-9]{13}!)[A-Za-z0-9._-]){80,}`, "g"),
+    keep: (token) => entropy(token) >= 3.3,
+  },
+]
+
+function providerTokens(text: string): Span[] {
+  return PROVIDER_TOKENS.flatMap(({ pattern, keep }) => spansOf(text, pattern, (span, [token]) => ((keep?.(token) ?? true) ? span : null)))
+}
+
+/** rocky's own: vendor formats whose low entropy or separators hide them from Entire's passes. */
+const VENDOR_TOKENS = [
+  /-----BEGIN [A-Z ]{0,40}PRIVATE KEY(?: BLOCK)?-----[\s\S]{0,16384}?-----END [A-Z ]{0,40}PRIVATE KEY(?: BLOCK)?-----/g,
+  /gh[pousr]_[A-Za-z0-9]{36,}|github_pat_\w{60,}/g,
+  /glpat-[\w-]{20,}/g,
+  /xox[abeoprs]-[\w-]{10,}/g,
+  /(?:[sr]k_(?:live|test)|whsec)_[A-Za-z0-9]{16,}/g,
+  /AIza[\w-]{35}/g,
+  /npm_[A-Za-z0-9]{36}/g,
+  // JSON Web Tokens. One starts only where a run of its characters does, or eyJeyJeyJ… goes quadratic.
+  /(?:(?<=\\[bfnrt])|(?<![\w-]))eyJ[\w-]{8,}\.eyJ[\w-]{8,}\.[\w-]*/g,
+]
+
+function vendorTokens(text: string): Span[] {
+  return VENDOR_TOKENS.flatMap((pattern) => spansOf(text, pattern))
+}
+
+// URIs and connection strings
+
+const CREDENTIALED_URI =
+  /\b[a-z][a-z0-9+.-]{1,31}:\/\/[^\s/?#@"'`<>:]{0,256}:(?<password>[^\s/?#@"'`<>]{1,1024})@[^\s"'`<>]+/gi
+/** For database schemes, the password may also hold a slash or an apostrophe, as in a hand-written URI. */
+const DATABASE_URI =
+  /\b(?:postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|rediss?):\/\/[^\s/?#@"'`<>:]{0,256}:(?<password>[^\s?#@"`<>]{1,1024})@[^\s"'`<>]+/gi
+
+/** URIs that hold a password, whole. */
+function credentialedUris(text: string): Span[] {
+  if (!text.includes("://") || !text.includes("@")) return []
+  return [
+    ...spansOf(text, CREDENTIALED_URI, (span, match) =>
+      !isPlaceholder(match.groups!.password!) || hasQueryPassword(match[0]) ? span : null
+    ),
+    // ['postgres://localhost:5432','admin@example.com'] holds a port, not a password.
+    ...spansOf(text, DATABASE_URI, (span, match) =>
+      !/^\d+',/.test(match.groups!.password!) && !isPlaceholder(match.groups!.password!) ? span : null
+    ),
+  ]
+}
+
+/** True when a URI's query assigns a real password. */
+function hasQueryPassword(uri: string): boolean {
+  const query = /\?([^#]*)/.exec(uri)?.[1]
+  return query !== undefined && [...new URLSearchParams(query)].some(([key, value]) => /^(?:password|pwd)$/i.test(key) && !isPlaceholder(value))
+}
+
+/** One value of an ODBC or ADO.NET string: unquoted, it runs to the next `;` and may hold spaces. */
+const SEMICOLON_VALUE = String.raw`(?:\{[^}]{0,512}\}|"[^"]{0,512}"|'[^']{0,512}'|[^=;"'\s](?:[^=;"'\r\n]{0,512}[^=;"'\s])?)`
+const SEMILOOSE_PAIR = String.raw`[a-z][a-z0-9 _-]{0,63}=[ \t]{0,8}${SEMICOLON_VALUE}`
+const KEYWORD_PAIR = String.raw`[a-z_]\w{0,63}=(?:"[^"]{0,512}"|'[^']{0,512}'|[^\s"']{1,512})`
+
+const CONNECTION_STRINGS: { pattern: RegExp; hasSecret: (candidate: string) => boolean }[] = [
+  { pattern: /\bjdbc:[^\s"'<>`]+/gi, hasSecret: (candidate) => assignsPassword(candidate) },
+  { pattern: /\b(?:postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|redis):\/\/[^\s"'<>`]+/gi, hasSecret: hasQueryPassword },
+  {
+    pattern: new RegExp(String.raw`\b${KEYWORD_PAIR}(?:\s{1,8}${KEYWORD_PAIR}){2,}`, "gi"),
+    hasSecret: (candidate) =>
+      /(?:^|\s)(?:host|hostaddr|dbname)=/i.test(candidate) && /(?:^|\s)user=/i.test(candidate) && assignsPassword(candidate, isWorkingFolder),
+  },
+  {
+    pattern: new RegExp(String.raw`\b${SEMILOOSE_PAIR}(?:;[ \t]{0,8}${SEMILOOSE_PAIR}){2,}`, "gi"),
+    hasSecret: (candidate) =>
+      /(?:^|;)\s*(?:server|data source|datasource|addr|address|network address)\s*=/i.test(candidate) &&
+      /(?:^|;)\s*(?:user id|userid|user|uid)\s*=/i.test(candidate) &&
+      [...candidate.matchAll(/(?:^|;)[ \t]*(?:password|pwd)[ \t]{0,64}=[ \t]{0,8}(\{[^}]{0,512}\}|"[^"]{0,512}"|'[^']{0,512}'|[^;]*)/gi)].some(
+        ([, value]) => !isPlaceholder(value!)
+      ),
+  },
+]
+
+/** Oracle's user/password@connect, which has no password key. */
+const ORACLE_JDBC = /\bjdbc:oracle:[a-z0-9]{1,32}:[^\s/@"'<>`]{1,256}\/(?<password>"[^"]{0,512}"|[^\s@"'<>`]{1,512})@[^\s"'<>`]*/gi
+const SQLPLUS_LOGIN = /\bsqlplus(?:\s{1,8}-[a-z]{1,32}){0,8}\s{1,8}["']?(?<value>[^\s/@"']{1,256}\/(?<password>[^\s@"']{1,512})@[^\s"']+)/dgi
+
+function connectionStrings(text: string): Span[] {
+  const login = (span: Span, match: RegExpExecArray) => (isPlaceholder(match.groups!.password!) ? null : trimmedEnd(text, span))
+  const logins = text.includes("@") ? [ORACLE_JDBC, SQLPLUS_LOGIN].flatMap((pattern) => spansOf(text, pattern, login)) : []
+  if (!/(?:password|pwd)[ \t]{0,64}=/i.test(text)) return logins
+  const connections = CONNECTION_STRINGS.flatMap(({ pattern, hasSecret }) =>
+    spansOf(text, pattern, (span) => {
+      const { end } = trimmedEnd(text, span)
+      const start = connectionStart(text, { start: span.start, end }, hasSecret)
+      return start === null ? null : { start, end }
+    })
+  )
+  return [...logins, ...connections]
+}
+
+/** A span without the punctuation of the sentence it ends. */
+function trimmedEnd(text: string, { start, end }: Span): Span {
+  while (end > start && ".,;:!?)]".includes(text[end - 1]!)) end--
+  return { start, end }
+}
+
+/**
+ * Where the connection string in a match starts, or null when there is none. A
+ * semicolon string's keys may hold spaces, so a match can start at the words of
+ * the sentence before it: it is tried again from each of the last 4 words of its
+ * first key, the most words a real key has.
+ */
+function connectionStart(text: string, { start, end }: Span, hasSecret: (candidate: string) => boolean): number | null {
+  const candidate = text.slice(start, end)
+  const firstKey = candidate.slice(0, Math.max(candidate.indexOf("="), 0))
+  const words = [...firstKey.matchAll(/(?<= )[^ ]/g)].slice(-4).map(({ index }) => start + index)
+  return [start, ...words].find((from) => hasSecret(text.slice(from, end))) ?? null
+}
+
+/** True when a connection string assigns a real password. `isOther` names assignments that only look like one. */
+function assignsPassword(candidate: string, isOther: (key: string, value: string) => boolean = () => false): boolean {
+  return [...candidate.matchAll(/(?:^|[?&;\s])(password|pwd)=("[^"]{0,512}"|'[^']{0,512}'|[^&;\s"']+)/gi)].some(
+    ([, key, value]) => !isOther(key!, unquoted(value!)) && !isPlaceholder(value!)
+  )
+}
+
+/** The shell's own PWD, as `env` prints it. */
+const isWorkingFolder = (key: string, value: string) => key === "PWD" && /^~?\//.test(value)
+
+// Values under a credential key
+
+/** Before a key in a text. The letter of a JSON escape left in the text is not part of the key: `\napi_key=`. */
+const KEY_START = String.raw`(?<=^|[^A-Za-z0-9\\]|\\[bfnrt]|\\u[0-9A-Fa-f]{4})`
+
+const DB_PASSWORD = new RegExp(String.raw`${KEY_START}(?<key>${DB_PASSWORD_KEY})[ \t]{0,8}=[ \t]{0,8}(?<value>"[^"]*"|'[^']*'|[^\s,;&]+)`, "dgi")
+const ASSIGNMENT = new RegExp(String.raw`${KEY_START}(?<key>[A-Za-z_][\w.-]{0,127})(?<separator>[ \t]{0,8}=[ \t]{0,8})`, "g")
+/** What an assignment gives. Matched apart from its key, so that one value can hold the next key: `A=1\nAPI_KEY=…`. */
+const ASSIGNED = /"[^"\r\n]{0,4096}"|'[^'\r\n]{0,4096}'|\(value hidden\)|[^\s,;&=`][^\s,;&]{0,4096}/y
+/** The signature that authorises an Azure SAS URL. */
+const SAS_SIGNATURE = /(?<=^|[?&=\s"'])sig=(?<value>[A-Za-z0-9%+/=]{20,})/dg
+
+/** `DB_PASSWORD=…`, `GITHUB_CLIENT_SECRET=…`, Azure signatures and Authorization headers. */
+function credentialValues(text: string): Span[] {
+  const headers = authorizationHeaders(text)
+  if (!text.includes("=")) return headers
+  const passwords = spansOf(text, DB_PASSWORD, (span, match) => realValue(text, match.groups!.key!, span))
+  return [...headers, ...passwords, ...assignedCredentials(text), ...spansOf(text, SAS_SIGNATURE)]
+}
+
+function assignedCredentials(text: string): Span[] {
+  return valuesAfter(text, ASSIGNMENT, (key, start, separator) =>
+    isCredentialKey(key, isEnvPassword(key)) ? assignedValue(text, key, separator, start) : null
+  )
+}
+
+/** The values that `read` gives, each from its key and where it starts. `keys` matches a key with its separator. */
+function valuesAfter(text: string, keys: RegExp, read: (key: string, start: number, separator: string) => Span | null): Span[] {
+  let covered = 0
+  return spansOf(text, keys, ({ end }, match) => {
+    const { key, separator } = match.groups!
+    // A key inside the last value is already covered by it.
+    if (end <= covered || !CREDENTIAL_KEY_WORD.test(key!)) return null
+    const value = read(key!, end, separator!)
+    if (value) covered = value.end
+    return value
+  })
+}
+
+/** The real value that starts at `start`, or null for a placeholder, or for code when spaces stand around the `=`. */
+function assignedValue(text: string, key: string, separator: string, start: number): Span | null {
+  ASSIGNED.lastIndex = start
+  const value = ASSIGNED.exec(text)?.[0]
+  if (value === undefined || (/^\s.*\s$/.test(separator) && isCodeExpression(value))) return null
+  return realValue(text, key, { start, end: start + value.length })
+}
+
+/** A value's span without its quotes, or null when it is a placeholder. */
+function realValue(text: string, key: string, { start, end }: Span): Span | null {
+  const quote = end - start >= 2 && text[start] === text[end - 1] ? text[start] : undefined
+  const quoted = quote === '"' || quote === "'"
+  const span = quoted ? { start: start + 1, end: end - 1 } : { start, end: pastSeparators(text, end) }
+  return span.start < span.end && isRealValue(key, text.slice(start, quoted ? end : span.end), quote === "'") ? span : null
+}
+
+/** Continues an unquoted value across `,`, `;` and `&`, unless another key=value pair follows. */
+function pastSeparators(text: string, end: number): number {
+  const more = /[,;&]+(?![^\s,;&]*=)[^\s,;&]+/y
+  more.lastIndex = end
+  while (more.test(text)) end = more.lastIndex
+  return end
+}
+
+/** Source code that cannot hold the credential: a call or a member, with no digits or literals. */
+function isCodeExpression(value: string): boolean {
+  if (isLong(value)) return false
+  const name = "[A-Za-z_]+(?:\\.[A-Za-z_]+)*"
+  if (value === "await" || new RegExp(`^${name}\\((?:${name}(?:,[ \\t]*${name})*)?\\)$`).test(value)) return true
+  return /^[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)+$/.test(value) && isCredentialKey(value.slice(value.lastIndexOf(".") + 1), false)
+}
+
+const LOOSE_KEY = new RegExp(
+  String.raw`${KEY_START}(?<key>[A-Za-z_][\w.-]{0,127})\\?["']?(?<separator>[ \t]{0,8}(?::=|=>|[:=])[ \t]{0,8})`,
+  "g"
+)
+/** Matched apart from its key, as ASSIGNED is: `note: 'tis api_key: …`. */
+const LOOSE_VALUE =
+  /\\?(?<quote>["'])(?<quoted>(?:(?!\k<quote>)[^\\\r\n]){6,1024}(?=\k<quote>)|[^"'\\\r\n]{6,1024})|(?<bare>[^\s,;&"'`{}()[\]\\]{6,1024})/y
+
+/**
+ * rocky's own: `api_key: …` in YAML, `"apiKey": "…"` in JSON that sits inside a
+ * text, and a plain `password=…`. The value must hold a digit, which keeps code out.
+ */
+function looseCredentials(text: string): Span[] {
+  return valuesAfter(text, LOOSE_KEY, (key, at, separator) => {
+    LOOSE_VALUE.lastIndex = at
+    const match = LOOSE_VALUE.exec(text)
+    const value = match?.groups!.quoted ?? match?.groups!.bare
+    if (value === undefined || !isLooseCredential(key, value)) return null
+    const end = LOOSE_VALUE.lastIndex
+    // Only after `=`, where the next pair has one too and so ends the value.
+    return { start: end - value.length, end: match!.groups!.bare && separator.endsWith("=") ? pastSeparators(text, end) : end }
+  })
+}
+
+function isLooseCredential(key: string, value: string): boolean {
+  return /\d/.test(value) && isCredentialKey(key, true) && !isWorkingFolder(key, value) && isRealValue(key, value) && !isCodeExpression(value)
+}
+
+/** A literal piped into a command that stores a secret: `printf 'v' | cli secrets put KEY`. */
+const SHELL_STDIN =
+  /\bprintf\s{1,8}(?:(?:%[A-Za-z]|'%-?[0-9.]{0,8}[A-Za-z](?:\\n)?'|"%-?[0-9.]{0,8}[A-Za-z](?:\\n)?")\s{1,8})?(?<value>"[^"\r\n]{1,512}"|'[^'\r\n]{1,512}'|[^\s|&;]{1,512})\s{0,8}\|\s{0,8}[^&;\r\n]{0,300}\bsecrets?\s{1,8}(?:put|set|add|create)\s{1,8}(?<key>[A-Za-z_][\w.-]*)\b/dgi
+
+function shellStdinSecrets(text: string): Span[] {
+  return spansOf(text, SHELL_STDIN, (span, match) => {
+    const key = match.groups!.key!
+    return isPlainIdKey(key) ? null : realValue(text, key, span)
+  })
+}
+
+const AUTHORIZATION = new RegExp(
+  `${BOUNDARY}(?:proxy-)?authorization` +
+    // A quoted name with its separator, in code, or a bare name with its separator.
+    String.raw`(?:\\?["'\x60]\]?[ \t]{0,8}(?:=>|[:=,])\s{0,40}|[ \t]{0,8}(?:=>|[:=])[ \t]{0,8})` +
+    // The value may be a list, as in a Go http.Header.
+    String.raw`(?:(?:\[\]string\{|\[)\s{0,40})?(?:[frbu]{0,2}\\?["'\x60][ \t]{0,8})?` +
+    String.raw`(?:(?<scheme>[a-z][a-z0-9-]{0,40})[ \t]{1,8})?(?<value>[A-Za-z0-9_.~+/-]{16,}=*)`,
+  "dgi"
+)
+const AUTH_SCHEME = /^(?:bearer|token|basic|bot|key|apikey|api-key|ssws)$/i
+
+/**
+ * The credential of each Authorization header, in a request or in code. It must
+ * hold a digit, and end the header's value unless its scheme is a known one.
+ */
+function authorizationHeaders(text: string): Span[] {
+  return spansOf(text, AUTHORIZATION, (span, match) => {
+    const { scheme, value } = match.groups!
+    if (!/\d/.test(value!) || isPlaceholder(value!)) return null
+    const isCredential = AUTH_SCHEME.test(scheme ?? "") || /^[ \t]*(?:$|[\r\n"'`\\])/.test(text.slice(span.end, span.end + 80))
+    return isCredential ? span : null
+  })
+}

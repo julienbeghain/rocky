@@ -12,6 +12,8 @@ const NOTE = "<what was decided, rejected, left open and verified>"
 /** A path quoted for a POSIX shell, so an agent can paste it into a command. */
 const quoted = (path: string) => `'${path.replaceAll("'", `'\\''`)}'`
 
+const counted = (count: number, noun: string) => `${count} ${noun}${count === 1 ? "" : "s"}`
+
 const SNAPSHOT_KINDS: Record<Snapshot["kind"], string> = {
   "by-hand": "by hand",
   commit: "commit",
@@ -54,7 +56,8 @@ export const voice = {
     'rocky snapshot [--repo <repo folder>] --note "<note>", rocky log [<repo folder>], rocky show <sha> [<repo folder>], ' +
     'rocky record [<repo folder>] --note "<note>", rocky pending [<repo folder>] [--record <session id>], ' +
     'rocky search "<text>" [--repo <repo folder>], ' +
-    "rocky reindex [<repo folder>], rocky forget <session> [<repo folder>] [--yes], rocky hook <event>.",
+    "rocky reindex [<repo folder>], rocky forget <session> [<repo folder>] [--yes], " +
+    "rocky mark <secret|personal|client> <text> [<repo folder>], rocky rescan [<repo folder>], rocky hook <event>.",
 
   hooksAdded: (file: string) => `Hooks added to ${file}.`,
   hooksAlreadyThere: (file: string) => `Hooks already in ${file}. Nothing to change.`,
@@ -109,7 +112,7 @@ export const voice = {
   noSessionBehind: (sha: string, name: string) => `No session behind commit ${sha.slice(0, 10)} of ${name}. rocky did not see why.`,
   behindCommit: (sha: string, name: string, sessions: { id: string; snapshots: Snapshot[] }[]) =>
     [
-      `Amaze! Commit ${sha.slice(0, 10)} of ${name} has ${sessions.length} ${sessions.length === 1 ? "session" : "sessions"} behind it.`,
+      `Amaze! Commit ${sha.slice(0, 10)} of ${name} has ${counted(sessions.length, "session")} behind it.`,
       ...sessions.flatMap(({ id, snapshots }) => [`Session ${id}`, ...snapshots.flatMap((snapshot) => snapshotLines(snapshot)).map((line) => `  ${line}`)]),
     ].join("\n"),
   searchUsage: () => 'Search for what, question? Run: rocky search "<text>" [--repo <repo folder>].',
@@ -129,8 +132,7 @@ export const voice = {
     `${BAD} ${id} is not an unrecorded session of ${name}. Fix: run rocky pending ${quoted(folder)} to see them.`,
   transcriptGone: (id: string, transcript: string) => `${BAD} Session ${id} is no longer recordable: its transcript ${transcript} is gone.`,
   sessionRecorded: (id: string, name: string) => `Amaze! Session ${id} recorded in ${name}.`,
-  reindexed: (name: string, sessions: number) =>
-    `Amaze! Index rebuilt for ${name}: ${sessions} ${sessions === 1 ? "session" : "sessions"}.`,
+  reindexed: (name: string, sessions: number) => `Amaze! Index rebuilt for ${name}: ${counted(sessions, "session")}.`,
   forgetWhich: () => "Forget which session, question? Run: rocky forget <session> [<repo folder>] [--yes].",
   forgetQuestion: (session: string, name: string, folder: string) =>
     `Forget session ${session} of ${name}, question? It deletes rocky's copy of its transcript, its Snapshots and their Notes, and its links to commits, for good. ` +
@@ -147,6 +149,14 @@ export const voice = {
     `Fix: restore that file from a backup, or delete it; then run rocky reindex in a clone of ${name}.`,
   driftedIndex: (name: string, store: string) =>
     `${BAD} The index of ${name} (${store}) does not match its files. Fix: run rocky reindex in a clone of ${name}.`,
+
+  // These never repeat the marked text, which may be a secret.
+  marked: (name: string, kind: string, places: number, sessions: number) =>
+    `Understand. Marked as ${kind} in ${name}: ${counted(places, "place")} in ${counted(sessions, "session")}. New sessions get the same mark.`,
+  rescanned: (name: string, marks: number, sessions: number) =>
+    `Amaze! Scanned ${name} again: ${counted(marks, "new mark")} in ${counted(sessions, "session")}.`,
+  markUsage: () =>
+    `${BAD} Mark what, question? Fix: run rocky mark <secret|personal|client> <text> [<repo folder>], or give - as the text and write it to stdin.`,
   noHome: () => `${BAD} HOME is not set, so rocky has nowhere to keep its store. Fix: set HOME, then run it again.`,
 
   // Lines in rocky's log, one per hook error. They never quote the payload, which may hold secrets.

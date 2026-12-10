@@ -1,14 +1,20 @@
 // The Recorder: the single writer to the Store. Every event that may change
-// what rocky keeps goes through `handle`.
+// what rocky keeps goes through `handle`; marks asked for go through `rescan` and
+// `markByHand`.
 import { randomBytes } from "node:crypto"
 import { dirname } from "node:path"
 
 import { type Opening, openingOf, readSession, type SessionEvent, type ToolCall, type TranscriptFile, transcriptFiles } from "./claude-code.ts"
 import { type CommitRun, commitRun, type Edit, ranCommit, second, withUncommittedEdits } from "./linker.ts"
+import { detector, type HandMark, handDetector } from "./marks.ts"
 import { anchorOf, findRepos, type FoundRepo, memo, realPath, type Repo, worktreesOf } from "./repo.ts"
 import {
+  addHandMark,
+  addMarks,
   answerFor,
+  clientRules,
   commitsLinkedTo,
+  handMarks,
   hasSession,
   isRequested,
   lastMoves,
@@ -16,6 +22,7 @@ import {
   linkedCommit,
   listUnrecorded,
   requestedFolders,
+  sessionIds,
   sessionTimes,
   setLastMove,
   type Snapshot,
@@ -40,6 +47,8 @@ type RecordRequest = Omit<SessionEvent, "kind" | "cwd"> & { repo: Repo } & ({ ki
  * `now`, to each Repo's copy. Returns those Snapshots. Any other Repo the Session
  * started in or edited lists it as unrecorded, so that the owner can still pick it.
  * Every event, a session start included, then links the commits made since the last one.
+ * What is sensitive in the new lines is marked last, so that a failed scan costs
+ * nothing else.
  */
 export function handle(event: SessionStart | SessionEvent | RecordRequest, home: string, now: string): Snapshot[] {
   if (event.kind === "session-start") {
@@ -67,7 +76,9 @@ export function handle(event: SessionStart | SessionEvent | RecordRequest, home:
     return { repo, current: null, snapshot: null }
   })
   const linked = forEachRepo(copies.done, ({ repo, current }) => linkCommits(home, repo, current))
-  const errors = [...copies.errors, ...linked.errors]
+  const recorded = copies.done.flatMap(({ repo, current }) => (current ? repo : []))
+  const marked = forEachRepo(recorded, (repo) => markNew(event.session, repo, home))
+  const errors = [...copies.errors, ...linked.errors, ...marked.errors]
   if (errors.length > 0) throw errors[0]
   return copies.done.flatMap(({ snapshot }) => snapshot ?? [])
 }
@@ -202,4 +213,27 @@ function linkSessions(home: string, repo: FoundRepo, commit: SeenCommit, edits: 
   const ran = current?.runs.some((run) => ranCommit(run, commit, worktree, repo.tops)) ? [current.id] : []
   const uncommitted = withUncommittedEdits(commit, edits, (session) => stillHeld(commitsLinkedTo(home, repo, session), commit))
   linkCommit(home, repo, commit, [...ran, ...uncommitted], () => ({ id: newId(), at: commit.at, kind: "commit", anchor: anchorOf(worktree, commit) }))
+}
+
+/** Marks what is sensitive in what a Repo now holds of a Session and has not scanned yet. */
+function markNew(session: string, repo: Repo, home: string): void {
+  addMarks(home, repo, session, detector(clientRules(home), handMarks(home, repo)))
+}
+
+/** Scans every Session in a Repo's store again with the current detectors, and adds the marks they lack. */
+export function rescan(home: string, repo: Repo): { marks: number; sessions: number } {
+  const detect = detector(clientRules(home), handMarks(home, repo))
+  const added = sessionIds(home, repo).map((id) => addMarks(home, repo, id, detect, true).added)
+  return { marks: added.reduce((sum, marks) => sum + marks, 0), sessions: added.length }
+}
+
+/**
+ * Marks a text as sensitive wherever it appears in a Repo's store. The text is
+ * kept first: a Session stored while the others are scanned then looks for it too.
+ */
+export function markByHand(home: string, repo: Repo, mark: HandMark): { places: number; sessions: number } {
+  addHandMark(home, repo, mark)
+  const detect = handDetector([mark])
+  const places = sessionIds(home, repo).map((id) => addMarks(home, repo, id, detect, true).found)
+  return { places: places.reduce((sum, found) => sum + found, 0), sessions: places.filter((found) => found > 0).length }
 }

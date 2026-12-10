@@ -5,7 +5,7 @@ import { gunzipSync } from "node:zlib"
 
 import { describe, expect, it } from "vitest"
 
-import { hookFor, type Sandbox, sandbox, storeOf } from "./testing/harness.ts"
+import { hookFor, type Sandbox, sandbox, storeOf, unzipped } from "./testing/harness.ts"
 import { fixtureSession, transcript } from "./testing/transcript.ts"
 
 const LOG = ".local/share/rocky/rocky.log"
@@ -14,11 +14,6 @@ const LOG = ".local/share/rocky/rocky.log"
 function sessionsOf(box: Sandbox, dir: string): string[] {
   const sessions = join(storeOf(box, dir), "sessions")
   return existsSync(sessions) ? readdirSync(sessions) : []
-}
-
-/** A stored file, decompressed. */
-function unzipped(file: string): string {
-  return gunzipSync(readFileSync(file)).toString("utf8")
 }
 
 describe("a Session that changes a Watched repo", () => {
