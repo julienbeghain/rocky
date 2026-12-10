@@ -1,6 +1,7 @@
 // Every string rocky shows lives here, so its Project Hail Mary voice can be
 // tuned in one place. Command names stay plain; only the text around them jokes.
 
+import type { Turn } from "./claude-code.ts"
 import type { Anchor } from "./repo.ts"
 import type { Hit, ListedSession, Snapshot } from "./store.ts"
 
@@ -43,6 +44,51 @@ function oneLine(prompt: string): string {
   return line.length > 100 ? `${line.slice(0, 99)}…` : line
 }
 
+/** A line of a file, by its path in the repo. */
+export type FileLine = { file: string; line: number }
+
+/** A commit of a Repo, by the Repo's name. */
+type Of = { sha: string; name: string }
+
+/**
+ * The Turn that wrote a line: the commit that holds the line (null before one),
+ * the call that `wrote` it, and the Transcript file it is in, `zipped` in the store.
+ */
+type Found = FileLine & { commit: Of | null; session: string; turn: Turn; askedIn?: number; wrote: string; raw: { file: string; zipped: boolean } }
+
+/** A Session behind a commit, with its Snapshots, and its main Transcript file in the store. */
+type Behind = { id: string; snapshots: Snapshot[]; transcript?: string }
+
+/** A Turn in a few words: its number, and its Subagent run if it is in one. */
+const turnName = ({ turn, run }: Turn) => `turn ${turn}${run ? ` of Subagent run ${run}` : ""}`
+
+/**
+ * A Turn as rocky shows it without a model: the owner's prompt, with the Turn it
+ * was asked in when that is an earlier one, the agent's own text, and one line per tool call, that names what it acted on.
+ */
+function compact({ prompt, work }: Turn, askedIn: number | undefined, wrote: string): string[] {
+  const lines = (text: string) => (text.trim() ? text.trim().split("\n") : [])
+  return [
+    ...(askedIn === undefined ? [] : [`Asked in turn ${askedIn}:`]),
+    ...lines(prompt).map((line) => `> ${line}`),
+    ...work.flatMap((step) =>
+      typeof step === "string" ? lines(step) : `  ${step.tool}(${oneLine(step.input)})${step.id === wrote ? "  <- wrote this line" : ""}`
+    ),
+  ]
+}
+
+/** A shell command that prints lines `from` to `to` of a Transcript file. */
+const printed = ({ file, zipped }: Found["raw"], [from, to]: Turn["lines"]) =>
+  zipped ? `gzip -dc ${quoted(file)} | sed -n '${from},${to}p'` : `sed -n '${from},${to}p' ${quoted(file)}`
+
+/** The Sessions behind a commit, each with its Snapshots and their Notes, and the way to its Transcript when given. */
+const behind = (sessions: Behind[]) =>
+  sessions.flatMap(({ id, snapshots, transcript }) => [
+    `Session ${id}`,
+    ...snapshots.flatMap((snapshot) => snapshotLines(snapshot)).map((line) => `  ${line}`),
+    ...(transcript ? [`  Raw transcript: gzip -dc ${quoted(transcript)}`] : []),
+  ])
+
 /** A file rocky installed to, with the symlinks that lead to it. */
 type Place = { file: string; links: string[] }
 
@@ -53,7 +99,7 @@ export const voice = {
   usage: (command: string | undefined) =>
     `${command === undefined ? "Command, question?" : `Unknown command ${command}, question?`} ` +
     "Commands: rocky install, rocky doctor, rocky watch [<repo folder>], rocky ignore [<repo folder>], " +
-    'rocky snapshot [--repo <repo folder>] --note "<note>", rocky log [<repo folder>], rocky show <sha> [<repo folder>], ' +
+    'rocky snapshot [--repo <repo folder>] --note "<note>", rocky log [<repo folder>], rocky show <sha> [<repo folder>], rocky why <file>:<line>, ' +
     'rocky record [<repo folder>] --note "<note>", rocky pending [<repo folder>] [--record <session id>], ' +
     'rocky search "<text>" [--repo <repo folder>], ' +
     "rocky reindex [<repo folder>], rocky forget <session> [<repo folder>] [--yes], " +
@@ -110,11 +156,28 @@ export const voice = {
   noSuchCommit: (commit: string, name: string) =>
     `${BAD} ${name} has no commit ${commit} here, and rocky has no session behind it. Fix: check the SHA, or run git fetch.`,
   noSessionBehind: (sha: string, name: string) => `No session behind commit ${sha.slice(0, 10)} of ${name}. rocky did not see why.`,
-  behindCommit: (sha: string, name: string, sessions: { id: string; snapshots: Snapshot[] }[]) =>
+  behindCommit: (sha: string, name: string, sessions: Behind[]) =>
+    [`Amaze! Commit ${sha.slice(0, 10)} of ${name} has ${counted(sessions.length, "session")} behind it.`, ...behind(sessions)].join("\n"),
+  whyUsage: () => "Why which line, question? Run: rocky why <file>:<line>.",
+  noSuchLine: (file: string, line: number) => `${BAD} ${file} has no line ${line}. Fix: name a line of a file that exists, as <file>:<line>.`,
+  turnFound: ({ file, line, commit, session, turn, askedIn, wrote, raw }: Found) =>
     [
-      `Amaze! Commit ${sha.slice(0, 10)} of ${name} has ${counted(sessions.length, "session")} behind it.`,
-      ...sessions.flatMap(({ id, snapshots }) => [`Session ${id}`, ...snapshots.flatMap((snapshot) => snapshotLines(snapshot)).map((line) => `  ${line}`)]),
+      `Amaze! Turn found: line ${line} of ${file}, ${commit ? `in commit ${commit.sha.slice(0, 10)} of ${commit.name}` : "not committed yet"}, ` +
+        `came from ${turnName(turn)} of session ${session}.`,
+      ...compact(turn, askedIn, wrote),
+      `Raw transcript of this turn: ${printed(raw, turn.lines)}`,
     ].join("\n"),
+  noTurnFound: ({ file, line }: FileLine, { sha, name }: Of, sessions: Behind[]) =>
+    [
+      `No Turn wrote line ${line} of ${file} as commit ${sha.slice(0, 10)} of ${name} holds it: it changed after the agent's edit, or came another way. ` +
+        `The commit has ${counted(sessions.length, "session")} behind it.`,
+      ...behind(sessions),
+    ].join("\n"),
+  uncommittedNoSession: ({ file, line }: FileLine) =>
+    `Line ${line} of ${file} is not committed yet, and no Claude Code session runs this command. ` +
+    "rocky explains such a line from the edits of the session that asks: have its agent run rocky why.",
+  uncommittedNotWritten: ({ file, line }: FileLine, session: string) =>
+    `Line ${line} of ${file} is not committed yet, and session ${session} did not write it as it is. rocky did not see why.`,
   searchUsage: () => 'Search for what, question? Run: rocky search "<text>" [--repo <repo folder>].',
   hit: ({ kind, at, session, run, turn, snapshot, excerpt }: Hit) => {
     const where = snapshot ? `snapshot ${snapshot.id}  ${place(snapshot.anchor)}` : "no Snapshot yet"

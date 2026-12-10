@@ -127,6 +127,26 @@ export function commitNamed(folder: string, name: string): string | null {
   return git(folder, "rev-parse", "--verify", "--quiet", "--end-of-options", `${name}^{commit}`)
 }
 
+/** A line of a file as `git blame` gives it: the commit that added it, or null when it is not committed yet, with its path and its number there. */
+export type Blamed = { sha: string | null; file: string; line: number }
+
+/** Where line `line` of a file in a clone or worktree comes from, or null when git cannot say, as for a file it does not track. */
+export function blame(file: string, line: number): Blamed | null {
+  const porcelain = git(dirname(file), "-c", "core.quotePath=true", "blame", "--porcelain", "-L", `${line},${line}`, "--", basename(file))
+  const [, sha, number] = /^([0-9a-f]{40,64}) (\d+) /.exec(porcelain ?? "") ?? []
+  const [, path] = /^filename (.*)$/m.exec(porcelain ?? "") ?? []
+  if (!sha || !path) return null
+  return { sha: /^0+$/.test(sha) ? null : sha, file: unquoted(path), line: Number(number) }
+}
+
+/** A path as git shows it: in double quotes, with C escapes, when it holds a quote, a backslash, a control character or a byte above ASCII. */
+function unquoted(path: string): string {
+  if (!path.startsWith('"')) return path
+  const escapes: Record<string, string> = { a: "\x07", b: "\b", t: "\t", n: "\n", v: "\v", f: "\f", r: "\r" }
+  const bytes = path.slice(1, -1).replaceAll(/\\([0-7]{3}|.)/g, (_, code: string) => (code.length === 3 ? String.fromCharCode(parseInt(code, 8)) : (escapes[code] ?? code)))
+  return Buffer.from(bytes, "latin1").toString("utf8")
+}
+
 /**
  * The refs of the default branch: the local one and the remote's, as either can
  * be ahead, and `git merge-base` takes both. Its name is the remote's HEAD, else

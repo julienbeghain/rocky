@@ -2,10 +2,10 @@
 // what rocky keeps goes through `handle`; marks asked for go through `rescan` and
 // `markByHand`.
 import { randomBytes } from "node:crypto"
-import { dirname } from "node:path"
+import { dirname, join } from "node:path"
 
 import { type Opening, openingOf, readSession, type SessionEvent, type ToolCall, type TranscriptFile, transcriptFiles } from "./claude-code.ts"
-import { type CommitRun, commitRun, type Edit, ranCommit, second, withUncommittedEdits } from "./linker.ts"
+import { type CommitRun, commitRun, type Edit, type Hunk, hunksOf, ranCommit, second, type TurnEdit, withUncommittedEdits } from "./linker.ts"
 import { detector, type HandMark, handDetector } from "./marks.ts"
 import { anchorOf, findRepos, type FoundRepo, memo, realPath, type Repo, worktreesOf } from "./repo.ts"
 import {
@@ -29,7 +29,7 @@ import {
   storedEdits,
   storeSession,
 } from "./store.ts"
-import { commitsSeen, inOneOrder, madeCommit, type Move, movesOf, type SeenCommit, stillHeld } from "./watcher.ts"
+import { type Commit, commitsSeen, inOneOrder, linesAdded, madeCommit, type Move, movesOf, type SeenCommit, stillHeld } from "./watcher.ts"
 
 /** A Session starting in `cwd`. */
 type SessionStart = { kind: "session-start"; cwd: string }
@@ -207,12 +207,23 @@ function linkSessions(home: string, repo: FoundRepo, commit: SeenCommit, edits: 
   const { worktree, made } = commit
   const old = commit.from.flatMap((sha) => linkedCommit(home, repo, sha) ?? [])
   // A copy keeps the time of the work: it does not hold the edits made since then.
-  const at = made ? commit.at : (old.at(-1)?.at ?? commit.at)
-  linkCommit(home, repo, { ...commit, at }, old.flatMap(({ sessions }) => sessions))
+  const copy = { ...commit, at: made ? commit.at : (old.at(-1)?.at ?? commit.at) }
+  linkCommit(home, repo, copy, old.flatMap(({ sessions }) => sessions), hunksIn(copy))
   if (!made) return
   const ran = current?.runs.some((run) => ranCommit(run, commit, worktree, repo.tops)) ? [current.id] : []
   const uncommitted = withUncommittedEdits(commit, edits, (session) => stillHeld(commitsLinkedTo(home, repo, session), commit))
-  linkCommit(home, repo, commit, [...ran, ...uncommitted], () => ({ id: newId(), at: commit.at, kind: "commit", anchor: anchorOf(worktree, commit) }))
+  const snapshot = () => ({ id: newId(), at: commit.at, kind: "commit" as const, anchor: anchorOf(worktree, commit) })
+  linkCommit(home, repo, commit, [...ran, ...uncommitted], hunksIn(commit), snapshot)
+}
+
+/** How to link the lines a commit added to the Turns whose edits wrote them, among the edits of the Sessions linked to it. */
+function hunksIn(commit: Commit): (edits: TurnEdit[]) => Hunk[] {
+  return (edits) => {
+    const real = memo(realPath)
+    const own = edits.map((edit) => ({ ...edit, file: real(edit.file) }))
+    const files = commit.files.filter((file) => own.some((edit) => edit.file === join(commit.worktree, file)))
+    return hunksOf(commit, files.flatMap((file) => linesAdded(commit.worktree, commit.sha, file)), own)
+  }
 }
 
 /** Marks what is sensitive in what a Repo now holds of a Session and has not scanned yet. */

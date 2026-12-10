@@ -21,8 +21,8 @@ import { DatabaseSync } from "node:sqlite"
 import { isDeepStrictEqual } from "node:util"
 import { gunzipSync, gzipSync } from "node:zlib"
 
-import { type Opening, readSession, type Session, type TranscriptFile, typed } from "./claude-code.ts"
-import type { Edit } from "./linker.ts"
+import { type Opening, readSession, type Session, type TranscriptFile, type Turn, typed } from "./claude-code.ts"
+import type { Edit, Hunk, TurnEdit } from "./linker.ts"
 import { type Detector, findFileMarks, findMarks, type HandMark, type Mark } from "./marks.ts"
 import type { Anchor, Repo } from "./repo.ts"
 import type { Commit, Move } from "./watcher.ts"
@@ -150,15 +150,23 @@ function writeSnapshot(store: string, session: string, snapshot: Snapshot): void
   writeJson(join(store, "sessions", session, "snapshots", `${snapshot.id}.json`), snapshot)
 }
 
-/** A commit and the Sessions behind it, kept in `commits/<sha>.json`. */
-export type LinkedCommit = Commit & { sessions: string[] }
+/** A commit and the Sessions behind it, kept in `commits/<sha>.json`, with the lines it added that a Turn of theirs wrote (`hunks`). */
+export type LinkedCommit = Commit & { sessions: string[]; hunks?: Hunk[] }
 
 /**
  * Links Sessions to a commit. Each one that was not linked to it yet gets the
  * Snapshot that `snapshot` makes, if given. A Session the store does not hold,
- * such as one just forgotten, is left out.
+ * such as one just forgotten, is left out. `hunks` links the lines the commit
+ * added to the Turns that wrote them, from the edits of all the Sessions linked.
  */
-export function linkCommit(home: string, repo: Repo, commit: Commit, sessions: string[], snapshot?: () => Snapshot): void {
+export function linkCommit(
+  home: string,
+  repo: Repo,
+  commit: Commit,
+  sessions: string[],
+  hunks: (edits: TurnEdit[]) => Hunk[],
+  snapshot?: () => Snapshot
+): void {
   if (sessions.length === 0) return
   const store = storeOf(home, repo)
   const { sha, at, worktree, files } = commit
@@ -166,8 +174,10 @@ export function linkCommit(home: string, repo: Repo, commit: Commit, sessions: s
     const linked = commitFile(store, sha) ?? { sha, at, worktree, files, from: [], sessions: [] }
     const added = [...new Set(sessions)].filter((id) => !linked.sessions.includes(id) && sessionFile(store, id))
     const from = [...new Set([...linked.from, ...commit.from])]
-    const after: LinkedCommit = { ...linked, from, sessions: [...linked.sessions, ...added] }
-    if (after.sessions.length === 0 || isDeepStrictEqual(after, linked)) return
+    const all = [...linked.sessions, ...added]
+    if (all.length === 0) return
+    const after: LinkedCommit = { ...linked, from, sessions: all, hunks: hunks(editsOf(db, all)) }
+    if (isDeepStrictEqual(after, linked)) return
     for (const id of snapshot ? added : []) writeSnapshot(store, id, snapshot!())
     writeJson(join(store, "commits", `${sha}.json`), after)
     indexCommit(db, store, sha)
@@ -194,6 +204,22 @@ export function commitsLinkedTo(home: string, repo: Repo, session: string): Link
   const store = storeOf(home, repo)
   const rows = withIndex(store, (db) => db.prepare("SELECT sha FROM commits WHERE session = ?").all(session))
   return rows.flatMap(({ sha }) => commitFile(store, String(sha)) ?? [])
+}
+
+/** The edits that Sessions made, with the lines each one added, and the file's path as the Transcript gives it. */
+function editsOf(db: DatabaseSync, sessions: string[]): TurnEdit[] {
+  const query = db.prepare("SELECT run, turn, id, file, ended, added FROM tool_calls WHERE session = ? AND added IS NOT NULL AND ended IS NOT NULL")
+  return sessions.flatMap((session) =>
+    query.all(session).map(({ run, turn, id, file, ended, added }) => ({
+      session,
+      run: run === "" ? null : String(run),
+      turn: Number(turn),
+      call: String(id),
+      file: String(file),
+      at: String(ended),
+      added: JSON.parse(String(added)),
+    }))
+  )
 }
 
 /** Every edit the Sessions in a Repo's store made, with the file's path as the Transcript gives it. */
@@ -401,7 +427,8 @@ function deleteSession(store: string, session: string): string[] {
   for (const commit of commits) {
     const file = join(store, "commits", `${commit.sha}.json`)
     const sessions = commit.sessions.filter((id) => id !== session)
-    if (sessions.length > 0) writeJson(file, { ...commit, sessions } satisfies LinkedCommit)
+    const hunks = commit.hunks?.filter((hunk) => hunk.session !== session)
+    if (sessions.length > 0) writeJson(file, { ...commit, sessions, hunks } satisfies LinkedCommit)
     else rmSync(file)
   }
   rmSync(join(store, "sessions", session), { recursive: true, force: true })
@@ -485,7 +512,7 @@ function appendAll(folder: string, files: TranscriptFile[], before: SessionFile[
   for (const { run, lines } of files) {
     // A Subagent run that just started may not have written a whole line yet.
     if (lines.length === 0) continue
-    const name = run === null ? MAIN_TRANSCRIPT : `subagents/${run}.jsonl.gz`
+    const name = storedName(run)
     copied[name] = append(join(folder, name), lines, copied[name])
   }
   return copied
@@ -502,7 +529,7 @@ function append(file: string, lines: Buffer, copied: Copied = { source: 0, store
 }
 
 /** Bump when the index's tables change: an index of another version is rebuilt from the files. */
-const INDEX_VERSION = 3
+const INDEX_VERSION = 4
 
 const INDEX_TABLES = `
   DROP TABLE IF EXISTS sessions;
@@ -516,7 +543,7 @@ const INDEX_TABLES = `
     PRIMARY KEY (session, run, turn)
   );
   CREATE TABLE tool_calls (
-    session TEXT NOT NULL, run TEXT NOT NULL, turn INTEGER NOT NULL, id TEXT NOT NULL, tool TEXT NOT NULL, file TEXT, ended TEXT,
+    session TEXT NOT NULL, run TEXT NOT NULL, turn INTEGER NOT NULL, id TEXT NOT NULL, tool TEXT NOT NULL, file TEXT, ended TEXT, added TEXT,
     PRIMARY KEY (session, run, id)
   );
   CREATE VIRTUAL TABLE texts USING fts5 (
@@ -570,10 +597,12 @@ function indexSession(db: DatabaseSync, store: string, id: string): void {
   const session = readSession(storedFiles(folder))
   db.prepare("INSERT INTO sessions VALUES (?, ?, ?, ?, ?)").run(id, meta.agent, session.cwd, session.started, session.ended)
   const turn = db.prepare("INSERT INTO turns VALUES (?, ?, ?, ?, ?)")
-  const call = db.prepare("INSERT OR REPLACE INTO tool_calls VALUES (?, ?, ?, ?, ?, ?, ?)")
+  const call = db.prepare("INSERT OR REPLACE INTO tool_calls VALUES (?, ?, ?, ?, ?, ?, ?, ?)")
   for (const { run, turn: number, at, prompt, calls } of session.turns) {
     turn.run(id, run ?? "", number, at, prompt)
-    for (const { id: callId, tool, file, ended } of calls) call.run(id, run ?? "", number, callId, tool, file, ended)
+    for (const { id: callId, tool, file, ended, added } of calls) {
+      call.run(id, run ?? "", number, callId, tool, file, ended, added && JSON.stringify(added))
+    }
   }
   indexTexts(db, id, session, snapshotsOf(store, id))
 }
@@ -583,7 +612,8 @@ function indexTexts(db: DatabaseSync, id: string, { title, started, turns }: Ses
   const insert = db.prepare("INSERT INTO texts VALUES (?, ?, ?, ?, ?, ?, ?)")
   const add = (text: string, { kind, run, turn, snapshot, at }: Omit<TextRow, "session">) => insert.run(text, kind, id, run, turn, snapshot, at)
   if (title) add(title, { kind: "session", run: "", turn: null, snapshot: null, at: started })
-  for (const { run, turn, at, prompt, said } of turns) {
+  for (const { run, turn, at, prompt, work } of turns) {
+    const said = work.filter((step) => typeof step === "string")
     add([typed(prompt), ...said].join("\n"), { kind: "turn", run: run ?? "", turn, snapshot: null, at })
   }
   for (const { id: snapshot, at, note } of snapshots) {
@@ -606,9 +636,26 @@ function storedCommits(store: string): string[] {
   return readdirSync(commits).flatMap((name) => (name.endsWith(".json") ? basename(name, ".json") : []))
 }
 
-/** A stored Session's Transcript files, decompressed, with their names in its folder. */
-function storedFiles(folder: string): (TranscriptFile & { name: string })[] {
-  return Object.entries(readJson<SessionFile>(join(folder, "session.json"))?.copied ?? {}).map(([name, copied]) => ({
+/** The name in a Session's folder of its main Transcript file (`run` null) or of one of its Subagent runs'. */
+function storedName(run: string | null): string {
+  return run === null ? MAIN_TRANSCRIPT : `subagents/${run}.jsonl.gz`
+}
+
+/** Where a Repo's store keeps a Session's main Transcript file (`run` null) or one of its Subagent runs'. */
+export function storedTranscript(home: string, repo: Repo, session: string, run: string | null): string {
+  return join(storeOf(home, repo), "sessions", session, storedName(run))
+}
+
+/** The Turns of a stored Session's main Transcript file (`run` null) or of one of its Subagent runs', or null when the store does not hold it. */
+export function storedTurns(home: string, repo: Repo, session: string, run: string | null): Turn[] | null {
+  const [file] = storedFiles(join(storeOf(home, repo), "sessions", session), [storedName(run)])
+  return file ? readSession([file]).turns : null
+}
+
+/** A stored Session's Transcript files, decompressed, with their names in its folder: all of them, or those `named`. */
+function storedFiles(folder: string, named?: string[]): (TranscriptFile & { name: string })[] {
+  const files = Object.entries(readJson<SessionFile>(join(folder, "session.json"))?.copied ?? {})
+  return files.filter(([name]) => !named || named.includes(name)).map(([name, copied]) => ({
     name,
     run: name === MAIN_TRANSCRIPT ? null : basename(name, ".jsonl.gz"),
     // Only the bytes recorded: a write that stopped half-way may have left more.

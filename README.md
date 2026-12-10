@@ -93,6 +93,30 @@ rocky show <sha> [<repo folder>]   # the sessions behind a commit, with all thei
 
 `<sha>` can be short, or any name git knows, such as `HEAD~2`. When a commit has no session behind it, rocky says so.
 
+## Why
+
+```sh
+rocky why <file>:<line>   # <file> from the current folder
+```
+
+`git blame` names the commit that added the line, and rocky shows the Turn that wrote it, built without a model: the owner's prompt after `>`, the agent's own text, and one line per tool call with what it acted on, such as a file, from the folder the call ran in, or a command.
+
+```
+Amaze! Turn found: line 1 of README.md, in commit 1a2b3c4d5e of human-hum, came from turn 3 of session 3f2a….
+> Make it say goodbye.
+I will change the greeting.
+  Edit(README.md)  <- wrote this line
+  Bash(git commit -qam 'Say goodbye')
+Done.
+Raw transcript of this turn: gzip -dc '…/sessions/3f2a…/transcript.jsonl.gz' | sed -n '12,18p'
+```
+
+Tool outputs, thinking and what Claude Code adds to a prompt (reminders, notices on background work, what a `!` command printed) are left out. A Turn that a notice on background work started shows the owner's last prompt before it. The last line prints the Turn's lines of the raw transcript.
+
+When rocky links a commit (see **Commits**), it also links each line the commit added to the Turn that wrote it: the last Edit or Write of that file, in a session linked to the commit and before the commit, whose added lines hold the line as it is. An Edit's added lines come from its patch record, and a Write adds its whole content. A subagent run's Edit has no patch record, so its new text counts instead, and a line it changed only in part matches nothing. A line with no word, such as a closing brace, goes with the line before it when the same edit added both. A line that no edit wrote as it is, because someone changed it after the agent or it came through Bash, gets the commit's sessions instead, with their Snapshots and Notes and the command that prints each transcript. So do the lines of a commit linked by an earlier version of rocky, and of a merge.
+
+A line not committed yet is explained from the edits of the Claude Code session that runs `rocky why` (`CLAUDE_CODE_SESSION_ID`), read from Claude Code's own transcript; in a plain terminal, rocky says so. A commit is linked at the next turn end, so until then a line it holds has no session behind it.
+
 ## Sensitive marks
 
 When rocky records a session, it scans the new lines and the Notes of its Snapshots, and writes a mark for each secret, piece of personal data and client name it sees. The text itself never changes; the marks are for hiding text when reasoning is shared, which rocky does not do yet.
@@ -146,7 +170,7 @@ The store is part of rocky's interface: you and your agents can open and grep it
     hand-marks.json                  the texts marked by hand: kind, text
     index.sqlite                     a cache of the files below; rocky reindex rebuilds it
     worktrees.json                   the last move of HEAD rocky saw in each worktree, by folder (sha, at, action, detail)
-    commits/<sha>.json               a linked commit: sha, at, worktree, files (those it changed), from (the commits it rewrites), sessions (the ids linked to it)
+    commits/<sha>.json               a linked commit: sha, at, worktree, files (those it changed), from (the commits it rewrites), sessions (the ids linked to it), hunks (its lines that a Turn wrote)
     sessions/<session-id>/
       session.json                   id, agent, transcript (the source path), requested (see below), copied (how much of each file is stored)
       transcript.jsonl.gz            the session's transcript, byte for byte
@@ -162,13 +186,13 @@ A transcript is stored whole and unredacted, as Claude Code wrote it. Each turn 
 
 In a Snapshot's `anchor`, `head` is null before the first commit, `branch` is null on a detached `HEAD`, and `mergeBase` is null when rocky finds no default branch or no shared commit. Only a Snapshot made by hand has a `note`.
 
-In a commit's file, `at` is when the commit was made, and a commit that a rebase copied keeps the time of the old one. Deleting `worktrees.json` is safe: rocky then looks at every commit the reflogs still hold, and links none twice.
+In a commit's file, `at` is when the commit was made, and a commit that a rebase copied keeps the time of the old one. Each of its `hunks` is a run of lines the commit added that one edit wrote: `file` (its path in the repo), `start` and `end` (line numbers in the commit's version of the file, `end` included), `session`, `run` (null for the main transcript, else `agent-<id>`), `turn` and `call` (the edit's tool call id). Deleting `worktrees.json` is safe: rocky then looks at every commit the reflogs still hold, and links none twice.
 
 `marks.json` holds, for each transcript file, how many lines were scanned as they came in (`scanned`) and its `marks`, and the `marks` of each Snapshot that has one. A mark has `line` (from 1), `start` and `end` (bytes in that line, `end` not included), `kind` (secret, personal or client) and `by` (the detector, or `hand`). It does not repeat the sensitive text. `hand-marks.json` does hold the texts you marked, because rocky looks for them in later sessions.
 
 Every folder in the store is readable only by you (700), and every file too (600).
 
-`index.sqlite` has five tables, rebuilt from the files at any time: `sessions` (id, agent, cwd, started, ended), `turns` (session, run, turn, at, prompt), `tool_calls` (session, run, turn, id, tool, file, ended), `commits` (session, sha) and `texts`, the full-text table behind `rocky search` (text, kind, session, run, turn, snapshot, at). `run` is empty for the main transcript and `agent-<id>` for a subagent run; `file` is the file a tool call edited, and `ended` is when its result came back. Delete the index whenever you like:
+`index.sqlite` has five tables, rebuilt from the files at any time: `sessions` (id, agent, cwd, started, ended), `turns` (session, run, turn, at, prompt), `tool_calls` (session, run, turn, id, tool, file, ended, added), `commits` (session, sha) and `texts`, the full-text table behind `rocky search` (text, kind, session, run, turn, snapshot, at). `run` is empty for the main transcript and `agent-<id>` for a subagent run; `file` is the file a tool call edited, `ended` is when its result came back, and `added` is the lines the edit added, as a JSON list. Delete the index whenever you like:
 
 ```sh
 rocky reindex [<repo folder>]   # "Amaze! Index rebuilt for human-hum: 12 sessions."
@@ -181,7 +205,7 @@ rocky forget <session-id> [<repo folder>]         # asks, and deletes nothing ye
 rocky forget <session-id> [<repo folder>] --yes   # "Session <session-id> is gone from human-hum. rocky forgets."
 ```
 
-It deletes the session's folder, with its Snapshots and their Notes, its links to commits, and its rows in the index (a damaged index is rebuilt). Only this repo's store changes: a session recorded in two repos has a copy in each. Claude Code's own transcript stays. End a session before you forget it: while it is open, its next turn end can record it again, or list it as unrecorded.
+It deletes the session's folder, with its Snapshots and their Notes, its links to commits and to their lines, and its rows in the index (a damaged index is rebuilt). Only this repo's store changes: a session recorded in two repos has a copy in each. Claude Code's own transcript stays. End a session before you forget it: while it is open, its next turn end can record it again, or list it as unrecorded.
 
 One real session, measured: 3.4 MB of transcript (with one subagent run) takes 0.8 MB in the store; a long one of 24.8 MB (14 subagent runs) takes 6.0 MB.
 
@@ -195,6 +219,6 @@ One real session, measured: 3.4 MB of transcript (with one subagent run) takes 0
 pnpm check   # typecheck, tests, fallow
 ```
 
-The CLI enters through one function, `main(argv, { stdin, env, cwd })` in `src/main.ts`; `bin/rocky.ts` is a thin wrapper. `src/claude-code.ts` owns every Claude Code format, `src/recorder.ts` (`handle(event)`) is the only writer to the store, `src/watcher.ts` finds new commits in the reflogs (`src/rebase.ts` pairs a rebase's old and new ones), `src/linker.ts` holds the linking rule, and `src/store.ts` owns every read and write of the store files and the index. Tests drive `main` against a temp HOME and temp git repos (`src/testing/harness.ts`), with the time set through `ROCKY_NOW`, with a session trimmed from real transcripts and scrubbed (`src/testing/fixtures/claude-code/`, see its README), and made-up transcripts in the same shape for edge cases (`src/testing/transcript.ts`). Every string rocky shows lives in `src/voice.ts`, and the `/rocky record` command in `skills/rocky/SKILL.md`.
+The CLI enters through one function, `main(argv, { stdin, env, cwd })` in `src/main.ts`; `bin/rocky.ts` is a thin wrapper. `src/claude-code.ts` owns every Claude Code format, `src/recorder.ts` (`handle(event)`) is the only writer to the store, `src/watcher.ts` finds new commits in the reflogs (`src/rebase.ts` pairs a rebase's old and new ones), `src/linker.ts` holds the linking rule and the rule that links a line to its Turn, and `src/store.ts` owns every read and write of the store files and the index. Tests drive `main` against a temp HOME and temp git repos (`src/testing/harness.ts`), with the time set through `ROCKY_NOW`, with a session trimmed from real transcripts and scrubbed (`src/testing/fixtures/claude-code/`, see its README), and made-up transcripts in the same shape for edge cases (`src/testing/transcript.ts`). Every string rocky shows lives in `src/voice.ts`, and the `/rocky record` command in `skills/rocky/SKILL.md`.
 
 `src/marks.ts` finds what is sensitive, with no reads or writes of its own. Its secret passes (`src/secrets.ts`) are ported, and its email, phone and street address rules (`src/personal.ts`) adapted, from [Entire's CLI](https://github.com/entireio/cli) (MIT, Copyright (c) 2026 Entire Inc.); the licence is at the top of both files and stays there.

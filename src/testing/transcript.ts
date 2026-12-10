@@ -137,7 +137,16 @@ function lines(path: string, cwd: string, sessionId: string, isSidechain: boolea
         oldString,
         newString,
         originalFile: `${oldString}\n`,
-        structuredPatch: [{ oldStart: 1, oldLines: 1, newStart: 1, newLines: 1, lines: [`-${oldString}`, `+${newString}`] }],
+        // One patch line per line of the file, as Claude Code writes them.
+        structuredPatch: [
+          {
+            oldStart: 1,
+            oldLines: oldString.split("\n").length,
+            newStart: 1,
+            newLines: newString.split("\n").length,
+            lines: [...oldString.split("\n").map((line) => `-${line}`), ...newString.split("\n").map((line) => `+${line}`)],
+          },
+        ],
         userModified: false,
         replaceAll: false,
       }),
