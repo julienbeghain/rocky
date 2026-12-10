@@ -57,7 +57,7 @@ A **Snapshot**'s place in a **Repo**'s history: the commit it was taken on, its 
 _Avoid_: Empty commit, marker commit
 
 **Link**:
-The tie between a commit and a **Session** behind it: the one that made the commit, or one whose uncommitted edits the commit holds. Each line the commit added also links to the **Turn** whose edit wrote it, when one did. A rewritten commit keeps the **Links** of the old one.
+The tie between a commit and a **Session** behind it: the one that made the commit, or one whose uncommitted edits the commit holds. Each line the commit added also links to the **Turn** whose edit wrote it, when one did. A rewritten commit keeps the **Links** of the old one. A commit that GitHub made when it merged a PR, as a squash merge does, has the **Links** of the PR's original commits.
 _Avoid_: Attribution, association
 
 **Config folder**:

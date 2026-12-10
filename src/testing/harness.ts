@@ -7,20 +7,25 @@ import { gunzipSync } from "node:zlib"
 
 import { expect } from "vitest"
 
+import type { GitHub } from "../github.ts"
 import { main } from "../main.ts"
 import { type Clock, gitEnv } from "./clock.ts"
+
+/** GitHub as a test fakes it at its port: it merged no PR as any commit. */
+const NO_PULL_REQUESTS: GitHub = { mergedAs: () => null }
 
 /** A temp HOME to run rocky against, so no test touches the owner's own config. */
 export function sandbox() {
   // A space in the path checks that no path is cut at a space.
   const home = mkdtempSync(join(tmpdir(), "rocky home-"))
 
-  /** Runs rocky as the binary would, with this HOME. */
-  function run(argv: string[], options: { stdin?: string; env?: Record<string, string>; cwd?: string } = {}) {
+  /** Runs rocky as the binary would, with this HOME, and with `github` as GitHub. */
+  function run(argv: string[], options: { stdin?: string; env?: Record<string, string>; cwd?: string; github?: GitHub } = {}) {
     return main(argv, {
       stdin: Readable.from([options.stdin ?? ""]),
       env: { HOME: home, ...options.env },
       cwd: options.cwd ?? home,
+      github: options.github ?? NO_PULL_REQUESTS,
     })
   }
 

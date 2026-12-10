@@ -2,7 +2,7 @@ Your agent wakes up like Ryland Grace: no memory, a ship full of code. Rocky rem
 
 # rocky
 
-rocky keeps the reasoning behind a repo's code: what coding agents were asked, what they decided and why. It runs on your machine, changes nothing in your repos and pushes nothing to GitHub. Terms follow [GLOSSARY.md](GLOSSARY.md); the big decisions are in [docs/adr/](docs/adr/).
+rocky keeps the reasoning behind a repo's code: what coding agents were asked, what they decided and why. It runs on your machine, changes nothing in your repos and pushes nothing to GitHub: it only reads from GitHub, to follow a squash merge back to its PR (see **Squash merges**). Terms follow [GLOSSARY.md](GLOSSARY.md); the big decisions are in [docs/adr/](docs/adr/).
 
 ## Install
 
@@ -91,7 +91,7 @@ Four cases are not covered. A commit that a script makes is linked only by the e
 rocky show <sha> [<repo folder>]   # the sessions behind a commit, with all their Snapshots and Notes
 ```
 
-`<sha>` can be short, or any name git knows, such as `HEAD~2`. When a commit has no session behind it, rocky says so.
+`<sha>` can be short, or any name git knows, such as `HEAD~2`. When a commit has no session behind it, rocky asks GitHub whether it merged a PR as that commit (see **Squash merges**), and otherwise says so.
 
 ## Why
 
@@ -116,6 +116,18 @@ Tool outputs, thinking and what Claude Code adds to a prompt (reminders, notices
 When rocky links a commit (see **Commits**), it also links each line the commit added to the Turn that wrote it: the last Edit or Write of that file, in a session linked to the commit and before the commit, whose added lines hold the line as it is. An Edit's added lines come from its patch record, and a Write adds its whole content. A subagent run's Edit has no patch record, so its new text counts instead, and a line it changed only in part matches nothing. A line with no word, such as a closing brace, goes with the line before it when the same edit added both. A line that no edit wrote as it is, because someone changed it after the agent or it came through Bash, gets the commit's sessions instead, with their Snapshots and Notes and the command that prints each transcript. So do the lines of a commit linked by an earlier version of rocky, and of a merge.
 
 A line not committed yet is explained from the edits of the Claude Code session that runs `rocky why` (`CLAUDE_CODE_SESSION_ID`), read from Claude Code's own transcript; in a plain terminal, rocky says so. A commit is linked at the next turn end, so until then a line it holds has no session behind it.
+
+## Squash merges
+
+A squash merge on GitHub makes one new commit on the default branch from a PR's commits, and you pull that commit; rocky never saw it made. So when `rocky show` or `rocky why` meets a commit with no session behind it, in a repo with a remote, rocky asks GitHub through `gh`: is this the commit GitHub made when it merged a PR, by a squash merge or a merge commit? If so, rocky answers from the PR's original commits, which it linked when they were made:
+
+```
+Amaze! Commit 1a2b3c4d5e of human-hum (merged from PR #12 on GitHub) has 2 sessions behind it.
+```
+
+`rocky show` lists the sessions behind any of the PR's commits. `rocky why` links the line as **Why** links a commit's lines, by its text, since the squash may have moved it: to the last edit whose added lines hold the line as it is, among the edits that the PR's commits link their own lines to. A line none of them wrote as it is gets the sessions instead. So a file that a later Write in the PR rewrote whole links to that Write. A PR's commits count up to 250, as GitHub lists no more. A PR that GitHub merged by rebase is not covered: its commits on the default branch are new, except the last when it stayed as it was, and that one keeps only its own links.
+
+When GitHub merged no PR as that commit, or none of the PR's commits has a session behind it, rocky says there is no session behind it. When `gh` cannot ask, because it is not installed, not logged in or offline, rocky says so with `gh`'s reason. Each of these exits 0. rocky sends only GET requests through `gh api`, keeps nothing of the answer, and asks again each time; `gh` must be logged in to GitHub. The clone must have the commit: run `git pull` or `git fetch` first.
 
 ## Sensitive marks
 
@@ -229,6 +241,6 @@ One real session, measured: 3.4 MB of transcript (with one subagent run) takes 0
 pnpm check   # typecheck, tests, fallow
 ```
 
-The CLI enters through one function, `main(argv, { stdin, env, cwd })` in `src/main.ts`; `bin/rocky.ts` is a thin wrapper. `src/claude-code.ts` owns every Claude Code format, `src/recorder.ts` (`handle(event)`) is the only writer to the store, `src/watcher.ts` finds new commits in the reflogs (`src/rebase.ts` pairs a rebase's old and new ones), `src/linker.ts` holds the linking rule and the rule that links a line to its Turn, and `src/store.ts` owns every read and write of the store files and the index. Tests drive `main` against a temp HOME and temp git repos (`src/testing/harness.ts`), with the time set through `ROCKY_NOW`, with a session trimmed from real transcripts and scrubbed (`src/testing/fixtures/claude-code/`, see its README), and made-up transcripts in the same shape for edge cases (`src/testing/transcript.ts`). Every string rocky shows lives in `src/voice.ts`, the `/rocky record` command in `skills/rocky/SKILL.md`, and the recall skill in `skills/rocky-recall/SKILL.md`.
+The CLI enters through one function, `main(argv, { stdin, env, cwd, github })` in `src/main.ts`; `bin/rocky.ts` is a thin wrapper, which passes the `gh` adapter as `github`. `src/claude-code.ts` owns every Claude Code format, `src/recorder.ts` (`handle(event)`) is the only writer to the store, `src/watcher.ts` finds new commits in the reflogs (`src/rebase.ts` pairs a rebase's old and new ones), `src/linker.ts` holds the linking rule and the rule that links a line to its Turn, `src/store.ts` owns every read and write of the store files and the index, and `src/github.ts` is the GitHub port: one question, from a commit to the PR GitHub merged as it and that PR's original commits. Tests drive `main` against a temp HOME and temp git repos (`src/testing/harness.ts`), with GitHub faked at its port, with the time set through `ROCKY_NOW`, with a session trimmed from real transcripts and scrubbed (`src/testing/fixtures/claude-code/`, see its README), and made-up transcripts in the same shape for edge cases (`src/testing/transcript.ts`). Every string rocky shows lives in `src/voice.ts`, the `/rocky record` command in `skills/rocky/SKILL.md`, and the recall skill in `skills/rocky-recall/SKILL.md`.
 
 `src/marks.ts` finds what is sensitive, with no reads or writes of its own. Its secret passes (`src/secrets.ts`) are ported, and its email, phone and street address rules (`src/personal.ts`) adapted, from [Entire's CLI](https://github.com/entireio/cli) (MIT, Copyright (c) 2026 Entire Inc.); the licence is at the top of both files and stays there.

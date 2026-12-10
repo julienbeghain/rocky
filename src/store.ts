@@ -206,6 +206,11 @@ export function commitsLinkedTo(home: string, repo: Repo, session: string): Link
   return rows.flatMap(({ sha }) => commitFile(store, String(sha)) ?? [])
 }
 
+/** The edits that Sessions in a Repo's store made, with the lines each one added, and the file's path as the Transcript gives it. */
+export function storedTurnEdits(home: string, repo: Repo, sessions: string[]): TurnEdit[] {
+  return withIndex(storeOf(home, repo), (db) => editsOf(db, sessions))
+}
+
 /** The edits that Sessions made, with the lines each one added, and the file's path as the Transcript gives it. */
 function editsOf(db: DatabaseSync, sessions: string[]): TurnEdit[] {
   const query = db.prepare("SELECT run, turn, id, file, ended, added FROM tool_calls WHERE session = ? AND added IS NOT NULL AND ended IS NOT NULL")
