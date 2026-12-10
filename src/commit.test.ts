@@ -5,7 +5,7 @@ import { gunzipSync } from "node:zlib"
 import { describe, expect, it } from "vitest"
 
 import { tick } from "./testing/clock.ts"
-import { everythingIn, hookFor, sandbox, storeOf } from "./testing/harness.ts"
+import { everythingIn, hookFor, sandbox, shell, storeOf } from "./testing/harness.ts"
 import { type Background, transcript } from "./testing/transcript.ts"
 import { watched } from "./testing/watched.ts"
 
@@ -320,11 +320,12 @@ describe("rocky show", () => {
     return { ...world, agent, base, sha: head() }
   }
 
-  it("lists the Sessions behind a commit, with their Snapshots and Notes, for a full or a short SHA", async () => {
+  it("lists the Sessions behind a commit, with their Snapshots and Notes and a way to each raw Transcript, for a full or a short SHA", async () => {
     const { box, dir, agent, base, sha } = await commitWithNote()
     const short = sha.slice(0, 10)
     const id = "[0-9a-f]{12}"
     const at = new Date(box.git(dir, "log", "-1", "--format=%cI")).toISOString()
+    const stored = join(storeOf(box, dir), "sessions", agent.id, "transcript.jsonl.gz")
     const lines = [
       `Amaze! Commit ${short} of app has 1 session behind it.`,
       `Session ${agent.id}`,
@@ -332,6 +333,7 @@ describe("rocky show", () => {
       "      Decided: goodbye.",
       "      Rejected: farewell.",
       `  ${at}  ${id}  commit  main at ${short}, merge-base ${short}`,
+      `  Raw transcript: gzip -dc '${stored.replaceAll(/[.*+?^${}()|[\]\\]/g, "\\$&")}'`,
     ]
 
     for (const name of [sha, sha.slice(0, 7)]) {
@@ -339,6 +341,8 @@ describe("rocky show", () => {
       expect(output).toMatch(new RegExp(`^${lines.join("\n")}$`))
       expect(code).toBe(0)
     }
+    const { output } = await box.run(["show", sha], { cwd: dir })
+    expect(shell(/Raw transcript: (.+)$/.exec(output)![1]!)).toBe(readFileSync(agent.path, "utf8").replace(/\n$/, ""))
   })
 
   it("finds a commit that the clone no longer has", async () => {

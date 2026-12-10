@@ -60,7 +60,7 @@ const named = ({ sha, name, pr }: Of) => `${sha.slice(0, 10)} of ${name}${pr ===
 type Found = FileLine & { commit: Of | null; session: string; turn: Turn; askedIn?: number; wrote: string; raw: { file: string; zipped: boolean } }
 
 /** A Session behind a commit, with its Snapshots, and its main Transcript file in the store. */
-type Behind = { id: string; snapshots: Snapshot[]; transcript?: string }
+type Behind = { id: string; snapshots: Snapshot[]; transcript: string }
 
 /** A Turn in a few words: its number, and its Subagent run if it is in one. */
 const turnName = ({ turn, run }: Turn) => `turn ${turn}${run ? ` of Subagent run ${run}` : ""}`
@@ -84,12 +84,12 @@ function compact({ prompt, work }: Turn, askedIn: number | undefined, wrote: str
 const printed = ({ file, zipped }: Found["raw"], [from, to]: Turn["lines"]) =>
   zipped ? `gzip -dc ${quoted(file)} | sed -n '${from},${to}p'` : `sed -n '${from},${to}p' ${quoted(file)}`
 
-/** The Sessions behind a commit, each with its Snapshots and their Notes, and the way to its Transcript when given. */
+/** The Sessions behind a commit, each with its Snapshots and their Notes, and the way to its Transcript. */
 const behind = (sessions: Behind[]) =>
   sessions.flatMap(({ id, snapshots, transcript }) => [
     `Session ${id}`,
     ...snapshots.flatMap((snapshot) => snapshotLines(snapshot)).map((line) => `  ${line}`),
-    ...(transcript ? [`  Raw transcript: gzip -dc ${quoted(transcript)}`] : []),
+    `  Raw transcript: gzip -dc ${quoted(transcript)}`,
   ])
 
 /** A file rocky installed to, with the symlinks that lead to it. */
@@ -161,7 +161,8 @@ export const voice = {
     taken: (id: string, name: string) =>
       `Fist my bump. This session is recorded in ${name}, with Snapshot ${id}. Later turns are added until it ends.`,
   },
-  snapshotEntry: (snapshot: Snapshot & { session: string }) => snapshotLines(snapshot, `  session ${snapshot.session}`).join("\n"),
+  snapshotEntry: (snapshot: Snapshot & { session: string; transcript: string }) =>
+    [...snapshotLines(snapshot, `  session ${snapshot.session}`), `  Raw transcript: gzip -dc ${quoted(snapshot.transcript)}`].join("\n"),
   noSnapshots: (name: string) => `No Snapshots of ${name} yet. The Petrova line is dark.`,
   showWhich: () => "Show which commit, question? Run: rocky show <sha> [<repo folder>].",
   noSuchCommit: (commit: string, name: string) =>
@@ -193,10 +194,13 @@ export const voice = {
   uncommittedNotWritten: ({ file, line }: FileLine, session: string) =>
     `Line ${line} of ${file} is not committed yet, and session ${session} did not write it as it is. rocky did not see why.`,
   searchUsage: () => 'Search for what, question? Run: rocky search "<text>" [--repo <repo folder>].',
-  hit: ({ kind, at, session, run, turn, snapshot, excerpt }: Hit) => {
+  hit: ({ kind, at, session, run, turn, snapshot, excerpt, lines, transcript }: Hit & { transcript: string }) => {
     const where = snapshot ? `snapshot ${snapshot.id}  ${place(snapshot.anchor)}` : "no Snapshot yet"
     const during = turn === null ? "" : `, turn ${turn}${run && ` of ${run}`}`
-    return `${at ?? "undated"}  ${HIT_KINDS[kind]}  session ${session}${during}  ${where}\n    ${flat(excerpt)}`
+    const raw = lines
+      ? `Raw transcript of this turn: ${printed({ file: transcript, zipped: true }, lines)}`
+      : `Raw transcript: gzip -dc ${quoted(transcript)}`
+    return `${at ?? "undated"}  ${HIT_KINDS[kind]}  session ${session}${during}  ${where}\n    ${flat(excerpt)}\n  ${raw}`
   },
   moreHits: (shown: number) => `Only the ${shown} best matches are shown. Rarer words, question?`,
   noHits: (text: string, name: string) => `Nothing about "${text}" in ${name}. rocky looked.`,

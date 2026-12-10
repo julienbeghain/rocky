@@ -4,7 +4,7 @@ import { gunzipSync } from "node:zlib"
 
 import { describe, expect, it } from "vitest"
 
-import { everythingIn, hookFor, type Sandbox, sandbox, storeOf } from "./testing/harness.ts"
+import { everythingIn, hookFor, type Sandbox, sandbox, shell, storeOf } from "./testing/harness.ts"
 import { transcript } from "./testing/transcript.ts"
 
 /** The Snapshots stored in a Session for a Repo, in time order. */
@@ -310,7 +310,7 @@ describe("a Snapshot", () => {
 })
 
 describe("rocky log", () => {
-  it.each(["log", "petrova"])("as rocky %s lists the Repo's Snapshots in time order, with their Notes", async (command) => {
+  it.each(["log", "petrova"])("as rocky %s lists the Repo's Snapshots in time order, with their Notes and a way to each raw Transcript", async (command) => {
     const box = sandbox()
     const dir = box.repo("app")
     box.git(dir, "branch", "-M", "main")
@@ -333,16 +333,22 @@ describe("rocky log", () => {
     const [byHand] = snapshotsOf(box, dir, second)
     const sha = box.git(dir, "rev-parse", "HEAD").slice(0, 10)
     const anchor = `main at ${sha}, merge-base ${sha}`
-    expect(await box.run([command, dir])).toEqual({
+    const raw = ({ id }: { id: string }) => `  Raw transcript: gzip -dc '${join(storeOf(box, dir), "sessions", id, "transcript.jsonl.gz")}'`
+    const { output, code } = await box.run([command, dir])
+    expect({ output, code }).toEqual({
       output: [
         `2026-12-07T12:01:00.000Z  ${compaction.id}  before compaction  ${anchor}  session ${first.id}`,
+        raw(first),
         `2026-12-07T12:02:00.000Z  ${byHand.id}  by hand  ${anchor}  session ${second.id}`,
         "    Decided: goodbye.",
         "    Open: the footer.",
+        raw(second),
         `2026-12-07T12:03:00.000Z  ${end.id}  session end  ${anchor}  session ${first.id}`,
+        raw(first),
       ].join("\n"),
       code: 0,
     })
+    expect(shell(output.split("\n")[5]!.replace("  Raw transcript: ", ""))).toBe(readFileSync(second.path, "utf8").replace(/\n$/, ""))
   })
 
   it("shows what an Anchor lacks: a commit, a branch or a merge-base", async () => {
