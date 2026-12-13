@@ -22,7 +22,7 @@ import { DatabaseSync } from "node:sqlite"
 import { isDeepStrictEqual } from "node:util"
 import { gunzipSync, gzipSync } from "node:zlib"
 
-import { type Opening, readSession, secretTexts, type Session, type TranscriptFile, type Turn, typed, withoutAgentPictures } from "./claude-code.ts"
+import { type Opening, readSession, secretTexts, type Session, type ToolCall, type TranscriptFile, type Turn, typed, withoutAgentPictures } from "./claude-code.ts"
 import { type Edit, type Hunk, type Script, scriptsIn, type TurnEdit, turnEditsIn, type Work, type Writer } from "./linker.ts"
 import { type Detector, findFileMarks, findMarks, type HandMark, type Mark } from "./marks.ts"
 import type { Anchor, Repo } from "./repo.ts"
@@ -392,9 +392,13 @@ export function addMarks(home: string, repo: Repo, id: string, detect: Detector,
 
 const placeOf = ({ line, start, end, kind }: Mark) => `${line} ${start} ${end} ${kind}`
 
+/** How many times each tool was called, by its name, the most called first. */
+export type CallCounts = [tool: string, count: number][]
+
 /**
- * A row of the index's `texts`, without its text: a Session's title, a Turn with
- * the `lines` it spans in its Transcript file, or a Note with the id of its Snapshot and the Turn it was taken in.
+ * A row of the index's `texts`, without its text: a Session's title, a Turn, or
+ * a Note with the id of its Snapshot and the Turn it was taken in.
+ * `calls` are the tool calls that could back what the text claims: a Turn's own, or those of a Note's Session that were over before it.
  */
 type TextRow = {
   kind: "session" | "turn" | "note"
@@ -403,7 +407,7 @@ type TextRow = {
   turn: number | null
   snapshot: string | null
   at: string | null
-  lines: Turn["lines"] | null
+  calls: CallCounts | null
 }
 
 /** A Session, Turn or Note that matches a search, with the words around the match and the Snapshot that gives its place. */
@@ -423,10 +427,10 @@ export function search(home: string, repo: Repo, query: string, limit: number): 
         ORDER BY rank, at DESC, session, run, turn, snapshot LIMIT ?`
       )
       .all(match, limit)
-  ) as (Omit<TextRow, "lines"> & { lines: string | null; excerpt: string })[]
+  ) as (Omit<TextRow, "calls"> & { calls: string | null; excerpt: string })[]
   return rows.map((row) => ({
     ...row,
-    lines: row.lines === null ? null : JSON.parse(row.lines),
+    calls: row.calls === null ? null : JSON.parse(row.calls),
     snapshot: snapshotFor(row, snapshotsOf(store, row.session)),
   }))
 }
@@ -573,7 +577,7 @@ function append(file: string, lines: Buffer, copied: Copied = { source: 0, store
 }
 
 /** Bump when the index's tables change: an index of another version is rebuilt from the files. */
-const INDEX_VERSION = 8
+const INDEX_VERSION = 9
 
 const INDEX_TABLES = `
   DROP TABLE IF EXISTS sessions;
@@ -597,7 +601,7 @@ const INDEX_TABLES = `
     PRIMARY KEY (session, run, call)
   );
   CREATE VIRTUAL TABLE texts USING fts5 (
-    text, kind UNINDEXED, session UNINDEXED, run UNINDEXED, turn UNINDEXED, snapshot UNINDEXED, at UNINDEXED, lines UNINDEXED
+    text, kind UNINDEXED, session UNINDEXED, run UNINDEXED, turn UNINDEXED, snapshot UNINDEXED, at UNINDEXED, calls UNINDEXED
   );
   INSERT INTO texts (texts, rank) VALUES ('secure-delete', 1);
   CREATE TABLE commits (session TEXT NOT NULL, sha TEXT NOT NULL, PRIMARY KEY (session, sha));
@@ -678,17 +682,31 @@ function indexSession(db: DatabaseSync, store: string, id: string): void {
 /** Adds what `rocky search` finds of a Session to the index: its title, its Turns and its Notes. */
 function indexTexts(db: DatabaseSync, id: string, { title, started, turns }: Session, snapshots: Snapshot[]): void {
   const insert = db.prepare("INSERT INTO texts VALUES (?, ?, ?, ?, ?, ?, ?, ?)")
-  const add = (text: string, { kind, run, turn, snapshot, at, lines }: Omit<TextRow, "session">) =>
-    insert.run(text, kind, id, run, turn, snapshot, at, lines && JSON.stringify(lines))
-  if (title) add(title, { kind: "session", run: "", turn: null, snapshot: null, at: started, lines: null })
-  for (const { run, turn, at, prompt, work, lines } of turns) {
+  const add = (text: string, { kind, run, turn, snapshot, at, calls }: Omit<TextRow, "session">) =>
+    insert.run(text, kind, id, run, turn, snapshot, at, calls && JSON.stringify(calls))
+  if (title) add(title, { kind: "session", run: "", turn: null, snapshot: null, at: started, calls: null })
+  for (const { run, turn, at, prompt, work, calls } of turns) {
     const said = work.filter((step) => typeof step === "string")
-    add([typed(prompt), ...said].join("\n"), { kind: "turn", run: run ?? "", turn, snapshot: null, at, lines })
+    add([typed(prompt), ...said].join("\n"), { kind: "turn", run: run ?? "", turn, snapshot: null, at, calls: counted(calls) })
   }
+  const called = turns.flatMap(({ calls }) => calls)
   for (const { id: snapshot, at, note } of snapshots) {
-    const during = turns.findLast((turn) => turn.run === null && turn.at !== null && turn.at <= at)
-    if (note !== undefined) add(note, { kind: "note", run: "", turn: during?.turn ?? null, snapshot, at, lines: null })
+    if (note === undefined) continue
+    const before = called.filter(({ ended }) => ended !== null && ended <= at)
+    add(note, { kind: "note", run: "", turn: turnAt(turns, at), snapshot, at, calls: counted(before) })
   }
+}
+
+/** The number of the main Transcript's Turn under way at a time, or null before its first. */
+export function turnAt(turns: Turn[], at: string): number | null {
+  return turns.findLast((turn) => turn.run === null && turn.at !== null && turn.at <= at)?.turn ?? null
+}
+
+/** Counts tool calls by tool, the most called first, then by name. */
+function counted(calls: ToolCall[]): CallCounts {
+  const counts = new Map<string, number>()
+  for (const { tool } of calls) counts.set(tool, (counts.get(tool) ?? 0) + 1)
+  return [...counts].sort(([a, most], [b, next]) => next - most || (a < b ? -1 : 1))
 }
 
 /** Replaces a commit's rows in the index, one per Session linked to it, with what its file holds. */
@@ -735,6 +753,20 @@ function storedFiles(folder: string, named?: string[]): (TranscriptFile & { name
 /** The ids of the Sessions stored for a Repo. */
 export function sessionIds(home: string, repo: Repo): string[] {
   return storedSessions(storeOf(home, repo))
+}
+
+/** The stored Sessions of a Repo whose id starts with `start`. */
+export function sessionsNamed(home: string, repo: Repo, start: string): string[] {
+  return sessionIds(home, repo).filter((id) => id.startsWith(start))
+}
+
+/** The shortest start of a Session's id, of 8 characters or more, that names no other stored Session of its Repo. */
+export function shortId(session: string, ids: string[]): string {
+  for (let length = 8; length < session.length; length++) {
+    const start = session.slice(0, length)
+    if (ids.every((id) => id === session || !id.startsWith(start))) return start
+  }
+  return session
 }
 
 /** The ids of the Sessions a store holds. */
