@@ -167,6 +167,9 @@ export const voice = {
     `If they say yes, run: rocky watch ${quoted(folder)}. If they say no, run: rocky ignore ${quoted(folder)}. ` +
     "If they give no answer, run neither: rocky asks again at the next session.",
 
+  /** Every Session of a Watched repo starts with this, so each word costs context each time. */
+  recordsReminder: () => "rocky has records of past sessions on this repo. Before you design or change code, use the rocky-recall skill.",
+
   watching: (name: string) => `You sleep. I watch. (${name})`,
   ignoring: (name: string) => `Understand. No watch, and no question again. (${name})`,
   notARepo: (command: string, path: string) =>

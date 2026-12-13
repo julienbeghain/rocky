@@ -5,12 +5,13 @@ import { text } from "node:stream/consumers"
 import { isObject, isRockyHookEvent, payloadCwd, sessionEvent, sessionStartContext } from "./claude-code.ts"
 import { handle } from "./recorder.ts"
 import { findRepo } from "./repo.ts"
-import { answerFor, log } from "./store.ts"
+import { answerFor, log, sessionIds } from "./store.ts"
 import { voice } from "./voice.ts"
 
 /**
  * Reads the hook payload from `stdin`, and returns what the hook prints: at
- * SessionStart in a Repo with no answer, context that asks the watch question.
+ * SessionStart, context that asks the watch question in a Repo with no answer, or
+ * that reminds the agent of the records of a Watched repo.
  * At a turn end (Stop), before compaction (PreCompact) and at SessionEnd, the
  * Recorder stores the Session; `now` dates the Snapshot it may take. At each of
  * them, the Recorder also links the commits made since the last one.
@@ -36,10 +37,10 @@ export async function hook(
       try {
         if (cwd && home) handle({ kind: "session-start", cwd }, home, now)
       } catch (error) {
-        // The watch question does not need the index that linking does.
+        // Neither the watch question nor the reminder needs the index that linking does.
         log(home, voice.hookFailed(event, error))
       }
-      return watchQuestion(cwd, home)
+      return startContext(cwd, home, payload.source === "resume")
     }
     const session = sessionEvent(event, payload)
     if (!session) return fail(home, voice.hookNoSession(event))
@@ -50,12 +51,18 @@ export async function hook(
   }
 }
 
-/** The watch question as SessionStart context, when the session's Repo has no answer yet. */
-function watchQuestion(cwd: string | null, home: string | undefined): string {
-  if (!cwd || !home) return ""
-  const repo = findRepo(cwd)
-  if (!repo || answerFor(home, repo) !== null) return ""
-  return sessionStartContext(voice.watchQuestion(repo.name, repo.folder))
+/**
+ * The context a Session starts with: the watch question when its Repo has no
+ * answer yet, or the reminder when its Watched repo has Sessions to recall. A
+ * `resumed` Session still has the reminder it started with, so it gets no other.
+ */
+function startContext(cwd: string | null, home: string | undefined, resumed: boolean): string {
+  const repo = cwd && home ? findRepo(cwd) : null
+  if (!repo || !home) return ""
+  const answer = answerFor(home, repo)
+  if (answer === null) return sessionStartContext(voice.watchQuestion(repo.name, repo.folder))
+  if (answer !== "watch" || resumed || sessionIds(home, repo).length === 0) return ""
+  return sessionStartContext(voice.recordsReminder())
 }
 
 /** Logs a hook error, and returns the empty output the hook then prints. */
