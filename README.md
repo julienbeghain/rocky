@@ -59,6 +59,19 @@ rocky pending [<repo folder>] --record <session id>   # "Amaze! Session 3f2a… 
 
 A repo's list holds each session that started in it or edited it, and that its store does not hold, from the end of the session's first turn. The repo can be watched, ignored or without an answer. Each line shows the start time, id, start folder and first prompt. rocky keeps no transcript of these sessions: once Claude Code deletes the source (after 30 days by default), the line says "no longer recordable". A session picked this way gets no Snapshot, because the repo has moved on since. A session that started outside any git repo and edited none is in no list.
 
+## Loading older sessions
+
+rocky sees only the sessions whose hooks ran. To add the ones from before you installed rocky or watched the repo, load them from the transcripts Claude Code still keeps:
+
+```sh
+rocky load [<repo folder>] [--since <YYYY-MM-DD>] [--all]         # lists them, and loads nothing
+rocky load [<repo folder>] [--since <YYYY-MM-DD>] [--all] --yes   # "Amaze! 8 sessions loaded into core, behind 53 commits."
+```
+
+It lists each session that edited a file or made a commit in the repo, that its store does not hold, and whose last line is from the `--since` day or later (30 days ago by default). `--all` adds the sessions that only started there. Each session is stored whole and linked to its commits and lines, as if rocky had seen it, with a Snapshot at each commit. You can run it again: it skips what the store holds. The repo need not be watched, and loading does not watch it. If you go on with a loaded session, rocky keeps adding to it.
+
+Three limits. Claude Code deletes transcripts, after 30 days by default, and rocky cannot load those. A commit is linked only while a reflog still shows it, so not one made in a worktree that is gone. And a session you made rocky forget is listed again for as long as Claude Code keeps its transcript.
+
 ## Snapshots
 
 A Snapshot marks a point in a recorded session. rocky takes one at each commit linked to the session (see **Commits**), before each compaction and at session end. An agent takes one by hand, with a Note on what was decided, rejected, left open and verified:
