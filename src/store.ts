@@ -778,7 +778,7 @@ function append(file: string, lines: Buffer, copied: Copied = { source: 0, store
   // Cut whatever a write that stopped half-way left after the last recorded one.
   const st = statSync(file, { throwIfNoEntry: false })
   if (st && st.size !== copied.stored) truncateSync(file, copied.stored)
-  const compressed = gzipSync(withoutAgentPictures(lines.subarray(copied.source), voice.pictureLeftOut), { level: 1 })
+  const compressed = gzipSync(withoutAgentPictures(lines.subarray(copied.source), voice.pictureLeftOut))
   appendFileSync(file, compressed, { mode: 0o600 })
   return { source: lines.length, stored: copied.stored + compressed.length }
 }
