@@ -23,7 +23,7 @@ import {
 } from "./claude-code.ts"
 import type { GitHub, PullRequest } from "./github.ts"
 import { hook } from "./hook.ts"
-import { hunksOf, turnEditsIn, writersOf } from "./linker.ts"
+import { hunksOf, scriptsIn, turnEditsIn, writersOf } from "./linker.ts"
 import { KINDS } from "./marks.ts"
 import { handle, type LoadableSession, loadableSessions, markByHand, relink, rescan } from "./recorder.ts"
 import { blame, type Blamed, commitNamed, findRepo, memo, realPath, type Repo } from "./repo.ts"
@@ -44,8 +44,8 @@ import {
   setAnswer,
   storedSnapshots,
   storedTranscript,
-  storedTurnEdits,
   storedTurns,
+  storedWork,
 } from "./store.ts"
 import { type FileLine, type Of, voice } from "./voice.ts"
 import { linesAdded } from "./watcher.ts"
@@ -318,9 +318,9 @@ function linksOf({ home, repo }: Found, sha: string, github: GitHub, file?: stri
 
 /**
  * A commit that holds the work of `originals`, as a squash merge does: their
- * Sessions, and each line it added to `file` linked to the Turn whose edit wrote
- * it, among the edits that the originals link their own lines to. A line is found
- * by its text, as it may have moved since.
+ * Sessions, and each line it added to `file` linked to the Turn that wrote it,
+ * among the edits and Scripts that the originals link their own lines to. A line
+ * is found by its text, as it may have moved since.
  */
 function mergedFrom({ home, repo }: Found, sha: string, originals: LinkedCommit[], file: string | undefined): LinkedCommit {
   const sessions = [...new Set(originals.flatMap(({ sessions }) => sessions))]
@@ -334,11 +334,14 @@ function mergedFrom({ home, repo }: Found, sha: string, originals: LinkedCommit[
     originals.flatMap(({ worktree, hunks = [] }) => hunks.map((hunk) => [key(hunk.session, hunk.call, join(worktree, hunk.file)), hunk.file] as const))
   )
   const real = memo(realPath)
-  const edits = storedTurnEdits(home, repo, sessions).flatMap((edit) => {
+  const work = storedWork(home, repo, sessions)
+  const edits = work.edits.flatMap((edit) => {
     const path = paths.get(key(edit.session, edit.call, real(edit.file)))
     return path === undefined ? [] : { ...edit, file: join(repo.folder, path) }
   })
-  return { ...commit, hunks: hunksOf(commit, linesAdded(repo.folder, sha, file), edits) }
+  const calls = new Set(originals.flatMap(({ hunks = [] }) => hunks.map(({ session, call }) => key(session, call, ""))))
+  const scripts = work.scripts.filter(({ session, call }) => calls.has(key(session, call, "")))
+  return { ...commit, hunks: hunksOf(commit, linesAdded(repo.folder, sha, file), { edits, scripts }) }
 }
 
 /**
@@ -400,17 +403,17 @@ function linesOf(file: string): string[] | null {
   return lines.at(-1) === "" ? lines.slice(0, -1) : lines
 }
 
-/** Explains a line not committed yet, of a file and its `lines`, from the edits of the Session whose agent runs rocky. */
+/** Explains a line not committed yet, of a file and its `lines`, from the work of the Session whose agent runs rocky. */
 function uncommitted(home: string, file: string, lines: string[], place: FileLine, io: Io): Result {
   const source = currentSession(home, io.env)
   if (!source) return { output: voice.uncommittedNoSession(place), code: 0 }
   const { turns } = readSession(transcriptFiles(source))
   const edits = turnEditsIn(source.session, turns).map((edit) => ({ ...edit, file: realPath(edit.file) }))
-  const edit = writersOf(file, lines, edits)[place.line - 1]
-  const turn = edit && turns.find((each) => each.run === edit.run && each.turn === edit.turn)
-  if (!edit || !turn) return { output: voice.uncommittedNotWritten(place, source.session), code: 0 }
-  const raw = { file: transcriptOf(source, edit.run), zipped: false }
-  return { output: voice.turnFound({ ...place, commit: null, session: source.session, ...spoken(turn, turns), wrote: edit.call, raw }), code: 0 }
+  const writer = writersOf(file, { edits, scripts: scriptsIn(source.session, turns) })(lines)[place.line - 1]
+  const turn = writer && turns.find((each) => each.run === writer.run && each.turn === writer.turn)
+  if (!writer || !turn) return { output: voice.uncommittedNotWritten(place, source.session), code: 0 }
+  const raw = { file: transcriptOf(source, writer.run), zipped: false }
+  return { output: voice.turnFound({ ...place, commit: null, session: source.session, ...spoken(turn, turns), wrote: writer.call, raw }), code: 0 }
 }
 
 /**

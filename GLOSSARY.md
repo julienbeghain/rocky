@@ -64,8 +64,12 @@ _Avoid_: Summary, journey
 A **Snapshot**'s place in a **Repo**'s history: the commit it was taken on, its branch, and the last commit that branch shares with the default branch.
 _Avoid_: Empty commit, marker commit
 
+**Script**:
+A shell command of several lines for which the agent kept no record of the files it changed. rocky knows what it may have written only from its own text.
+_Avoid_: Bash edit, heredoc
+
 **Link**:
-The tie between a commit and a **Session** behind it: the one that made the commit, or one whose uncommitted edits the commit holds. Each line the commit added also links to the **Turn** whose edit wrote it, when one did. A rewritten commit keeps the **Links** of the old one. A commit that GitHub made when it merged a PR, as a squash merge does, has the **Links** of the PR's original commits.
+The tie between a commit and a **Session** behind it: the one that made the commit, or one whose uncommitted edits the commit holds. Each line the commit added also links to the **Turn** that wrote it, by an edit or a **Script**, when one did. A rewritten commit keeps the **Links** of the old one. A commit that GitHub made when it merged a PR, as a squash merge does, has the **Links** of the PR's original commits.
 _Avoid_: Attribution, association
 
 **Config folder**:

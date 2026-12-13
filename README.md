@@ -40,7 +40,7 @@ In a watched repo, rocky records every session that edits a file or makes a comm
 
 An edit is an Edit or Write call whose result is not an error, in the session or in any of its subagent runs. A failed edit does not count. A file that a Bash call changed is an edit too, as by a script, `sed` or a formatter, even when the command failed. rocky knows it from the record Claude Code (2.1.280 or later) keeps with the call's result, with three limits:
 
-- a subagent run's Bash calls have no such record, so what they change is not an edit;
+- Claude Code keeps no such record for a subagent run's Bash calls, nor for most of those in a session that started outside a git repo: what they change is not an edit, though rocky can still link its lines by the command's text (see **Why**);
 - a command that has git bring content in, such as `git pull`, `git merge`, `git stash pop` or a checkout of another branch, makes no edit, whatever else it does;
 - a file that an Edit or Write call also changed while the command ran, in any recorded session, is not the command's edit: the record holds every change made in that time. A change you make by hand in that time does count as the command's.
 
@@ -134,7 +134,11 @@ Raw transcript of this turn: gzip -dc '…/sessions/3f2a…/transcript.jsonl.gz'
 
 Tool outputs, thinking and what Claude Code adds to a prompt (reminders, notices on background work, what a `!` command printed) are left out. A Turn that a notice on background work started shows the owner's last prompt before it. The last line prints the Turn's lines of the raw transcript.
 
-When rocky links a commit (see **Commits**), it also links each line the commit added to the Turn that wrote it: the last edit of that file (see **Recording**), in a session linked to the commit and before the commit, whose added lines hold the line as it is. An Edit's added lines come from its patch record, and a Write adds its whole content. A Bash call's come from its record, which holds the lines of five files at most: for any other file it changed, the lines of the command itself count, such as the text a script writes. A line that a formatter wrote again links to the Turn that ran the formatter. A subagent run's Edit has no patch record, so its new text counts instead, and a line it changed only in part matches nothing. A line with no word, such as a closing brace, goes with the line before it when the same edit added both. A line that no edit wrote as it is, because someone changed it after the agent or a subagent run's script wrote it, gets the commit's sessions instead, with their Snapshots and Notes and the command that prints each transcript. So do the lines of a merge.
+When rocky links a commit (see **Commits**), it also links each line the commit added to the Turn that wrote it: the last edit of that file (see **Recording**), in a session linked to the commit and before the commit, whose added lines hold the line as it is. An Edit's added lines come from its patch record, and a Write adds its whole content. A Bash call's come from its record, which holds the lines of five files at most: for any other file it changed, the lines of the command itself count, such as the text a script writes. A line that a formatter wrote again links to the Turn that ran the formatter. A subagent run's Edit has no patch record, so its new text counts instead, and a line it changed only in part matches nothing. A line with no word, such as a closing brace, goes with the line before it when the same edit added both.
+
+For a line that no edit holds, rocky looks at the Bash commands that Claude Code kept no record for: those of several lines that name the file, by its name without its folder, and hold the line as it is. The one that holds the most lines in a row gets them, and the first of those that hold as many. This is a guess from the text, so it can be wrong. Measured on 5,844 lines whose real writer was known, it named the right Turn for 96%.
+
+A line that nothing wrote as it is, because someone changed it after the agent, gets the commit's sessions instead, with their Snapshots and Notes and the command that prints each transcript. So do the lines of a merge.
 
 A commit keeps the line links of the day it was linked. To link its lines again, after you update rocky:
 
@@ -142,7 +146,7 @@ A commit keeps the line links of the day it was linked. To link its lines again,
 rocky relink [<repo folder>]   # "Amaze! Linked the lines of 12 commits of human-hum again: 340 lines link to a Turn, 190 did before."
 ```
 
-It looks only at the edits of the sessions already linked to each commit: it links no other session, and adds no Snapshot. A commit that no clone holds any more keeps its links.
+It looks only at the work of the sessions already linked to each commit: it links no other session, and adds no Snapshot. A commit that no clone holds any more keeps its links.
 
 A line not committed yet is explained from the edits of the Claude Code session that runs `rocky why` (`CLAUDE_CODE_SESSION_ID`), read from Claude Code's own transcript; in a plain terminal, rocky says so. A commit is linked at the next turn end, so until then a line it holds has no session behind it.
 
@@ -246,7 +250,7 @@ In a commit's file, `at` is when the commit was made, and a commit that a rebase
 
 Every folder in the store is readable only by you (700), and every file too (600).
 
-`index.sqlite` has five tables, rebuilt from the files at any time: `sessions` (id, agent, cwd, started, ended), `turns` (session, run, turn, at, prompt), `edits` (session, run, turn, call, file, at, until, added), `commits` (session, sha) and `texts`, the full-text table behind `rocky search` (text, kind, session, run, turn, snapshot, at, lines). `run` is empty for the main transcript and `agent-<id>` for a subagent run; an edit's `call` is its tool call id, `at` is when it was made, and `added` is the lines it added, as a JSON list. A Bash call's edit was made between `at`, when the command began, and `until`, when it was over; `until` is null for any other. A turn's `lines` are its first and last line in its transcript, from 1, as a JSON list. Delete the index whenever you like:
+`index.sqlite` has six tables, rebuilt from the files at any time: `sessions` (id, agent, cwd, started, ended), `turns` (session, run, turn, at, prompt), `edits` (session, run, turn, call, file, at, until, added), `scripts` (session, run, turn, call, at, text), `commits` (session, sha) and `texts`, the full-text table behind `rocky search` (text, kind, session, run, turn, snapshot, at, lines). `run` is empty for the main transcript and `agent-<id>` for a subagent run; an edit's `call` is its tool call id, `at` is when it was made, and `added` is the lines it added, as a JSON list. A Bash call's edit was made between `at`, when the command began, and `until`, when it was over; `until` is null for any other. A script is a Bash command of several lines with no record of a change. A turn's `lines` are its first and last line in its transcript, from 1, as a JSON list. Delete the index whenever you like:
 
 ```sh
 rocky reindex [<repo folder>]   # "Amaze! Index rebuilt for human-hum: 12 sessions."

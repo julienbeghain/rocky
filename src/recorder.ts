@@ -5,7 +5,7 @@ import { randomBytes } from "node:crypto"
 import { dirname, join } from "node:path"
 
 import { type Opening, openingOf, readSession, type SessionEvent, type SessionSource, type ToolCall, type TranscriptFile, transcriptFiles } from "./claude-code.ts"
-import { type CommitRun, commitRun, type Edit, type Hunk, hunksOf, ranCommit, second, type TurnEdit, withUncommittedEdits } from "./linker.ts"
+import { type CommitRun, commitRun, type Edit, type Hunk, hunksOf, namesFile, ranCommit, second, withUncommittedEdits, type Work } from "./linker.ts"
 import { envValues } from "./env-values.ts"
 import { type Detector, detector, type HandMark, handDetector } from "./marks.ts"
 import { anchorOf, commitNamed, findRepos, type FoundRepo, memo, realPath, type Repo, worktreesOf } from "./repo.ts"
@@ -248,15 +248,18 @@ function linkSessions(home: string, repo: FoundRepo, commit: SeenCommit, edits: 
 }
 
 /**
- * How to link the lines a commit added to the Turns whose edits wrote them, among
- * the edits of the Sessions linked to it. git reads the commit in `folder`: any worktree of a clone that has it.
+ * How to link the lines a commit added to the Turns that wrote them, among the
+ * work of the Sessions linked to it. git reads the commit in `folder`: any worktree of a clone that has it.
  */
-function hunksIn(commit: Commit, folder = commit.worktree): (edits: TurnEdit[]) => Hunk[] {
-  return (edits) => {
+function hunksIn(commit: Commit, folder = commit.worktree): (work: Work) => Hunk[] {
+  return ({ edits, scripts }) => {
     const real = memo(realPath)
     const own = edits.map((edit) => ({ ...edit, file: real(edit.file) }))
-    const files = commit.files.filter((file) => own.some((edit) => edit.file === join(commit.worktree, file)))
-    return hunksOf(commit, files.flatMap((file) => linesAdded(folder, commit.sha, file)), own)
+    const files = commit.files.filter((file) => {
+      const path = join(commit.worktree, file)
+      return own.some((edit) => edit.file === path) || scripts.some(({ text }) => namesFile(text, path))
+    })
+    return hunksOf(commit, files.flatMap((file) => linesAdded(folder, commit.sha, file)), { edits: own, scripts })
   }
 }
 
@@ -279,7 +282,7 @@ export function rescan(home: string, repo: Repo): { marks: number; sessions: num
 
 /**
  * Links the lines of every linked commit in a Repo's store again, by the current
- * linking rule, among the edits of the Sessions linked to it. A commit that no
+ * linking rule, among the work of the Sessions linked to it. A commit that no
  * clone holds any more (`gone`) keeps its links. `lines` counts those linked to a Turn, and `before` those that were.
  */
 export function relink(home: string, repo: Repo): { lines: number; before: number; commits: number; gone: number } {
