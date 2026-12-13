@@ -55,12 +55,14 @@ export function findSecrets(text: string, writtenKey: string | null, inCredentia
   if (isImage(text)) return []
   // A key is read again for each text under it, so one longer than any name counts as none.
   const key = writtenKey !== null && isLong(writtenKey) ? null : writtenKey
-  if (key !== null && isStructuralKey(key)) return merged(scan(text, KNOWN_SHAPES))
-  if (key === null || !CREDENTIAL_KEY_WORD.test(key)) return merged(scan(text))
+  if (key !== null && isStructuralKeyCached(key)) return merged(scan(text, false))
+  if (key === null || !hasCredKeyWord(key)) return merged(scan(text, true))
   const whole = [{ start: 0, end: text.length, by: "credential-key" }]
   if (text.length >= 6 && isLooseCredential(key, text)) return whole
-  const found = [...scan(text), ...scanUnderKey(text, key)]
-  if (found.length === 0 && isCredentialKey(key, isEnvPassword(key) || inCredentials()) && isRealValue(key, text)) return whole
+  const found = scan(text, true)
+  const under = scanUnderKey(text, key)
+  if (under.length > 0) for (const item of under) found.push(item)
+  if (found.length === 0 && isCredentialKeyCached(key, isEnvPassword(key) || inCredentials()) && isRealValue(key, text)) return whole
   return merged(found)
 }
 
@@ -74,46 +76,80 @@ export function isCredentialObject(keys: string[]): boolean {
   )
 }
 
-type Pass = [name: string, pass: (text: string) => Span[]]
-
-const KNOWN_SHAPES: Pass[] = [
-  ["provider-token", providerTokens],
-  ["vendor-token", vendorTokens],
-  ["private-key", privateKeyBodies],
-  ["cut-token", cutTokens],
-  ["keychain-password", keychainPasswords],
-  ["header-credentials", headerCredentials],
-  ["credentialed-uri", credentialedUris],
-  ["connection-string", connectionStrings],
-  ["shell-stdin", shellStdinSecrets],
-  ["credential-value", credentialValues],
-  ["credential-value", looseCredentials],
-]
-const PASSES: Pass[] = [["entropy", highEntropy], ...KNOWN_SHAPES]
-
 /** The length of `pgpwd=x`, the shortest text in which a pass finds anything. */
 const SHORTEST = 7
 
-function scan(text: string, passes = PASSES): Found[] {
-  if (text.length < SHORTEST) return []
-  return passes.flatMap(([by, pass]) => pass(text).map(({ start, end }) => ({ start, end, by })))
+function pushSpans(out: Found[], by: string, spans: Span[]): void {
+  for (let i = 0; i < spans.length; i++) {
+    const s = spans[i]!
+    out.push({ start: s.start, end: s.end, by })
+  }
+}
+
+type ScanPass = { by: string; minLen: number; hint?: (text: string) => boolean; run: (text: string) => Span[] }
+
+const SCAN_PASSES: ScanPass[] = [
+  { by: "provider-token", minLen: 20, run: providerTokens },
+  { by: "vendor-token", minLen: 15, run: vendorTokens },
+  { by: "private-key", minLen: 29, run: privateKeyBodies },
+  { by: "cut-token", minLen: 10, run: cutTokens },
+  { by: "keychain-password", minLen: 29, hint: (t) => t.includes("security"), run: keychainPasswords },
+  { by: "header-credentials", minLen: 14, hint: (t) => t.includes("Basic") || t.includes("Bearer"), run: headerCredentials },
+  { by: "credentialed-uri", minLen: 12, hint: (t) => t.includes("://") && t.includes("@"), run: credentialedUris },
+  { by: "shell-stdin", minLen: 25, hint: (t) => t.includes("|") && /printf/i.test(t), run: shellStdinSecrets },
+]
+
+function scan(text: string, includeEntropy: boolean): Found[] {
+  const len = text.length
+  if (len < SHORTEST) return []
+  const out: Found[] = []
+  if (includeEntropy && len >= 20) pushSpans(out, "entropy", highEntropy(text))
+  for (let i = 0; i < SCAN_PASSES.length; i++) {
+    const pass = SCAN_PASSES[i]!
+    if (len >= pass.minLen && (!pass.hint || pass.hint(text))) pushSpans(out, pass.by, pass.run(text))
+  }
+  scanAssignmentsAndConnections(text, out)
+  return out
+}
+
+function scanAssignmentsAndConnections(text: string, out: Found[]): void {
+  const hasEq = text.includes("=")
+  const hasAt = text.includes("@")
+  if (hasEq || hasAt) pushSpans(out, "connection-string", connectionStrings(text, hasEq, hasAt))
+  scanCredentialPasses(text, hasEq, out)
+}
+
+function scanCredentialPasses(text: string, hasEq: boolean, out: Found[]): void {
+  const hasSep = hasEq || text.includes(":")
+  if (!hasSep && text.length < 30) return
+  const hasCred = CREDENTIAL_KEY_WORD.test(text)
+  if (hasCred || (hasEq && text.includes("sig="))) pushSpans(out, "credential-value", credentialValues(text, hasEq, hasCred))
+  if (hasSep && hasCred) pushSpans(out, "credential-value", looseCredentials(text))
 }
 
 /** Scans a text as the `"key":"text"` it came from, so that a key such as Authorization counts. */
 function scanUnderKey(text: string, key: string): Found[] {
   if (text.length < SHORTEST) return []
   const prefix = `"${key}":"`
-  return scan(`${prefix}${text}"`)
-    .map(({ start, end, by }) => ({
-      start: Math.max(start - prefix.length, 0),
-      end: Math.min(end - prefix.length, text.length),
-      by,
-    }))
-    .filter(({ start, end }) => start < end)
+  const raw = scan(`${prefix}${text}"`, true)
+  if (raw.length === 0) return raw
+  const out: Found[] = []
+  for (let i = 0; i < raw.length; i++) {
+    const item = raw[i]!
+    const start = Math.max(item.start - prefix.length, 0)
+    const end = Math.min(item.end - prefix.length, text.length)
+    if (start < end) out.push({ start, end, by: item.by })
+  }
+  return out
 }
 
 /** Joins spans that touch or overlap; each keeps the pass of its first, largest span. */
 export function merged(found: Found[]): Found[] {
+  if (found.length === 0) return []
+  if (found.length === 1) {
+    const only = found[0]!
+    return only.start < only.end ? [{ start: only.start, end: only.end, by: only.by }] : []
+  }
   const spans: Found[] = []
   for (const next of found.filter(({ start, end }) => start < end).sort((a, b) => a.start - b.start || b.end - a.end)) {
     const last = spans.at(-1)
@@ -131,13 +167,22 @@ export function merged(found: Found[]): Found[] {
 export function spansOf(
   text: string,
   pattern: RegExp,
-  pick: (span: Span, match: RegExpExecArray) => Span | null = (span) => span
+  pick?: (span: Span, match: RegExpExecArray) => Span | null
 ): Span[] {
   const spans: Span[] = []
-  for (const match of text.matchAll(pattern)) {
-    const [start, end] = match.indices?.groups?.value ?? [match.index, match.index + match[0].length]
-    const span = pick({ start, end }, match)
-    if (span) spans.push(span)
+  pattern.lastIndex = 0
+  let match: RegExpExecArray | null
+  while ((match = pattern.exec(text)) !== null) {
+    if (match[0].length === 0) pattern.lastIndex++
+    const valueIdx = match.indices?.groups?.value
+    const start = valueIdx ? valueIdx[0] : match.index
+    const end = valueIdx ? valueIdx[1] : match.index + match[0].length
+    if (!pick) {
+      spans.push({ start, end })
+    } else {
+      const span = pick({ start, end }, match)
+      if (span) spans.push(span)
+    }
   }
   return spans
 }
@@ -146,6 +191,33 @@ export function spansOf(
 
 /** Stems of the words that make a key worth scanning together with its value. */
 const CREDENTIAL_KEY_WORD = /access|api|auth|cred|key|secret|token|pass|psw|pw/i
+
+const structuralKeyCache = new Map<string, boolean>()
+const credKeyWordCache = new Map<string, boolean>()
+const credKeyCache = new Map<string, boolean>()
+const namesPasswordCache = new Map<string, boolean>()
+const plainIdKeyCache = new Map<string, boolean>()
+
+function cachedBool(cache: Map<string, boolean>, key: string, compute: () => boolean): boolean {
+  const hit = cache.get(key)
+  if (hit !== undefined) return hit
+  if (cache.size >= 4096) cache.clear()
+  const value = compute()
+  cache.set(key, value)
+  return value
+}
+
+function hasCredKeyWord(key: string): boolean {
+  return cachedBool(credKeyWordCache, key, () => CREDENTIAL_KEY_WORD.test(key))
+}
+
+function isStructuralKeyCached(key: string): boolean {
+  return cachedBool(structuralKeyCache, key, () => isStructuralKey(key))
+}
+
+function isCredentialKeyCached(key: string, passwordContext: boolean): boolean {
+  return cachedBool(credKeyCache, `${passwordContext ? "1" : "0"}${key}`, () => isCredentialKey(key, passwordContext))
+}
 
 /**
  * Keys whose text may read as random and be no secret: signatures and ids. An AWS
@@ -158,13 +230,36 @@ function isStructuralKey(key: string): boolean {
 
 const IMAGE_HEAD = /^(?:data:[a-z]{1,40}\/[a-z]{1,40};base64,)?(?:iVBORw0KGgo|\/9j\/|R0lGOD|UklGR|JVBERi0)[A-Za-z0-9+/]{100}/
 
+/** ASCII lookup table: bit 1 = token char [A-Za-z0-9+_=-], bit 2 = base64 char [A-Za-z0-9+/]. */
+const CHAR_FLAGS = new Uint8Array(128)
+for (let c = 48; c <= 57; c++) CHAR_FLAGS[c] = 3 // 0-9
+for (let c = 65; c <= 90; c++) CHAR_FLAGS[c] = 3 // A-Z
+for (let c = 97; c <= 122; c++) CHAR_FLAGS[c] = 3 // a-z
+CHAR_FLAGS[43] = 3 // +
+CHAR_FLAGS[47] = 2 // /
+CHAR_FLAGS[95] = 1 // _
+CHAR_FLAGS[61] = 1 // =
+CHAR_FLAGS[45] = 1 // -
+
 /** True for a whole text that is a base64 PNG, JPEG, GIF, WebP or PDF, as a tool result holds it. */
 export function isImage(text: string): boolean {
+  if (text.length < 104) return false
+  const first = text.charCodeAt(0)
+  if (first !== 100 && first !== 105 && first !== 47 && first !== 82 && first !== 85 && first !== 74) return false
   const head = IMAGE_HEAD.exec(text)?.[0]
   if (head === undefined) return false
-  const rest = text.slice(head.length)
-  const end = rest.search(/[^A-Za-z0-9+/]/)
-  return end === -1 || /^={1,2}$/.test(rest.slice(end))
+  const len = text.length
+  let i = head.length
+  while (i < len) {
+    const c = text.charCodeAt(i)
+    if (c >= 128 || (CHAR_FLAGS[c]! & 2) === 0) break
+    i++
+  }
+  if (i === len) return true
+  const rem = len - i
+  if (rem > 2) return false
+  for (let j = i; j < len; j++) if (text.charCodeAt(j) !== 61 /* = */) return false
+  return true
 }
 
 const DB_PASSWORD_KEY =
@@ -220,8 +315,10 @@ const BEARER_ID = /(?:^|_)(?:session|sess|sid|request|req|nonce|csrf|xsrf|cookie
 
 /** True for an id or account key that names no credential, such as CLIENT_ID. */
 function isPlainIdKey(key: string): boolean {
-  const form = camelForm(key)
-  return namesId(form) && !CREDENTIAL_WORD.test(form) && !BEARER_ID.test(form)
+  return cachedBool(plainIdKeyCache, key, () => {
+    const form = camelForm(key)
+    return namesId(form) && !CREDENTIAL_WORD.test(form) && !BEARER_ID.test(form)
+  })
 }
 
 // Placeholders: values that stand where a secret would be.
@@ -305,12 +402,12 @@ function isRealValue(key: string, value: string, singleQuoted = false): boolean 
 const isFillIn = (value: string) => FILL_IN.test(value) || ELLIPSIS.test(value)
 
 function namesPassword(key: string): boolean {
-  return keyForms(key).some((form) => PASSWORD_WORD.test(form) || /(?:password|passwd|pwd)$/.test(form))
+  return cachedBool(namesPasswordCache, key, () => keyForms(key).some((form) => PASSWORD_WORD.test(form) || /(?:password|passwd|pwd)$/.test(form)))
 }
 
 /** True when an env file's variable is named as a secret, whatever its prefix. */
 export const namesCredential = (name: string): boolean =>
-  isCredentialKey(name, true) || /(?:^|_)(?:secret|token|key|dsn)$/.test(camelForm(name))
+  isCredentialKeyCached(name, true) || /(?:^|_)(?:secret|token|key|dsn)$/.test(camelForm(name))
 
 /** True for an env file's value that only stands where a secret would be. */
 export const isFillInValue = (name: string, value: string): boolean => !isRealValue(name, value)
@@ -319,27 +416,52 @@ export const isFillInValue = (name: string, value: string): boolean => !isRealVa
 
 const TOKEN = /[A-Za-z0-9+_=-]{10,}/g
 
-/**
- * The runs of at least `min` characters between matches of `other`. A pattern for
- * the run itself, such as TOKEN, overflows the stack on a run of several MB.
- */
-function runs(text: string, other: RegExp, min: number): Span[] {
-  const spans: Span[] = []
-  let start = 0
-  for (const { index } of text.matchAll(other)) {
-    if (index - start >= min) spans.push({ start, end: index })
-    start = index + 1
-  }
-  return text.length - start >= min ? [...spans, { start, end: text.length }] : spans
-}
-
 /** Above this many bits of Shannon entropy per character, a token reads as random. */
 const ENTROPY_THRESHOLD = 4.5
+/** `Math.log2(22) <= 4.5 < Math.log2(23)`: no shorter token can score above the threshold. */
+const MIN_RANDOM_LEN = 23
 
-function entropy(text: string): number {
+const ASCII_COUNTS = new Int32Array(128)
+const SEEN_CODES = new Uint8Array(128)
+
+function entropySlice(text: string, start: number, end: number): number {
+  const len = end - start
+  if (len <= 1) return 0
+  let seen = 0
+  for (let i = start; i < end; i++) {
+    const c = text.charCodeAt(i)
+    if (c >= 128) {
+      for (let k = 0; k < seen; k++) ASCII_COUNTS[SEEN_CODES[k]!] = 0
+      return entropyUnicode(text.slice(start, end))
+    }
+    const prev = ASCII_COUNTS[c]!
+    if (prev === 0) SEEN_CODES[seen++] = c
+    ASCII_COUNTS[c] = prev + 1
+  }
+  let sum = 0
+  const invLen = 1 / len
+  for (let k = 0; k < seen; k++) {
+    const code = SEEN_CODES[k]!
+    const p = ASCII_COUNTS[code]! * invLen
+    ASCII_COUNTS[code] = 0
+    sum -= p * Math.log2(p)
+  }
+  return sum
+}
+
+function entropyUnicode(text: string): number {
   const counts = new Map<string, number>()
   for (const char of text) counts.set(char, (counts.get(char) ?? 0) + 1)
-  return [...counts.values()].reduce((sum, count) => sum - (count / text.length) * Math.log2(count / text.length), 0)
+  let sum = 0
+  for (const count of counts.values()) {
+    const p = count / text.length
+    sum -= p * Math.log2(p)
+  }
+  return sum
+}
+
+function entropy(text: string): number {
+  return entropySlice(text, 0, text.length)
 }
 
 const isRandom = (text: string) => entropy(text) > ENTROPY_THRESHOLD
@@ -357,21 +479,39 @@ const CONTENT_DIGEST =
 
 /** Tokens, and base64 runs that contain a slash, that read as random. */
 function highEntropy(whole: string): Span[] {
-  const text = whole.replace(CONTENT_DIGEST, (digest) => " ".repeat(digest.length))
-  const tokens = runs(text, /[^A-Za-z0-9+_=-]/g, 10)
-    .map(({ start, end }) => ({ start: afterEscape(text, start), end }))
-    .filter(({ start, end }) => isRandomToken(text.slice(start, end)))
-  return [...tokens, ...slashedBase64(text)]
+  const text =
+    whole.includes("sha") || whole.includes("h1:") ? whole.replace(CONTENT_DIGEST, (digest) => " ".repeat(digest.length)) : whole
+  const out: Span[] = []
+  collectRandomTokens(text, out)
+  if (text.includes("/")) appendSpans(out, slashedBase64(text))
+  return out
+}
+
+function collectRandomTokens(text: string, out: Span[]): void {
+  const len = text.length
+  let start = 0
+  for (let i = 0; i <= len; i++) {
+    if (isTokenCharAt(text, i, len)) continue
+    if (i - start >= MIN_RANDOM_LEN) checkRandomToken(text, start, i, out)
+    start = i + 1
+  }
+}
+
+function isTokenCharAt(text: string, i: number, len: number): boolean {
+  if (i >= len) return false
+  const c = text.charCodeAt(i)
+  return c < 128 && (CHAR_FLAGS[c]! & 1) !== 0
+}
+
+function checkRandomToken(text: string, start: number, end: number, out: Span[]): void {
+  const s = afterEscape(text, start)
+  if (end - s < MIN_RANDOM_LEN || entropySlice(text, s, end) <= ENTROPY_THRESHOLD) return
+  const token = text.slice(s, end)
+  if (!CLAUDE_ID.test(token) && !isPlainIdAssignment(token)) out.push({ start: s, end })
 }
 
 /** The ids of Claude's tool calls, messages and requests score just above the threshold. */
 const CLAUDE_ID = /^(?:toolu|msg|req)_01[A-Za-z0-9]{22}$/
-
-function isRandomToken(token: string): boolean {
-  // Cheap first: a token cannot hold more bits per character than its length allows.
-  if (Math.log2(token.length) <= ENTROPY_THRESHOLD || !isRandom(token)) return false
-  return !CLAUDE_ID.test(token) && !isPlainIdAssignment(token)
-}
 
 /** True for `client_id=…` whose value alone does not read as random. */
 function isPlainIdAssignment(token: string): boolean {
@@ -380,9 +520,14 @@ function isPlainIdAssignment(token: string): boolean {
   return isPlainIdKey(token.slice(0, equal)) && !(token.slice(equal + 1).match(TOKEN) ?? []).some(isRandom)
 }
 
+const ESCAPE_FOLLOW = new Uint8Array(128)
+for (const code of [110, 116, 114, 98, 102, 117, 47]) ESCAPE_FOLLOW[code] = 1
+
 /** `start`, moved past the letter of a JSON escape left in the text, such as the n of `\nname`. */
 function afterEscape(text: string, start: number): number {
-  return text[start - 1] === "\\" && /[ntrbfu/]/.test(text[start]!) ? start + 1 : start
+  if (start === 0 || text.charCodeAt(start - 1) !== 92) return start
+  const c = text.charCodeAt(start)
+  return c < 128 && ESCAPE_FOLLOW[c] === 1 ? start + 1 : start
 }
 
 /** A path part that random base64 almost never holds: a word, a long hex name, or a version with a build suffix. */
@@ -391,14 +536,49 @@ const PATH_PART = /^(?:[A-Z]?[a-z]{3,}|[0-9a-f]{16,}|[0-9]+\+[a-z]{3,})$/
 /** No path is longer than 4096 characters, and base64 that is has such a part by chance. */
 const isPath = (run: string) => run.length <= 4096 && run.split("/").some((part) => PATH_PART.test(part))
 
+function isBase64CharAt(text: string, i: number, len: number): boolean {
+  if (i >= len) return false
+  const c = text.charCodeAt(i)
+  return c < 128 && (CHAR_FLAGS[c]! & 2) !== 0
+}
+
+function padBase64End(text: string, end: number): number {
+  const len = text.length
+  if (end < len && text.charCodeAt(end) === 61) end++
+  if (end < len && text.charCodeAt(end) === 61) end++
+  return end
+}
+
+function checkSlashedRun(text: string, start: number, i: number, slashes: number, out: Span[]): void {
+  const end = padBase64End(text, i)
+  const s = afterEscape(text, start)
+  const droppedSlash = s !== start && text.charCodeAt(start) === 47
+  if (droppedSlash && slashes <= 1) return
+  if (end - s >= 20 && entropySlice(text, s, end) > ENTROPY_THRESHOLD && !isPath(text.slice(s, end))) {
+    out.push({ start: s, end })
+  }
+}
+
 /** Base64 runs scored whole across their slashes: the parts between slashes are often too short to score. */
 function slashedBase64(text: string): Span[] {
-  return runs(text, /[^A-Za-z0-9+/]/g, 18)
-    .map(({ start, end }) => ({ start: afterEscape(text, start), end: end + /^={0,2}/.exec(text.slice(end, end + 2))![0].length }))
-    .filter(({ start, end }) => {
-      const run = text.slice(start, end)
-      return run.length >= 20 && run.includes("/") && !isPath(run) && isRandom(run)
-    })
+  const len = text.length
+  const out: Span[] = []
+  let start = 0
+  let slashes = 0
+  for (let i = 0; i <= len; i++) {
+    if (isBase64CharAt(text, i, len)) {
+      if (text.charCodeAt(i) === 47) slashes++
+      continue
+    }
+    if (slashes > 0 && i - start >= 18) checkSlashedRun(text, start, i, slashes, out)
+    start = i + 1
+    slashes = 0
+  }
+  return out
+}
+
+function appendSpans(out: Span[], items: Span[]): void {
+  for (let i = 0; i < items.length; i++) out.push(items[i]!)
 }
 
 // Tokens with a known shape
@@ -406,51 +586,70 @@ function slashedBase64(text: string): Span[] {
 /** Before a token: the start, a character that is not a letter or digit, or a JSON escape left in the text. */
 const BOUNDARY = String.raw`(?<=^|[^A-Za-z0-9]|\\[bfnrt]|\\u[0-9A-Fa-f]{4})`
 
-const PROVIDER_TOKENS: { pattern: RegExp; keep?: (token: string) => boolean }[] = [
-  { pattern: /sb_secret_[A-Za-z0-9_-]{20,}/g },
-  { pattern: /sbp_[a-z0-9_-]{20,}/g },
+const PROVIDER_TOKENS: { hint: (text: string) => boolean; pattern: RegExp; keep?: (token: string) => boolean }[] = [
+  { hint: (t) => t.includes("sb_secret_"), pattern: /sb_secret_[A-Za-z0-9_-]{20,}/g },
+  { hint: (t) => t.includes("sbp_"), pattern: /sbp_[a-z0-9_-]{20,}/g },
   // A digit or capital in the body keeps kebab-case names out.
-  { pattern: new RegExp(`${BOUNDARY}sk-[A-Za-z0-9_-]{20,}`, "g"), keep: (token) => /[0-9A-Z]/.test(token) },
+  { hint: (t) => t.includes("sk-"), pattern: new RegExp(`${BOUNDARY}sk-[A-Za-z0-9_-]{20,}`, "g"), keep: (token) => /[0-9A-Z]/.test(token) },
   {
+    hint: (t) => t.includes("AKIA") || t.includes("ASIA") || t.includes("A3T") || t.includes("ABIA") || t.includes("ACCA"),
     pattern: new RegExp(`${BOUNDARY}(?:A3T[A-Z0-9]|AKIA|ASIA|ABIA|ACCA)[A-Z2-7]{16}(?![A-Za-z0-9])`, "g"),
     keep: (id) => !id.endsWith("EXAMPLE") && entropy(id) > 3,
   },
   // Tableau personal access tokens.
-  { pattern: new RegExp(`${BOUNDARY}[A-Za-z0-9+/]{22}==:[A-Za-z0-9]{32}(?![A-Za-z0-9])`, "g"), keep: (token) => entropy(token) >= 3.5 },
+  { hint: (t) => t.includes("==:"), pattern: new RegExp(`${BOUNDARY}[A-Za-z0-9+/]{22}==:[A-Za-z0-9]{32}(?![A-Za-z0-9])`, "g"), keep: (token) => entropy(token) >= 3.5 },
   // Salesforce access tokens; a body stops where the next token's org id starts.
   {
+    hint: (t) => t.includes("!") && t.includes("00"),
     pattern: new RegExp(`${BOUNDARY}00[A-Za-z0-9]{13}!(?:(?!00[A-Za-z0-9]{13}!)[A-Za-z0-9._-]){80,}`, "g"),
     keep: (token) => entropy(token) >= 3.3,
   },
 ]
 
 function providerTokens(text: string): Span[] {
-  return PROVIDER_TOKENS.flatMap(({ pattern, keep }) => spansOf(text, pattern, (span, [token]) => ((keep?.(token) ?? true) ? span : null)))
+  const out: Span[] = []
+  for (let i = 0; i < PROVIDER_TOKENS.length; i++) {
+    const { hint, pattern, keep } = PROVIDER_TOKENS[i]!
+    if (!hint(text)) continue
+    const matches = keep ? spansOf(text, pattern, (span, [token]) => (keep(token) ? span : null)) : spansOf(text, pattern)
+    for (let j = 0; j < matches.length; j++) out.push(matches[j]!)
+  }
+  return out
 }
 
 /** rocky's own: vendor formats whose low entropy or separators hide them from Entire's passes. */
-const VENDOR_TOKENS = [
-  /-----BEGIN [A-Z ]{0,40}PRIVATE KEY(?: BLOCK)?-----[\s\S]{0,16384}?-----END [A-Z ]{0,40}PRIVATE KEY(?: BLOCK)?-----/g,
-  /gh[pousr]_[A-Za-z0-9]{36,}|github_pat_\w{60,}/g,
-  /glpat-[\w-]{20,}/g,
-  /xox[abeoprs]-[\w-]{10,}/g,
-  /(?:[sr]k_(?:live|test)|whsec)_[A-Za-z0-9]{16,}/g,
-  /AIza[\w-]{35}/g,
-  /npm_[A-Za-z0-9]{36}/g,
-  /https:\/\/hooks\.slack\.com\/services\/[\w/-]{20,}/g,
-  /dop_v1_[a-f0-9]{64}/g,
-  /shp(?:at|ss|ca|pa)_[a-fA-F0-9]{32}/g,
-  /(?<![A-Za-z0-9])hf_[A-Za-z0-9]{30,}/g,
-  /(?<![A-Za-z0-9])SG\.[\w-]{16,64}\.[\w-]{16,}/g,
-  /GOCSPX-[\w-]{20,}/g,
+const VENDOR_TOKENS: { hint: (text: string) => boolean; pattern: RegExp }[] = [
+  {
+    hint: (t) => t.includes("-----BEGIN ") && t.includes("-----END "),
+    pattern: /-----BEGIN [A-Z ]{0,40}PRIVATE KEY(?: BLOCK)?-----[\s\S]{0,16384}?-----END [A-Z ]{0,40}PRIVATE KEY(?: BLOCK)?-----/g,
+  },
+  { hint: (t) => t.includes("gh") || t.includes("github_pat_"), pattern: /gh[pousr]_[A-Za-z0-9]{36,}|github_pat_\w{60,}/g },
+  { hint: (t) => t.includes("glpat-"), pattern: /glpat-[\w-]{20,}/g },
+  { hint: (t) => t.includes("xox"), pattern: /xox[abeoprs]-[\w-]{10,}/g },
+  { hint: (t) => t.includes("k_") || t.includes("whsec_"), pattern: /(?:[sr]k_(?:live|test)|whsec)_[A-Za-z0-9]{16,}/g },
+  { hint: (t) => t.includes("AIza"), pattern: /AIza[\w-]{35}/g },
+  { hint: (t) => t.includes("npm_"), pattern: /npm_[A-Za-z0-9]{36}/g },
+  { hint: (t) => t.includes("hooks.slack.com/services/"), pattern: /https:\/\/hooks\.slack\.com\/services\/[\w/-]{20,}/g },
+  { hint: (t) => t.includes("dop_v1_"), pattern: /dop_v1_[a-f0-9]{64}/g },
+  { hint: (t) => t.includes("shp"), pattern: /shp(?:at|ss|ca|pa)_[a-fA-F0-9]{32}/g },
+  { hint: (t) => t.includes("hf_"), pattern: /(?<![A-Za-z0-9])hf_[A-Za-z0-9]{30,}/g },
+  { hint: (t) => t.includes("SG."), pattern: /(?<![A-Za-z0-9])SG\.[\w-]{16,64}\.[\w-]{16,}/g },
+  { hint: (t) => t.includes("GOCSPX-"), pattern: /GOCSPX-[\w-]{20,}/g },
   // A Telegram bot's token.
-  /(?<!\d)\d{8,10}:AA[\w-]{33}/g,
+  { hint: (t) => t.includes(":AA"), pattern: /(?<!\d)\d{8,10}:AA[\w-]{33}/g },
   // JSON Web Tokens. One starts only where a run of its characters does, or eyJeyJeyJ… goes quadratic.
-  /(?:(?<=\\[bfnrt])|(?<![\w-]))eyJ[\w-]{8,}\.eyJ[\w-]{8,}\.[\w-]*/g,
+  { hint: (t) => t.includes("eyJ"), pattern: /(?:(?<=\\[bfnrt])|(?<![\w-]))eyJ[\w-]{8,}\.eyJ[\w-]{8,}\.[\w-]*/g },
 ]
 
 function vendorTokens(text: string): Span[] {
-  return VENDOR_TOKENS.flatMap((pattern) => spansOf(text, pattern))
+  const out: Span[] = []
+  for (let i = 0; i < VENDOR_TOKENS.length; i++) {
+    const { hint, pattern } = VENDOR_TOKENS[i]!
+    if (!hint(text)) continue
+    const matches = spansOf(text, pattern)
+    for (let j = 0; j < matches.length; j++) out.push(matches[j]!)
+  }
+  return out
 }
 
 /** How the base64 of an unencrypted private key starts, whatever its length: RSA, EC, Ed25519 and X25519 keys, and OpenSSH's own format. */
@@ -479,6 +678,17 @@ const PRIVATE_KEY_BODY = new RegExp(
 )
 
 function privateKeyBodies(text: string): Span[] {
+  if (
+    !text.includes("-----BEGIN ") &&
+    !text.includes("MII") &&
+    !text.includes("MIG") &&
+    !text.includes("MIH") &&
+    !text.includes("MHc") &&
+    !text.includes("MC4") &&
+    !text.includes("b3BlbnNzaC1rZXktdjEA")
+  ) {
+    return []
+  }
   return spansOf(text, PRIVATE_KEY_BODY)
 }
 
@@ -505,7 +715,9 @@ const CUT_TAIL = 600
 /** A token cut short at the end of a text, as a title or a preview ends. */
 function cutTokens(text: string): Span[] {
   const from = Math.max(text.length - CUT_TAIL, 0)
-  return spansOf(text.slice(from), CUT_SHORT, ({ start, end }) => ({ start: from + start, end: from + end }))
+  const tail = from === 0 ? text : text.slice(from)
+  if (!tail.includes("_") && !tail.includes("-") && !tail.includes("AKIA") && !tail.includes("AIza") && !tail.includes("eyJ")) return []
+  return spansOf(tail, CUT_SHORT, ({ start, end }) => ({ start: from + start, end: from + end }))
 }
 
 // Commands and headers that carry a password
@@ -523,11 +735,21 @@ const BEARER = /\bBearer\s{1,8}(?<value>[\w.~+/-]{20,4096}=*)/dg
 
 /** The credentials after `Basic` or `Bearer`, with or without their header's name: base64 that reads as `user:password`, or a token with a digit. */
 function headerCredentials(text: string): Span[] {
-  const basic = spansOf(text, BASIC, (span) => {
-    const decoded = Buffer.from(text.slice(span.start, span.end), "base64").toString("latin1")
-    return /^[\x20-\x7e]*:[\x20-\x7e]+$/.test(decoded) ? span : null
-  })
-  return [...basic, ...spansOf(text, BEARER, (span) => (/\d/.test(text.slice(span.start, span.end)) ? span : null))]
+  const out: Span[] = []
+  if (text.includes("Basic")) {
+    for (const span of spansOf(text, BASIC, (s) => {
+      const decoded = Buffer.from(text.slice(s.start, s.end), "base64").toString("latin1")
+      return /^[\x20-\x7e]*:[\x20-\x7e]+$/.test(decoded) ? s : null
+    })) {
+      out.push(span)
+    }
+  }
+  if (text.length >= 27 && text.includes("Bearer")) {
+    for (const span of spansOf(text, BEARER, (s) => (/\d/.test(text.slice(s.start, s.end)) ? s : null))) {
+      out.push(span)
+    }
+  }
+  return out
 }
 
 // URIs and connection strings
@@ -540,7 +762,6 @@ const DATABASE_URI =
 
 /** URIs that hold a password, whole. */
 function credentialedUris(text: string): Span[] {
-  if (!text.includes("://") || !text.includes("@")) return []
   return [
     ...spansOf(text, CREDENTIALED_URI, (span, match) =>
       !isPlaceholder(match.groups!.password!) || hasQueryPassword(match[0]) ? span : null
@@ -563,15 +784,16 @@ const SEMICOLON_VALUE = String.raw`(?:\{[^}]{0,512}\}|"[^"]{0,512}"|'[^']{0,512}
 const SEMILOOSE_PAIR = String.raw`[a-z][a-z0-9 _-]{0,63}=[ \t]{0,8}${SEMICOLON_VALUE}`
 const KEYWORD_PAIR = String.raw`[a-z_]\w{0,63}=(?:"[^"]{0,512}"|'[^']{0,512}'|[^\s"']{1,512})`
 
-const CONNECTION_STRINGS: { pattern: RegExp; hasSecret: (candidate: string) => boolean }[] = [
-  { pattern: /\bjdbc:[^\s"'<>`]+/gi, hasSecret: (candidate) => assignsPassword(candidate) },
-  { pattern: /\b(?:postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|redis):\/\/[^\s"'<>`]+/gi, hasSecret: hasQueryPassword },
+const CONNECTION_STRINGS: { hint?: (text: string) => boolean; pattern: RegExp; hasSecret: (candidate: string) => boolean }[] = [
+  { hint: (t) => /jdbc:/i.test(t), pattern: /\bjdbc:[^\s"'<>`]+/gi, hasSecret: (candidate) => assignsPassword(candidate) },
+  { hint: (t) => t.includes("://"), pattern: /\b(?:postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|redis):\/\/[^\s"'<>`]+/gi, hasSecret: hasQueryPassword },
   {
     pattern: new RegExp(String.raw`\b${KEYWORD_PAIR}(?:\s{1,8}${KEYWORD_PAIR}){2,}`, "gi"),
     hasSecret: (candidate) =>
       /(?:^|\s)(?:host|hostaddr|dbname)=/i.test(candidate) && /(?:^|\s)user=/i.test(candidate) && assignsPassword(candidate, isWorkingFolder),
   },
   {
+    hint: (t) => t.includes(";"),
     pattern: new RegExp(String.raw`\b${SEMILOOSE_PAIR}(?:;[ \t]{0,8}${SEMILOOSE_PAIR}){2,}`, "gi"),
     hasSecret: (candidate) =>
       /(?:^|;)\s*(?:server|data source|datasource|addr|address|network address)\s*=/i.test(candidate) &&
@@ -586,18 +808,29 @@ const CONNECTION_STRINGS: { pattern: RegExp; hasSecret: (candidate: string) => b
 const ORACLE_JDBC = /\bjdbc:oracle:[a-z0-9]{1,32}:[^\s/@"'<>`]{1,256}\/(?<password>"[^"]{0,512}"|[^\s@"'<>`]{1,512})@[^\s"'<>`]*/gi
 const SQLPLUS_LOGIN = /\bsqlplus(?:\s{1,8}-[a-z]{1,32}){0,8}\s{1,8}["']?(?<value>[^\s/@"']{1,256}\/(?<password>[^\s@"']{1,512})@[^\s"']+)/dgi
 
-function connectionStrings(text: string): Span[] {
+function oracleLogins(text: string): Span[] {
+  const out: Span[] = []
   const login = (span: Span, match: RegExpExecArray) => (isPlaceholder(match.groups!.password!) ? null : trimmedEnd(text, span))
-  const logins = text.includes("@") ? [ORACLE_JDBC, SQLPLUS_LOGIN].flatMap((pattern) => spansOf(text, pattern, login)) : []
-  if (!/(?:password|pwd)[ \t]{0,64}=/i.test(text)) return logins
-  const connections = CONNECTION_STRINGS.flatMap(({ pattern, hasSecret }) =>
-    spansOf(text, pattern, (span) => {
-      const { end } = trimmedEnd(text, span)
-      const start = connectionStart(text, { start: span.start, end }, hasSecret)
-      return start === null ? null : { start, end }
-    })
-  )
-  return [...logins, ...connections]
+  if (/jdbc:oracle:/i.test(text)) appendSpans(out, spansOf(text, ORACLE_JDBC, login))
+  if (/sqlplus/i.test(text)) appendSpans(out, spansOf(text, SQLPLUS_LOGIN, login))
+  return out
+}
+
+function connectionStrings(text: string, hasEq: boolean, hasAt: boolean): Span[] {
+  const out = hasAt ? oracleLogins(text) : []
+  if (!hasEq || !/(?:password|pwd)[ \t]{0,64}=/i.test(text)) return out
+  for (const { hint, pattern, hasSecret } of CONNECTION_STRINGS) {
+    if (hint && !hint(text)) continue
+    appendSpans(
+      out,
+      spansOf(text, pattern, (span) => {
+        const { end } = trimmedEnd(text, span)
+        const start = connectionStart(text, { start: span.start, end }, hasSecret)
+        return start === null ? null : { start, end }
+      })
+    )
+  }
+  return out
 }
 
 /** A span without the punctuation of the sentence it ends. */
@@ -642,30 +875,46 @@ const ASSIGNED = /"[^"\r\n]{0,4096}"|'[^'\r\n]{0,4096}'|\(value hidden\)|[^\s,;&
 const SAS_SIGNATURE = /(?<=^|[?&=\s"'])sig=(?<value>[A-Za-z0-9%+/=]{20,})/dg
 
 /** `DB_PASSWORD=…`, `GITHUB_CLIENT_SECRET=…`, Azure signatures and Authorization headers. */
-function credentialValues(text: string): Span[] {
-  const headers = authorizationHeaders(text)
-  if (!text.includes("=")) return headers
-  const passwords = spansOf(text, DB_PASSWORD, (span, match) => realValue(text, match.groups!.key!, span))
-  return [...headers, ...passwords, ...assignedCredentials(text), ...spansOf(text, SAS_SIGNATURE)]
+function credentialValues(text: string, hasEq: boolean, hasCred: boolean): Span[] {
+  const out: Span[] = []
+  if (hasCred && text.length >= 30 && /authorization/i.test(text)) appendSpans(out, authorizationHeaders(text))
+  if (!hasEq) return out
+  if (hasCred) appendPasswordAndAssigned(text, out)
+  if (text.includes("sig=")) appendSpans(out, spansOf(text, SAS_SIGNATURE))
+  return out
+}
+
+function appendPasswordAndAssigned(text: string, out: Span[]): void {
+  if (/(?:password|passwd|pwd)/i.test(text)) {
+    appendSpans(out, spansOf(text, DB_PASSWORD, (span, match) => realValue(text, match.groups!.key!, span)))
+  }
+  appendSpans(out, assignedCredentials(text))
 }
 
 function assignedCredentials(text: string): Span[] {
   return valuesAfter(text, ASSIGNMENT, (key, start, separator) =>
-    isCredentialKey(key, isEnvPassword(key)) ? assignedValue(text, key, separator, start) : null
+    isCredentialKeyCached(key, isEnvPassword(key)) ? assignedValue(text, key, separator, start) : null
   )
 }
 
 /** The values that `read` gives, each from its key and where it starts. `keys` matches a key with its separator. */
 function valuesAfter(text: string, keys: RegExp, read: (key: string, start: number, separator: string) => Span | null): Span[] {
+  const out: Span[] = []
   let covered = 0
-  return spansOf(text, keys, ({ end }, match) => {
-    const { key, separator } = match.groups!
-    // A key inside the last value is already covered by it.
-    if (end <= covered || !CREDENTIAL_KEY_WORD.test(key!)) return null
-    const value = read(key!, end, separator!)
-    if (value) covered = value.end
-    return value
-  })
+  keys.lastIndex = 0
+  let match: RegExpExecArray | null
+  while ((match = keys.exec(text)) !== null) {
+    const end = match.index + match[0].length
+    if (end <= covered) continue
+    const key = match.groups!.key!
+    if (!hasCredKeyWord(key)) continue
+    const value = read(key, end, match.groups!.separator!)
+    if (value) {
+      covered = value.end
+      out.push(value)
+    }
+  }
+  return out
 }
 
 /** The real value that starts at `start`, or null for a placeholder, or for code when spaces stand around the `=`. */
@@ -684,20 +933,24 @@ function realValue(text: string, key: string, { start, end }: Span): Span | null
   return span.start < span.end && isRealValue(key, text.slice(start, quoted ? end : span.end), quote === "'") ? span : null
 }
 
+const PAST_SEPARATORS = /[,;&]+(?![^\s,;&]*=)[^\s,;&]+/y
+
 /** Continues an unquoted value across `,`, `;` and `&`, unless another key=value pair follows. */
 function pastSeparators(text: string, end: number): number {
-  const more = /[,;&]+(?![^\s,;&]*=)[^\s,;&]+/y
-  more.lastIndex = end
-  while (more.test(text)) end = more.lastIndex
+  PAST_SEPARATORS.lastIndex = end
+  while (PAST_SEPARATORS.test(text)) end = PAST_SEPARATORS.lastIndex
   return end
 }
+
+const CODE_NAME = "[A-Za-z_]+(?:\\.[A-Za-z_]+)*"
+const CODE_CALL = new RegExp(`^${CODE_NAME}\\((?:${CODE_NAME}(?:,[ \\t]*${CODE_NAME})*)?\\)$`)
+const CODE_MEMBER = /^[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)+$/
 
 /** Source code that cannot hold the credential: a call or a member, with no digits or literals. */
 function isCodeExpression(value: string): boolean {
   if (isLong(value)) return false
-  const name = "[A-Za-z_]+(?:\\.[A-Za-z_]+)*"
-  if (value === "await" || new RegExp(`^${name}\\((?:${name}(?:,[ \\t]*${name})*)?\\)$`).test(value)) return true
-  return /^[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)+$/.test(value) && isCredentialKey(value.slice(value.lastIndexOf(".") + 1), false)
+  if (value === "await" || CODE_CALL.test(value)) return true
+  return CODE_MEMBER.test(value) && isCredentialKeyCached(value.slice(value.lastIndexOf(".") + 1), false)
 }
 
 const LOOSE_KEY = new RegExp(
@@ -725,7 +978,7 @@ function looseCredentials(text: string): Span[] {
 }
 
 function isLooseCredential(key: string, value: string): boolean {
-  return /\d/.test(value) && isCredentialKey(key, true) && !isWorkingFolder(key, value) && isRealValue(key, value) && !isCodeExpression(value)
+  return /\d/.test(value) && isCredentialKeyCached(key, true) && !isWorkingFolder(key, value) && isRealValue(key, value) && !isCodeExpression(value)
 }
 
 /** A literal piped into a command that stores a secret: `printf 'v' | cli secrets put KEY`. */

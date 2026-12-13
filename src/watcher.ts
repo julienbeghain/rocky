@@ -2,12 +2,12 @@
 // move HEAD made, and finds the commits made since rocky last looked. A worktree
 // takes that reflog with it when it is removed: the reflogs of the branches then
 // still show its commits. It only reads the repo.
-import { readFileSync } from "node:fs"
+import { existsSync, readFileSync } from "node:fs"
 import { join } from "node:path"
 
 import type { Added } from "./linker.ts"
 import { isRebaseStart, isRebaseStep, type Rewrite, rewritesOf } from "./rebase.ts"
-import { branchOf, git, gitWith } from "./repo.ts"
+import { branchOf, git, gitLayout, gitWith, isReftable, listBranchNames } from "./repo.ts"
 
 /** One move of a worktree's HEAD: the commit it moved to, when, and why, such as `commit (amend)`, with git's `detail`. */
 export type Move = { sha: string; at: string; action: string; detail: string }
@@ -27,13 +27,85 @@ export type SeenCommit = Commit & { folder: string; made: boolean; branch: strin
 
 /** Every move of a worktree's HEAD that its reflog still holds, oldest first. */
 export function movesOf(worktree: string): Move[] {
+  const layout = gitLayout(worktree)
+  if (layout && !isReftable(layout.commonDir)) {
+    const parsed = parseReflogFile(join(layout.gitDir, "logs", "HEAD"))
+    if (parsed !== null) return parsed
+  }
   return reflogs(worktree, "HEAD").map(({ move }) => move)
 }
 
 /** Every move of each branch of a clone that the branch's own reflog still holds, oldest first, by the branch's name. */
 export function branchMovesOf(folder: string): Map<string, Move[]> {
+  const direct = branchMovesDirect(folder)
+  if (direct !== null) return direct
   const byRef = Map.groupBy(reflogs(folder, "--branches"), ({ ref }) => ref.replace("refs/heads/", ""))
   return new Map([...byRef].map(([branch, moves]) => [branch, moves.map(({ move }) => move)]))
+}
+
+function branchMovesDirect(folder: string): Map<string, Move[]> | null {
+  const layout = gitLayout(folder)
+  const branches = layout && !isReftable(layout.commonDir) ? listBranchNames(layout.commonDir) : null
+  if (!layout || !branches) return null
+  const result = new Map<string, Move[]>()
+  for (const branch of branches) {
+    const parsed = parseReflogFile(join(layout.commonDir, "logs", "refs", "heads", branch))
+    if (parsed === null) return null
+    if (parsed.length > 0) result.set(branch, parsed)
+  }
+  return result
+}
+
+/** Parses a git reflog file directly (already oldest-first), returning [] when missing and null on unexpected format. */
+function parseReflogFile(file: string): Move[] | null {
+  if (!existsSync(file)) return []
+  let content: string
+  try {
+    content = readFileSync(file, "utf8")
+  } catch {
+    return null
+  }
+  if (!content) return []
+  const out: Move[] = []
+  for (const line of content.split("\n")) {
+    if (!line) continue
+    const move = parseReflogLine(line)
+    if (!move) return null
+    out.push(move)
+  }
+  return out
+}
+
+function parseReflogLine(line: string): Move | null {
+  const tab = line.indexOf("\t")
+  const left = tab === -1 ? line : line.slice(0, tab)
+  const message = tab === -1 ? "" : line.slice(tab + 1)
+  const sha = reflogSha(left)
+  const time = reflogTimestamp(left)
+  if (!sha || time === null) return null
+  const colon = message.indexOf(": ")
+  return {
+    sha,
+    at: new Date(time * 1000).toISOString(),
+    action: colon === -1 ? message : message.slice(0, colon),
+    detail: colon === -1 ? "" : message.slice(colon + 2),
+  }
+}
+
+function reflogSha(left: string): string | null {
+  const sp1 = left.indexOf(" ")
+  const sp2 = sp1 >= 0 ? left.indexOf(" ", sp1 + 1) : -1
+  if (sp2 < 0) return null
+  const sha = left.slice(sp1 + 1, sp2)
+  return /^[0-9a-f]{40,64}$/.test(sha) && !/^0+$/.test(sha) ? sha : null
+}
+
+function reflogTimestamp(left: string): number | null {
+  const lastSp = left.lastIndexOf(" ")
+  const prevSp = lastSp > 0 ? left.lastIndexOf(" ", lastSp - 1) : -1
+  if (prevSp < 0) return null
+  const time = Number(left.slice(prevSp + 1, lastSp))
+  return Number.isFinite(time) ? time : null
 }
 
 /** The moves in the reflogs of some refs, oldest first for each. */
@@ -54,8 +126,10 @@ export function madeCommit({ action }: Move): boolean {
 
 /** The commits that the moves `isNew` accepts made in a worktree, oldest first. Those a rebase rewrites come when its steps end. */
 export function commitsSeen(worktree: string, moves: Move[], isNew: (move: Move, index: number) => boolean): SeenCommit[] {
+  let currentBranch: string | null | undefined
+  const nowBranch = () => (currentBranch === undefined ? (currentBranch = branchOf(worktree)) : currentBranch)
   const seen = moves.flatMap((move, i) => {
-    const made = madeCommit(move) && isNew(move, i) ? [{ ...madeAt(moves, i), branch: branchAfter(moves, i, worktree) }] : []
+    const made = madeCommit(move) && isNew(move, i) ? [{ ...madeAt(moves, i), branch: branchAfter(moves, i, nowBranch) }] : []
     return [...made, ...rebasedBy(worktree, moves, i, isNew).map((rewrite) => ({ ...rewrite, made: false, branch: null, resets: [] }))]
   })
   const files = filesOf(worktree, seen.map(({ sha }) => sha))
@@ -157,8 +231,16 @@ export function linesNotCommitted(worktree: string, isWanted: (file: string) => 
   const list = (...args: string[]) => git(worktree, ...args)?.split("\0").filter((file) => file !== "" && isWanted(file)) ?? []
   const changed = list("diff-index", "--name-only", "--no-renames", "-z", "HEAD")
   const untracked = list("ls-files", "--others", "--exclude-standard", "-z")
+  let changedRuns: Added[] = []
+  if (changed.length > 0) {
+    const batch = git(worktree, "--literal-pathspecs", "diff-index", ...PATCH, "HEAD", "--", ...changed)?.split(/^(?=diff --git )/m) ?? []
+    changedRuns =
+      batch.length === changed.length
+        ? changed.flatMap((file, i) => runsIn(file, hunksOf(batch[i]!)))
+        : changed.flatMap((file) => runsIn(file, hunksOf(git(worktree, "--literal-pathspecs", "diff-index", ...PATCH, "HEAD", "--", file))))
+  }
   return [
-    ...changed.flatMap((file) => runsIn(file, hunksOf(git(worktree, "--literal-pathspecs", "diff-index", ...PATCH, "HEAD", "--", file)))),
+    ...changedRuns,
     ...untracked.flatMap((file) => ({ file, start: 1, lines: contentOf(join(worktree, file)).split("\n") })),
   ]
 }
@@ -209,24 +291,49 @@ function rebasedBy(worktree: string, moves: Move[], last: number, isNew: (move: 
 }
 
 /** The branch HEAD was on after a move: the one the next checkout left, else the one checked out now. */
-function branchAfter(moves: Move[], index: number, worktree: string): string | null {
-  for (const { action, detail } of moves.slice(index + 1)) {
+function branchAfter(moves: Move[], index: number, nowBranch: () => string | null): string | null {
+  for (let i = index + 1; i < moves.length; i++) {
+    const { action, detail } = moves[i]!
     const left = action === "checkout" && /^moving from (\S+) to /.exec(detail)?.[1]
     // From a detached HEAD, it names the commit.
     if (left) return /^[0-9a-f]{40,64}$/.test(left) ? null : left
   }
-  return branchOf(worktree)
+  return nowBranch()
 }
+
+/** Immutable cache: a commit SHA's changed file list never changes. */
+const commitFilesCache = new Map<string, string[]>()
 
 /** The files each commit changed. A merge changed only those that differ from all its parents. */
 function filesOf(worktree: string, shas: string[]): Map<string, string[]> {
-  const files = new Map<string, string[]>(shas.map((sha) => [sha, []]))
-  if (shas.length === 0) return files
-  const output = gitWith(`${shas.join("\n")}\n`, worktree, "diff-tree", "--stdin", "-r", "-c", "--root", "--name-only", "--no-renames", "-z")
+  if (shas.length === 0) return new Map()
+  const commonDir = gitLayout(worktree)?.commonDir ?? worktree
+  const { files, missing } = lookupCachedFiles(commonDir, shas)
+  if (missing.length === 0) return files
+  parseDiffTreeFiles(gitWith(`${missing.join("\n")}\n`, worktree, "diff-tree", "--stdin", "-r", "-c", "--root", "--name-only", "--no-renames", "-z"), files)
+  if (commitFilesCache.size >= 8192) commitFilesCache.clear()
+  for (const sha of missing) commitFilesCache.set(`${commonDir}\0${sha}`, files.get(sha)!)
+  return files
+}
+
+function parseDiffTreeFiles(output: string | null, files: Map<string, string[]>): void {
   let current: string[] = []
   for (const name of output?.split("\0") ?? []) {
     if (files.has(name)) current = files.get(name)!
     else if (name) current.push(name)
   }
-  return files
+}
+
+function lookupCachedFiles(commonDir: string, shas: string[]): { files: Map<string, string[]>; missing: string[] } {
+  const files = new Map<string, string[]>()
+  const missing: string[] = []
+  for (const sha of shas) {
+    const cached = commitFilesCache.get(`${commonDir}\0${sha}`)
+    if (cached !== undefined) files.set(sha, cached)
+    else if (!files.has(sha)) {
+      files.set(sha, [])
+      missing.push(sha)
+    }
+  }
+  return { files, missing }
 }

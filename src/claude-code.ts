@@ -303,12 +303,23 @@ function completeLines(file: string): Buffer {
 /** How the base64 of a PNG, JPEG, GIF or WebP starts. */
 const MAY_HOLD_PICTURE = /iVBORw0KGgo|\/9j\/|R0lGOD|UklGR/
 
+/** True when `lines` may contain a base64 PNG, JPEG, GIF or WebP picture. */
+export function hasPotentialPicture(lines: Buffer): boolean {
+  return (
+    lines.includes("iVBORw0KGgo") ||
+    lines.includes("/9j/") ||
+    lines.includes("R0lGOD") ||
+    lines.includes("UklGR")
+  )
+}
+
 /**
  * Transcript lines without the pictures that the agent took or opened: those in a tool
  * result, and in Claude Code's own record of it. What `note` says of its size in bytes takes the place
  * of each. The owner's pictures, all else in those lines and every other line stay as they are.
  */
 export function withoutAgentPictures(lines: Buffer, note: (bytes: number) => string): Buffer {
+  if (!hasPotentialPicture(lines)) return lines
   const before = lines.toString("utf8")
   const after = before.split("\n").map((line) => (MAY_HOLD_PICTURE.test(line) ? withNotes(line, note) : line)).join("\n")
   return after === before ? lines : Buffer.from(after)
@@ -425,22 +436,34 @@ function readTurns({ run, lines }: TranscriptFile, session: Session, ends: Ends)
   const turns: Turn[] = []
   const waiting: Waiting = new Map()
   // The lines end with a newline, so the text after the last one is no line.
-  const texts = lines.toString("utf8").split("\n").slice(0, -1)
-  const entries = texts.flatMap((text, i) => parseLine(text).map((entry) => ({ entry, line: i + 1 })))
-  if (run === null) session.title = titleOf(entries.map(({ entry }) => entry))
-  for (const { entry, line } of entries) {
-    if (run === null) noteSession(session, entry)
-    readEntry(entry, line, run, turns, waiting, ends)
+  const texts = lines.toString("utf8").split("\n")
+  const lineCount = texts.at(-1) === "" ? texts.length - 1 : texts.length
+  const titles: { custom: string | null; ai: string | null } = { custom: null, ai: null }
+  for (let i = 0; i < lineCount; i++) {
+    const parsed = parseObject(texts[i]!)
+    if (!parsed) continue
+    if (run === null) noteMainEntry(session, parsed, titles)
+    readEntry(parsed, i + 1, run, turns, waiting, ends)
   }
-  for (const [i, turn] of turns.entries()) turn.lines[1] = (turns[i + 1]?.lines[0] ?? texts.length + 1) - 1
+  if (run === null) session.title = titles.custom ?? titles.ai
+  for (let i = 0; i < turns.length; i++) turns[i]!.lines[1] = (turns[i + 1]?.lines[0] ?? lineCount + 1) - 1
   return turns
 }
 
-/** The last title the owner gave a Session, else the last one Claude Code made, or null when it has none. */
-function titleOf(entries: Record<string, unknown>[]): string | null {
-  const last = (type: string) => entries.findLast((entry) => entry.type === type)
-  const title = last("custom-title")?.customTitle ?? last("ai-title")?.aiTitle
-  return typeof title === "string" ? title : null
+function parseObject(raw: string): Record<string, unknown> | null {
+  if (!raw) return null
+  try {
+    const parsed: unknown = JSON.parse(raw)
+    return isObject(parsed) ? parsed : null
+  } catch {
+    return null
+  }
+}
+
+function noteMainEntry(session: Session, entry: Record<string, unknown>, titles: { custom: string | null; ai: string | null }): void {
+  if (entry.type === "custom-title" && typeof entry.customTitle === "string") titles.custom = entry.customTitle
+  else if (entry.type === "ai-title" && typeof entry.aiTitle === "string") titles.ai = entry.aiTitle
+  noteSession(session, entry)
 }
 
 /**
@@ -506,10 +529,18 @@ const INPUT_NAMES = ["file_path", "notebook_path", "command", "pattern", "url", 
  * input, else nothing. A path inside the folder the call ran in is given from there.
  */
 function inputOf(input: Record<string, unknown>, cwd: string): string {
-  const name = [...INPUT_NAMES, ...Object.keys(input)].find((key) => typeof input[key] === "string")
-  const value = name ? String(input[name]) : ""
+  const name = firstStringKey(input)
+  if (name === undefined) return ""
+  const value = input[name] as string
+  if (!name.endsWith("_path")) return value
   const inside = relative(cwd, resolve(cwd, value))
-  return name?.endsWith("_path") && inside && !/^\.\.(\/|$)/.test(inside) && !isAbsolute(inside) ? inside : value
+  return inside && !/^\.\.(\/|$)/.test(inside) && !isAbsolute(inside) ? inside : value
+}
+
+function firstStringKey(input: Record<string, unknown>): string | undefined {
+  for (const key of INPUT_NAMES) if (typeof input[key] === "string") return key
+  for (const key of Object.keys(input)) if (typeof input[key] === "string") return key
+  return undefined
 }
 
 /** A text's lines, without the empty one after a last newline. */
@@ -655,9 +686,23 @@ function endBackground(calls: ToolCall[], ends: Ends): void {
 }
 
 /** The notices on background work that a line holds. */
-function noticesIn({ type, content, message, attachment }: Record<string, unknown>): string[] {
-  const said = { "queue-operation": content, user: isObject(message) && message.content, attachment: isObject(attachment) && attachment.prompt }
-  return texts(said[type as keyof typeof said]).flatMap((text) => text.match(/<task-notification>.*?<\/task-notification>/gs) ?? [])
+function noticesIn(entry: Record<string, unknown>): string[] {
+  const list = texts(noticeSource(entry))
+  if (list.length === 0) return []
+  const out: string[] = []
+  for (const text of list) {
+    if (!text.includes("<task-notification>")) continue
+    const matched = text.match(/<task-notification>.*?<\/task-notification>/gs)
+    if (matched) out.push(...matched)
+  }
+  return out
+}
+
+function noticeSource({ type, content, message, attachment }: Record<string, unknown>): unknown {
+  if (type === "queue-operation") return content
+  if (type === "user") return isObject(message) ? message.content : undefined
+  if (type === "attachment") return isObject(attachment) ? attachment.prompt : undefined
+  return undefined
 }
 
 /** A Transcript line as an object, or none when it is empty or not a JSON object. */
