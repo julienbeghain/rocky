@@ -3,7 +3,7 @@
 // Transcript stays as it is.
 import { type Container, placesInLine, type Text, textsIn } from "./json-texts.ts"
 import { findPersonal } from "./personal.ts"
-import { findSecrets, type Found, isCredentialObject, spansOf } from "./secrets.ts"
+import { findSecrets, type Found, isCredentialObject, merged, spansOf } from "./secrets.ts"
 
 export const KINDS = ["secret", "personal", "client"] as const
 export type Kind = (typeof KINDS)[number]
@@ -23,9 +23,25 @@ type Sensitive = Found & { kind: Kind }
 /** Finds what is sensitive in one text. */
 export type Detector = (text: Text) => Sensitive[]
 
-/** The Sensitive marks `detect` gives each line of a Transcript file after the first `skip` lines. */
-export function findMarks(detect: Detector, lines: string[], skip: number): Mark[] {
-  return lines.slice(skip).flatMap((line, i) => jsonMarks(detect, line).map((mark) => ({ line: skip + i + 1, ...mark })))
+/**
+ * The Sensitive marks `detect` gives each line of a Transcript file after the first
+ * `skip` lines. `secretTexts` gives, by the place of a line from 0, the texts in it
+ * that are secret because of their source: each is marked whole.
+ */
+export function findMarks(detect: Detector, lines: string[], skip: number, secretTexts?: Map<number, Set<string>>): Mark[] {
+  return lines.slice(skip).flatMap((line, i) => {
+    const known = secretTexts?.get(skip + i)
+    return jsonMarks(known ? withSources(detect, known) : detect, line).map((mark) => ({ line: skip + i + 1, ...mark }))
+  })
+}
+
+/** Marks each text in `secretTexts` as a secret, whole. Its personal data, client names and marks by hand keep their own marks. */
+function withSources(detect: Detector, secretTexts: Set<string>): Detector {
+  return (text) => {
+    if (!secretTexts.has(text.value)) return detect(text)
+    const whole = { start: 0, end: text.value.length, kind: "secret" as const, by: "secret-source" }
+    return [whole, ...detect(text).filter(({ kind, by }) => kind !== "secret" || by === "hand")]
+  }
 }
 
 /** The Sensitive marks `detect` gives a JSON file written over several lines. JSON keeps each string on one of them. */
@@ -40,12 +56,13 @@ export function findFileMarks(detect: Detector, json: string): Mark[] {
   })
 }
 
-/** Finds secrets, personal data, the clients the owner's client rules name, and the texts marked by hand. */
-export function detector(clients: string[], handMarks: HandMark[]): Detector {
+/** Finds secrets, the values of the Repo's env files (`envValues`), personal data, the clients the owner's client rules name, and the texts marked by hand. */
+export function detector(clients: string[], handMarks: HandMark[], envValues: string[] = []): Detector {
   const findClients = clientFinder(clients)
+  const findValues = valueFinder(envValues)
   const findByHand = handDetector(handMarks)
   const findOwn = (text: Text) => {
-    const secrets = findSecrets(text.value, text.key, () => isInCredentials(text.in))
+    const secrets = merged([...findSecrets(text.value, text.key, () => isInCredentials(text.in)), ...findValues(text.value)])
     // A connection string's `password@host` reads as an email, and the secret already covers it.
     return [...as("secret", secrets), ...as("personal", outside(secrets, findPersonal(text.value)))]
   }
@@ -136,6 +153,21 @@ function clientFinder(clients: string[]): (text: string) => Found[] {
   // The letter of a JSON escape left in the text, as in `\nAdrian`, does not continue a word.
   const pattern = new RegExp(`(?:(?<=\\\\[bfnrt])|(?<![\\p{L}\\p{N}]))(?:${names.join("|")})(?![\\p{L}\\p{N}])`, "giu")
   return (text) => spansOf(text, pattern).map((span) => ({ ...span, by: "client-rule" }))
+}
+
+/** A value of fewer characters counts only as a whole word, so that it takes no piece out of a longer one. */
+const WHOLE_WORD = 16
+
+/** Finds every place of the values in a Repo's env files, also where a text holds them as escaped JSON. */
+function valueFinder(values: string[]): (text: string) => Found[] {
+  const written = [...new Set(values.flatMap((value) => [value, JSON.stringify(value).slice(1, -1)]))]
+  const inWord = (char: string | undefined) => char !== undefined && /[\p{L}\p{N}]/u.test(char)
+  return (text) =>
+    written.flatMap((value) =>
+      places(text, value)
+        .filter(({ start, end }) => value.length >= WHOLE_WORD || !(inWord(text[start - 1]) || inWord(text[end])))
+        .map((place) => ({ ...place, by: "env-value" }))
+    )
 }
 
 /** For each place in a line, the bytes before it. */

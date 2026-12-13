@@ -22,7 +22,7 @@ import { DatabaseSync } from "node:sqlite"
 import { isDeepStrictEqual } from "node:util"
 import { gunzipSync, gzipSync } from "node:zlib"
 
-import { type Opening, readSession, type Session, type TranscriptFile, type Turn, typed } from "./claude-code.ts"
+import { type Opening, readSession, secretTexts, type Session, type TranscriptFile, type Turn, typed } from "./claude-code.ts"
 import type { Edit, Hunk, TurnEdit } from "./linker.ts"
 import { type Detector, findFileMarks, findMarks, type HandMark, type Mark } from "./marks.ts"
 import type { Anchor, Repo } from "./repo.ts"
@@ -326,21 +326,24 @@ type MarksFile = Record<string, { scanned?: number; marks: Mark[] }>
 
 /**
  * Adds to a stored Session the Sensitive marks that `detect` gives its Snapshots and
- * the lines not scanned yet, or every line when `again`, and removes none. Returns how many
+ * the lines not scanned yet, or every line when `again`, and removes none. With `bySource`,
+ * a text that came from a secret's source is marked too, whole. Returns how many
  * places it found, and how many of them had no such mark yet. The scan runs
  * outside the write lock, so that a long one keeps no other Session from being
  * stored; stored lines never change, so its marks stay right.
  */
-export function addMarks(home: string, repo: Repo, id: string, detect: Detector, again = false): { found: number; added: number } {
+export function addMarks(home: string, repo: Repo, id: string, detect: Detector, { again = false, bySource = false } = {}): { found: number; added: number } {
   const store = storeOf(home, repo)
   const folder = join(store, "sessions", id)
   const file = join(folder, "marks.json")
   const before = readJson<MarksFile>(file) ?? {}
-  const transcripts = storedFiles(folder).map(({ name, lines }) => {
-    const texts = lines.toString("utf8").split("\n").slice(0, -1)
+  const files = storedFiles(folder).map(({ name, lines }) => ({ name, texts: lines.toString("utf8").split("\n").slice(0, -1) }))
+  // A result can come long after its call, and in another file: so this reads every line, whatever was scanned.
+  const secrets = bySource ? secretTexts(files.map(({ texts }) => texts)) : []
+  const transcripts = files.map(({ name, texts }, i) => {
     const scanned = before[name]?.scanned ?? 0
     // A scan of every line may run one detector only, so it leaves the count.
-    return { name, scanned: again ? scanned : texts.length, marks: findMarks(detect, texts, again ? 0 : scanned) }
+    return { name, scanned: again ? scanned : texts.length, marks: findMarks(detect, texts, again ? 0 : scanned, secrets[i]) }
   })
   const snapshots = snapshotFiles(folder).map((name) => ({ name, marks: findFileMarks(detect, readFileSync(join(folder, name), "utf8")) }))
   const scans: ({ name: string } & MarksFile[string])[] = [...transcripts, ...snapshots.filter(({ marks }) => marks.length > 0)]
