@@ -63,6 +63,18 @@ export function transcript(home: string, cwd: string, id: string = randomUUID(),
 /** A Bash call that went on in the background, with the id of its task. */
 export type Background = { id: string; task: string; command: string }
 
+/** What Claude Code records of the files a Bash call changed: the lines added to some, and only the names of the others. */
+type Changed = { added?: Record<string, string>; named?: string[]; deleted?: string[] }
+
+/** The record of a Bash call's changes, in the shape of real Transcripts. */
+function bashEditDiff({ added = {}, named = [], deleted = [] }: Changed) {
+  const files = Object.entries(added).map(([filePath, text]) => {
+    const own = text.split("\n")
+    return { filePath, hunks: [{ oldStart: 1, oldLines: 2, newStart: 1, newLines: own.length + 1, lines: [" kept", "-old", ...own.map((line) => `+${line}`)] }] }
+  })
+  return { files, moreFiles: named.length, changedFiles: [...Object.keys(added), ...named], deletedFiles: deleted }
+}
+
 function lines(path: string, cwd: string, sessionId: string, isSidechain: boolean, clock: Clock) {
   const add = (line: Record<string, unknown>) => {
     mkdirSync(dirname(path), { recursive: true })
@@ -74,25 +86,28 @@ function lines(path: string, cwd: string, sessionId: string, isSidechain: boolea
     add({ type: "assistant", message: { role: "assistant", content: [{ type: "tool_use", id, name, input }] } })
     return id
   }
-  const result = (id: string, content: string, toolUseResult: Record<string, unknown>, error = {}) => {
+  const result = (id: string, content: string, toolUseResult: Record<string, unknown> | string, error = {}, beside = {}) => {
     // As in real Transcripts, a Subagent run's tool results carry no `toolUseResult`.
-    const record = isSidechain ? {} : { toolUseResult }
+    const record = isSidechain ? {} : { toolUseResult, ...beside }
     add({ type: "user", message: { role: "user", content: [{ type: "tool_result", tool_use_id: id, content, ...error }] }, ...record })
   }
   const call = (name: string, input: Record<string, unknown>, content: string, toolUseResult: Record<string, unknown>, error = {}) =>
     result(use(name, input), content, toolUseResult, error)
   const run = (command: string) => spawnSync("bash", ["-c", command], { cwd, encoding: "utf8", env: { ...process.env, ...gitEnv(clock) } })
-  const start = (command: string) => {
+  const start = (command: string, changed?: Changed) => {
     const id = use("Bash", { command, description: "Run it" })
     const { status, stdout, stderr } = run(command)
     const content = [...(status ? [`Exit code ${status}`] : []), stdout.trimEnd(), stderr.trimEnd()].filter(Boolean).join("\n")
-    return () => result(id, content, { stdout, stderr, interrupted: false, isImage: false }, { is_error: status !== 0 })
+    const diff = changed ? { bashEditDiff: bashEditDiff(changed) } : {}
+    // The record of a failed call is beside its result, which is then only a text.
+    if (changed && status) return () => result(id, content, `Error: ${content}`, { is_error: true }, diff)
+    return () => result(id, content, { stdout, stderr, interrupted: false, isImage: false, ...diff }, { is_error: status !== 0 })
   }
   return {
     path,
     call,
-    /** Runs a command for real in the Session's folder, as the Bash tool does. */
-    bash: (command: string) => start(command)(),
+    /** Runs a command for real in the Session's folder, as the Bash tool does, with the record of the files it `changed`, when given. */
+    bash: (command: string, changed?: Changed) => start(command, changed)(),
     /** As `bash`, with the result held back until the test calls what this returns. */
     start,
     /**

@@ -23,7 +23,7 @@ import { isDeepStrictEqual } from "node:util"
 import { gunzipSync, gzipSync } from "node:zlib"
 
 import { type Opening, readSession, secretTexts, type Session, type TranscriptFile, type Turn, typed } from "./claude-code.ts"
-import type { Edit, Hunk, TurnEdit } from "./linker.ts"
+import { type Edit, type Hunk, type TurnEdit, turnEditsIn } from "./linker.ts"
 import { type Detector, findFileMarks, findMarks, type HandMark, type Mark } from "./marks.ts"
 import type { Anchor, Repo } from "./repo.ts"
 import { voice } from "./voice.ts"
@@ -208,6 +208,12 @@ export function commitsLinkedTo(home: string, repo: Repo, session: string): Link
   return rows.flatMap(({ sha }) => commitFile(store, String(sha)) ?? [])
 }
 
+/** Every linked commit in a Repo's store. */
+export function linkedCommits(home: string, repo: Repo): LinkedCommit[] {
+  const store = storeOf(home, repo)
+  return storedCommits(store).flatMap((sha) => commitFile(store, sha) ?? [])
+}
+
 /** The edits that Sessions in a Repo's store made, with the lines each one added, and the file's path as the Transcript gives it. */
 export function storedTurnEdits(home: string, repo: Repo, sessions: string[]): TurnEdit[] {
   return withIndex(home, repo, (db) => editsOf(db, sessions))
@@ -215,26 +221,28 @@ export function storedTurnEdits(home: string, repo: Repo, sessions: string[]): T
 
 /** The edits that Sessions made, with the lines each one added, and the file's path as the Transcript gives it. */
 function editsOf(db: DatabaseSync, sessions: string[]): TurnEdit[] {
-  const query = db.prepare("SELECT run, turn, id, file, ended, added FROM tool_calls WHERE session = ? AND added IS NOT NULL AND ended IS NOT NULL")
+  const query = db.prepare("SELECT run, turn, call, file, at, until, added FROM edits WHERE session = ?")
   return sessions.flatMap((session) =>
-    query.all(session).map(({ run, turn, id, file, ended, added }) => ({
+    query.all(session).map((row) => ({
       session,
-      run: run === "" ? null : String(run),
-      turn: Number(turn),
-      call: String(id),
-      file: String(file),
-      at: String(ended),
-      added: JSON.parse(String(added)),
+      run: row.run === "" ? null : String(row.run),
+      turn: Number(row.turn),
+      call: String(row.call),
+      ...changeOf(row),
+      added: JSON.parse(String(row.added)),
     }))
   )
 }
 
+/** The file of an edit in the index, and when it was made. */
+function changeOf({ file, at, until }: Record<string, unknown>): Omit<Edit, "session"> {
+  return { file: String(file), at: String(at), until: until === null ? null : String(until) }
+}
+
 /** Every edit the Sessions in a Repo's store made, with the file's path as the Transcript gives it. */
 export function storedEdits(home: string, repo: Repo): Edit[] {
-  const rows = withIndex(home, repo, (db) =>
-    db.prepare("SELECT session, file, ended FROM tool_calls WHERE file IS NOT NULL AND ended IS NOT NULL").all()
-  )
-  return rows.map(({ session, file, ended }) => ({ session: String(session), file: String(file), at: String(ended) }))
+  const rows = withIndex(home, repo, (db) => db.prepare("SELECT session, file, at, until FROM edits").all())
+  return rows.map((row) => ({ session: String(row.session), ...changeOf(row) }))
 }
 
 /** The last move of HEAD that rocky saw in each worktree of a Repo's clones, by folder, kept in `worktrees.json`. */
@@ -519,7 +527,7 @@ function indexContent(file: string): unknown {
 
 /** An index's version and rows, whatever the order they were added in. */
 function contentOf(db: DatabaseSync): unknown {
-  const rows = ["sessions", "turns", "tool_calls", "texts", "commits"].map((table) =>
+  const rows = ["sessions", "turns", "edits", "texts", "commits"].map((table) =>
     db.prepare(`SELECT * FROM ${table}`).all().map((row) => JSON.stringify(row)).sort()
   )
   return [db.prepare("PRAGMA user_version").get(), ...rows]
@@ -550,12 +558,13 @@ function append(file: string, lines: Buffer, copied: Copied = { source: 0, store
 }
 
 /** Bump when the index's tables change: an index of another version is rebuilt from the files. */
-const INDEX_VERSION = 5
+const INDEX_VERSION = 6
 
 const INDEX_TABLES = `
   DROP TABLE IF EXISTS sessions;
   DROP TABLE IF EXISTS turns;
   DROP TABLE IF EXISTS tool_calls;
+  DROP TABLE IF EXISTS edits;
   DROP TABLE IF EXISTS texts;
   DROP TABLE IF EXISTS commits;
   CREATE TABLE sessions (id TEXT PRIMARY KEY, agent TEXT NOT NULL, cwd TEXT, started TEXT, ended TEXT);
@@ -563,9 +572,9 @@ const INDEX_TABLES = `
     session TEXT NOT NULL, run TEXT NOT NULL, turn INTEGER NOT NULL, at TEXT, prompt TEXT NOT NULL,
     PRIMARY KEY (session, run, turn)
   );
-  CREATE TABLE tool_calls (
-    session TEXT NOT NULL, run TEXT NOT NULL, turn INTEGER NOT NULL, id TEXT NOT NULL, tool TEXT NOT NULL, file TEXT, ended TEXT, added TEXT,
-    PRIMARY KEY (session, run, id)
+  CREATE TABLE edits (
+    session TEXT NOT NULL, run TEXT NOT NULL, turn INTEGER NOT NULL, call TEXT NOT NULL, file TEXT NOT NULL, at TEXT NOT NULL, until TEXT, added TEXT NOT NULL,
+    PRIMARY KEY (session, run, call, file)
   );
   CREATE VIRTUAL TABLE texts USING fts5 (
     text, kind UNINDEXED, session UNINDEXED, run UNINDEXED, turn UNINDEXED, snapshot UNINDEXED, at UNINDEXED, lines UNINDEXED
@@ -627,7 +636,7 @@ function inIndex<T>(store: string, use: (db: DatabaseSync) => T): T {
 function indexSession(db: DatabaseSync, store: string, id: string): void {
   db.prepare("DELETE FROM sessions WHERE id = ?").run(id)
   db.prepare("DELETE FROM turns WHERE session = ?").run(id)
-  db.prepare("DELETE FROM tool_calls WHERE session = ?").run(id)
+  db.prepare("DELETE FROM edits WHERE session = ?").run(id)
   db.prepare("DELETE FROM texts WHERE session = ?").run(id)
   const folder = join(store, "sessions", id)
   const meta = sessionFile(store, id)
@@ -635,12 +644,10 @@ function indexSession(db: DatabaseSync, store: string, id: string): void {
   const session = readSession(storedFiles(folder))
   db.prepare("INSERT INTO sessions VALUES (?, ?, ?, ?, ?)").run(id, meta.agent, session.cwd, session.started, session.ended)
   const turn = db.prepare("INSERT INTO turns VALUES (?, ?, ?, ?, ?)")
-  const call = db.prepare("INSERT OR REPLACE INTO tool_calls VALUES (?, ?, ?, ?, ?, ?, ?, ?)")
-  for (const { run, turn: number, at, prompt, calls } of session.turns) {
-    turn.run(id, run ?? "", number, at, prompt)
-    for (const { id: callId, tool, file, ended, added } of calls) {
-      call.run(id, run ?? "", number, callId, tool, file, ended, added && JSON.stringify(added))
-    }
+  const edit = db.prepare("INSERT OR REPLACE INTO edits VALUES (?, ?, ?, ?, ?, ?, ?, ?)")
+  for (const { run, turn: number, at, prompt } of session.turns) turn.run(id, run ?? "", number, at, prompt)
+  for (const { run, turn: number, call, file, at, until, added } of turnEditsIn(id, session.turns)) {
+    edit.run(id, run ?? "", number, call, file, at, until, JSON.stringify(added))
   }
   indexTexts(db, id, session, snapshotsOf(store, id))
 }
