@@ -4,11 +4,11 @@
 import { randomBytes } from "node:crypto"
 import { dirname, join } from "node:path"
 
-import { type Opening, openingOf, readSession, type SessionEvent, type SessionSource, type ToolCall, type TranscriptFile, transcriptFiles } from "./claude-code.ts"
-import { type CommitRun, commitRun, type Edit, type Hunk, hunksOf, namesFile, ranCommit, second, withUncommittedEdits, type Work } from "./linker.ts"
+import { type Opening, openingOf, readSession, type SessionEvent, type SessionSource, type TranscriptFile, transcriptFiles, type Turn } from "./claude-code.ts"
+import { type Added, type CommitRun, commitRun, type Edit, type Hunk, hunksOf, namesFile, placesNamed, ranCommit, type Script, scriptEdits, scriptsIn, second, withUncommittedEdits, type Work } from "./linker.ts"
 import { envValues } from "./env-values.ts"
 import { type Detector, detector, type HandMark, handDetector } from "./marks.ts"
-import { anchorOf, commitNamed, findRepos, type FoundRepo, memo, realPath, type Repo, worktreesOf } from "./repo.ts"
+import { anchorOf, commitNamed, findRepos, type FoundRepo, memo, realPath, type Repo, topFinder, worktreesOf } from "./repo.ts"
 import {
   addHandMark,
   addMarks,
@@ -30,9 +30,10 @@ import {
   setLastMove,
   type Snapshot,
   storedEdits,
+  storedScripts,
   storeSession,
 } from "./store.ts"
-import { type Commit, commitsSeen, inOneOrder, linesAdded, madeCommit, type Move, movesOf, type SeenCommit, stillHeld } from "./watcher.ts"
+import { type Commit, commitsSeen, inOneOrder, linesAdded, linesNotCommitted, madeCommit, type Move, movesOf, type SeenCommit, stillHeld } from "./watcher.ts"
 
 /** A Session starting in `cwd`. */
 type SessionStart = { kind: "session-start"; cwd: string }
@@ -61,7 +62,7 @@ export function handle(event: SessionStart | SessionEvent | RecordRequest, home:
   const files = transcriptFiles(event)
   const session = readSession(files)
   const opening = openingOf(session)
-  const changes = sessionChanges(session.turns.flatMap((turn) => turn.calls), home, now)
+  const changes = sessionChanges(event.session, session.turns, home, now)
   const seen =
     "repo" in event
       ? [{ repo: findRepos([event.repo.folder, ...foldersOf(changes)])[0]!, recorded: true }]
@@ -115,12 +116,28 @@ function newId(): string {
   return randomBytes(6).toString("hex")
 }
 
-/** What a Session did that can change a Repo, the latest first: the folders it edited files in, and its `git commit` runs. */
-type Changes = { edited: string[]; runs: CommitRun[] }
+/**
+ * What a Session did that can change a Repo, the latest first: the folders it
+ * edited files in, its `git commit` runs, and its Scripts, each with the clones
+ * and worktrees it may have worked in (`tops`).
+ */
+type Changes = { edited: string[]; runs: CommitRun[]; scripts: PlacedScript[] }
+type PlacedScript = { script: Script; tops: Set<string> }
 
-function sessionChanges(calls: ToolCall[], home: string, now: string): Changes {
-  const latest = calls.sort((a, b) => (b.at ?? "").localeCompare(a.at ?? ""))
-  return { edited: latest.flatMap((call) => call.edits.map(({ file }) => dirname(file))), runs: latest.flatMap((call) => commitRun(call, home, now) ?? []) }
+function sessionChanges(session: string, turns: Turn[], home: string, now: string, topOf = topFinder()): Changes {
+  const latest = turns.flatMap((turn) => turn.calls).sort((a, b) => (b.at ?? "").localeCompare(a.at ?? ""))
+  return {
+    edited: latest.flatMap((call) => call.edits.map(({ file }) => dirname(file))),
+    runs: latest.flatMap((call) => commitRun(call, home, now) ?? []),
+    scripts: scriptsIn(session, turns)
+      .sort((a, b) => b.at.localeCompare(a.at))
+      .map((script) => ({ script, tops: topsOf(script, home, topOf) })),
+  }
+}
+
+/** The clones and worktrees that a Script may have worked in. */
+function topsOf(script: Script, home: string, topOf: (path: string) => string | null): Set<string> {
+  return new Set(placesNamed(script, home).flatMap((path) => topOf(path) ?? []))
 }
 
 function foldersOf({ edited, runs }: Changes): string[] {
@@ -130,21 +147,46 @@ function foldersOf({ edited, runs }: Changes): string[] {
 /**
  * The Repos a Session edited, committed in, started or runs in, or is recorded in on request.
  * It is `recorded` in each Watched repo it edited a file or made a commit in, and
- * in each Repo a request named. A Repo is seen from the clone or worktree the
+ * in each Repo a request named. One that only a Script names counts when the Script changed it. A Repo is seen from the clone or worktree the
  * Session edited last, else from the one the request named.
  */
 function reposSeen({ session, cwd }: SessionEvent, opening: Opening | null, changes: Changes, home: string): { repo: FoundRepo; recorded: boolean }[] {
-  const { edited, runs } = changes
+  const { edited, runs, scripts } = changes
   const folders = [...edited, ...requestedFolders(home, session), ...foldersOf(changes), cwd, opening?.folder].filter((folder) => typeof folder === "string")
+  const tops = scripts.flatMap((placed) => [...placed.tops])
   const changed = (repo: FoundRepo) =>
     edited.some((folder) => repo.tops.has(folder)) ||
     // Its commit may no longer show in a reflog, once the worktree is removed.
     hasSession(home, repo, session) ||
-    (runs.length > 0 && knownWorktrees(home, repo).some((worktree) => committedIn(worktree, movesOf(worktree), repo, runs)))
-  return findRepos(folders).map((repo) => ({
-    repo,
-    recorded: isRequested(home, repo, session) || (answerFor(home, repo) === "watch" && changed(repo)),
-  }))
+    (runs.length > 0 && knownWorktrees(home, repo).some((worktree) => committedIn(worktree, movesOf(worktree), repo, runs))) ||
+    scriptChanged(repo, scripts)
+  return findRepos([...folders, ...new Set(tops)])
+    .map((repo) => ({ repo, recorded: isRequested(home, repo, session) || (answerFor(home, repo) === "watch" && changed(repo)) }))
+    .filter(({ repo, recorded }) => recorded || folders.some((folder) => repo.tops.has(folder)))
+}
+
+/**
+ * True when a Script changed a Repo, in one of the clones or worktrees it may have
+ * worked in: it holds a line of a file it names that is not committed there yet,
+ * or that a commit made there since added.
+ */
+function scriptChanged(repo: FoundRepo, scripts: PlacedScript[]): boolean {
+  return [...new Set(repo.tops.values())].some((worktree) => {
+    const own = scripts.filter(({ tops }) => tops.has(worktree)).map(({ script }) => script)
+    if (own.length === 0) return false
+    const isNamed = (file: string) => own.some(({ text }) => namesFile(text, file))
+    if (scriptEdits(worktree, linesNotCommitted(worktree, isNamed), own, () => true).length > 0) return true
+    const first = second(own.at(-1)!.at)
+    return commitsSeen(worktree, movesOf(worktree), ({ at }) => at >= first).some((commit) => {
+      const before = own.filter(({ at }) => second(at) <= commit.at)
+      return commit.made && scriptEdits(worktree, linesOf(commit, isNamed), before, () => true).length > 0
+    })
+  })
+}
+
+/** The lines a commit added to the files `isWanted` accepts. */
+function linesOf({ worktree, sha, files }: Commit, isWanted: (file: string) => boolean): Added[] {
+  return files.filter(isWanted).flatMap((file) => linesAdded(worktree, sha, file))
 }
 
 /** True when one of the `git commit` runs made one of the moves of a worktree's HEAD. */
@@ -161,18 +203,22 @@ export type LoadableSession = Opening & { id: string; transcript: string; change
  * changed the Repo by the rule that records a Session in a Watched repo.
  */
 export function loadableSessions(home: string, repo: Repo, sources: SessionSource[], since: string, now: string): LoadableSession[] {
+  const topOf = topFinder()
   const read = sources.flatMap((source) => {
     if (hasSession(home, repo, source.session)) return []
     const session = readSession(transcriptFiles(source))
     const opening = openingOf(session)
     if (!opening || (session.ended ?? "") < since) return []
-    return { id: source.session, transcript: source.transcript, opening, changes: sessionChanges(session.turns.flatMap((turn) => turn.calls), home, now) }
+    return { id: source.session, transcript: source.transcript, opening, changes: sessionChanges(source.session, session.turns, home, now, topOf) }
   })
   // One search for the folders of every Session: each asks git.
-  const found = findRepos([repo.folder, ...read.flatMap(({ opening, changes }) => [opening.folder, ...foldersOf(changes)])])[0]!
+  const folders = read.flatMap(({ opening, changes }) => [opening.folder, ...foldersOf(changes), ...changes.scripts.flatMap(({ tops }) => [...tops])])
+  const found = findRepos([repo.folder, ...new Set(folders)])[0]!
   const worktrees = knownWorktrees(home, found).map((worktree) => ({ worktree, moves: movesOf(worktree) }))
-  const changedBy = ({ edited, runs }: Changes) =>
-    edited.some((folder) => found.tops.has(folder)) || worktrees.some(({ worktree, moves }) => committedIn(worktree, moves, found, runs))
+  const changedBy = ({ edited, runs, scripts }: Changes) =>
+    edited.some((folder) => found.tops.has(folder)) ||
+    worktrees.some(({ worktree, moves }) => committedIn(worktree, moves, found, runs)) ||
+    scriptChanged(found, scripts)
   return read
     .map(({ id, transcript, opening, changes }) => ({ id, transcript, ...opening, changed: changedBy(changes) }))
     .filter(({ folder, changed }) => changed || found.tops.has(folder))
@@ -213,20 +259,26 @@ function linkCommits(home: string, repo: FoundRepo, current: Current | null): vo
     const isNew = ({ at }: Move, i: number) => at >= second(earliest) && (i > seen || (current !== null && at >= second(current.since)))
     return { worktree, moves, commits: commitsSeen(worktree, moves, isNew), moved: seen < moves.length - 1 }
   })
-  const edits = new Map(worktrees.flatMap(({ worktree, moves, commits }) => (commits.length > 0 ? [[worktree, editsIn(home, repo, moves)] as const] : [])))
-  for (const commit of inOneOrder(worktrees.map(({ commits }) => commits))) linkSessions(home, repo, commit, edits.get(commit.worktree)!, current)
+  const work = new Map(worktrees.flatMap(({ worktree, moves, commits }) => (commits.length > 0 ? [[worktree, workIn(home, repo, moves)] as const] : [])))
+  for (const commit of inOneOrder(worktrees.map(({ commits }) => commits))) linkSessions(home, repo, commit, work.get(commit.worktree)!, current)
   for (const { worktree, moves, moved } of worktrees) if (moved) setLastMove(home, repo, worktree, moves.at(-1)!)
 }
 
+/** The edits and the Scripts of the stored Sessions that a worktree's commits can hold. */
+type StoredWork = { edits: Edit[]; scripts: Script[] }
+
 /**
- * The stored edits that a worktree's commits can hold. One older than the first
+ * The stored work that a worktree's commits can hold. What is older than the first
  * move of its HEAD was in another worktree at the same path, except before a
  * Repo's first commit.
  */
-function editsIn(home: string, repo: Repo, [first]: Move[]): Edit[] {
+function workIn(home: string, repo: Repo, [first]: Move[]): StoredWork {
   const from = first && first.action !== "commit (initial)" ? first.at : ""
   const real = memo(realPath)
-  return storedEdits(home, repo).flatMap((edit) => (second(edit.at) >= from ? { ...edit, file: real(edit.file) } : []))
+  return {
+    edits: storedEdits(home, repo).flatMap((edit) => (second(edit.at) >= from ? { ...edit, file: real(edit.file) } : [])),
+    scripts: storedScripts(home, repo).filter(({ at }) => second(at) >= from),
+  }
 }
 
 /**
@@ -234,7 +286,7 @@ function editsIn(home: string, repo: Repo, [first]: Move[]): Edit[] {
  * work it holds. Each of these gets a Snapshot at the commit, unless it was behind
  * a rewritten one too: it then has its Snapshot there, as when it amends its own commit.
  */
-function linkSessions(home: string, repo: FoundRepo, commit: SeenCommit, edits: Edit[], current: Current | null): void {
+function linkSessions(home: string, repo: FoundRepo, commit: SeenCommit, { edits, scripts }: StoredWork, current: Current | null): void {
   const { worktree, made } = commit
   const old = commit.from.flatMap((sha) => linkedCommit(home, repo, sha) ?? [])
   // A copy keeps the time of the work: it does not hold the edits made since then.
@@ -242,7 +294,10 @@ function linkSessions(home: string, repo: FoundRepo, commit: SeenCommit, edits: 
   linkCommit(home, repo, copy, old.flatMap(({ sessions }) => sessions), hunksIn(copy))
   if (!made) return
   const ran = current?.runs.some((run) => ranCommit(run, commit, worktree, repo.tops)) ? [current.id] : []
-  const uncommitted = withUncommittedEdits(commit, edits, (session) => stillHeld(commitsLinkedTo(home, repo, session), commit))
+  const topOf = topFinder()
+  const isThere = (script: Script) => topsOf(script, home, topOf).has(worktree)
+  const added = linesOf(commit, (file) => scripts.some(({ text }) => namesFile(text, file)))
+  const uncommitted = withUncommittedEdits(commit, [...edits, ...scriptEdits(worktree, added, scripts, isThere)], (session) => stillHeld(commitsLinkedTo(home, repo, session), commit))
   const snapshot = () => ({ id: newId(), at: commit.at, kind: "commit" as const, anchor: anchorOf(worktree, commit) })
   linkCommit(home, repo, commit, [...ran, ...uncommitted], hunksIn(commit), snapshot)
 }
