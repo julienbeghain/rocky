@@ -22,7 +22,7 @@ import { DatabaseSync } from "node:sqlite"
 import { isDeepStrictEqual } from "node:util"
 import { gunzipSync, gzipSync } from "node:zlib"
 
-import { type Opening, readSession, secretTexts, type Session, type TranscriptFile, type Turn, typed } from "./claude-code.ts"
+import { type Opening, readSession, secretTexts, type Session, type TranscriptFile, type Turn, typed, withoutAgentPictures } from "./claude-code.ts"
 import { type Edit, type Hunk, type Script, scriptsIn, type TurnEdit, turnEditsIn, type Work, type Writer } from "./linker.ts"
 import { type Detector, findFileMarks, findMarks, type HandMark, type Mark } from "./marks.ts"
 import type { Anchor, Repo } from "./repo.ts"
@@ -84,7 +84,8 @@ export type Snapshot = { id: string; at: string; kind: "by-hand" | "commit" | "p
  * Stores a Session in a Repo's store: its metadata in `session.json`, and each
  * Transcript file compressed, the main one as `transcript.jsonl.gz` and each
  * Subagent run's in `subagents/`. Each write adds only the lines new since the
- * last one, as one more gzip member, so the file still unzips to the source.
+ * last one, as one more gzip member, so the file still unzips to the source,
+ * but for the pictures the agent took or opened: a note stands in for each.
  * A `snapshot` marks the point the Session is at after that write. The Session
  * then leaves the Repo's list of unrecorded ones.
  */
@@ -561,13 +562,13 @@ function appendAll(folder: string, files: TranscriptFile[], before: SessionFile[
   return copied
 }
 
-/** Appends the source `lines` a stored file lacks, and returns what it then holds. */
+/** Appends the source `lines` a stored file lacks, without the agent's pictures, and returns what it then holds. */
 function append(file: string, lines: Buffer, copied: Copied = { source: 0, stored: 0 }): Copied {
   if (lines.length <= copied.source) return copied
   mkdirSync(dirname(file), { recursive: true, mode: 0o700 })
   // Cut whatever a write that stopped half-way left after the last recorded one.
   if (existsSync(file)) truncateSync(file, copied.stored)
-  appendFileSync(file, gzipSync(lines.subarray(copied.source)), { mode: 0o600 })
+  appendFileSync(file, gzipSync(withoutAgentPictures(lines.subarray(copied.source), voice.pictureLeftOut)), { mode: 0o600 })
   return { source: lines.length, stored: statSync(file).size }
 }
 

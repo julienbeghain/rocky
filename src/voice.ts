@@ -263,6 +263,9 @@ export const voice = {
     `${BAD} Mark what, question? Fix: run rocky mark <secret|personal|client> <text> [<repo folder>], or give - as the text and write it to stdin.`,
   noHome: () => `${BAD} HOME is not set, so rocky has nowhere to keep its store. Fix: set HOME, then run it again.`,
 
+  /** What a stored Transcript holds in place of a picture. */
+  pictureLeftOut: (bytes: number) => `[picture not kept by rocky: ${Math.max(1, Math.round(bytes / 1000))} KB]`,
+
   // Lines in rocky's log, one per hook error or rebuilt index. They never quote the payload, which may hold secrets.
   indexRebuilt: (name: string) => `rocky rebuilt the Index of ${name}: it was damaged.`,
   hookNotJson: (event: string, bytes: number) => `rocky hook ${event}: the payload is not valid JSON (${bytes} bytes).`,

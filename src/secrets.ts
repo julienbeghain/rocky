@@ -159,7 +159,7 @@ function isStructuralKey(key: string): boolean {
 const IMAGE_HEAD = /^(?:data:[a-z]{1,40}\/[a-z]{1,40};base64,)?(?:iVBORw0KGgo|\/9j\/|R0lGOD|UklGR|JVBERi0)[A-Za-z0-9+/]{100}/
 
 /** True for a whole text that is a base64 PNG, JPEG, GIF, WebP or PDF, as a tool result holds it. */
-function isImage(text: string): boolean {
+export function isImage(text: string): boolean {
   const head = IMAGE_HEAD.exec(text)?.[0]
   if (head === undefined) return false
   const rest = text.slice(head.length)

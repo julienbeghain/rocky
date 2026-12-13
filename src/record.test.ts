@@ -6,7 +6,7 @@ import { gunzipSync } from "node:zlib"
 import { describe, expect, it } from "vitest"
 
 import { DAMAGES, hookFor, logged, REBUILT_APP, type Sandbox, sandbox, storeOf, unzipped } from "./testing/harness.ts"
-import { fixtureSession, transcript } from "./testing/transcript.ts"
+import { fixtureSession, picture, transcript } from "./testing/transcript.ts"
 
 const LOG = ".local/share/rocky/rocky.log"
 
@@ -170,6 +170,84 @@ describe("a Session that changes a Watched repo", () => {
 
     const folder = join(storeOf(box, dir), "sessions", session.id)
     expect(unzipped(join(folder, "subagents/agent-e5f6.jsonl.gz"))).toBe(readFileSync(helper.path, "utf8"))
+  })
+})
+
+describe("a picture in a Session", () => {
+  const NOTE = "[picture not kept by rocky: 9 KB]"
+  /** A made-up picture of 9 KB, in base64, that starts as its format does. */
+  const made = (start: string, fill: string) => start + fill.repeat(12000 - start.length)
+  const OWNERS = made("iVBORw0KGgo", "A")
+  const OPENED = made("iVBORw0KGgo", "B")
+  const TAKEN = made("/9j/", "C")
+
+  /** A Session that edits a Watched repo, with a way to end its turn and one to read its stored Transcript. */
+  async function editing() {
+    const box = sandbox()
+    const dir = box.repo("app")
+    await box.run(["watch", dir])
+    const session = transcript(box.home, dir)
+    session.prompt("Make it say goodbye.")
+    session.edit(join(dir, "README.md"), "hello", "goodbye")
+    const folder = join(storeOf(box, dir), "sessions", session.id)
+    const stored = (name = "transcript.jsonl.gz") => unzipped(join(folder, name))
+    return { box, dir, session, stored, end: () => hookFor(box, session) }
+  }
+
+  it("is stored when the owner gave it, and gives way to its size when the agent took or opened it", async () => {
+    const { dir, session, stored, end } = await editing()
+    session.prompt([{ type: "text", text: "Écris « au revoir » 🚀 like here:" }, picture(OWNERS)])
+    session.look(join(dir, "logo.png"), OPENED)
+    const shot = [{ type: "text", text: "Screenshot taken" }, picture(TAKEN, "image/jpeg")]
+    session.call("mcp__browser__computer", { action: "screenshot" }, shot, shot)
+    session.say("It looks right.")
+    await end()
+
+    const source = readFileSync(session.path, "utf8")
+    expect(source.split(OPENED)).toHaveLength(3)
+    expect(source.split(TAKEN)).toHaveLength(3)
+    expect(stored()).toBe(source.replaceAll(OPENED, NOTE).replaceAll(TAKEN, NOTE))
+    expect(stored()).toContain(OWNERS)
+  })
+
+  it("gives way in a Subagent run and in Claude Code's record of a request, but not when the owner selected it on a page", async () => {
+    const { session, stored, end } = await editing()
+    const helper = session.agent("a1b2c3d4")
+    helper.prompt("Look at the page.")
+    helper.call("mcp__browser__computer", { action: "screenshot" }, [picture(TAKEN, "image/jpeg")], {})
+    const repeat = (id: string, data: string) =>
+      `${JSON.stringify({ type: "api-request-blob", message: { role: "user", content: [{ type: "tool_result", tool_use_id: id, content: [picture(data)] }] } })}\n`
+    session.raw(repeat("toolu_1", OPENED))
+    session.raw(repeat("selectedelements_1", OWNERS))
+    await end()
+
+    expect(stored("subagents/agent-a1b2c3d4.jsonl.gz")).toBe(readFileSync(helper.path, "utf8").replaceAll(TAKEN, NOTE))
+    expect(stored()).toBe(readFileSync(session.path, "utf8").replaceAll(OPENED, NOTE))
+  })
+
+  it("leaves the lines after it, and a file that is no picture, as they are", async () => {
+    const { dir, session, stored, end } = await editing()
+    const pdf = made("JVBERi0", "D")
+    session.look(join(dir, "logo.png"), OPENED)
+    await end()
+    session.call("Read", { file_path: join(dir, "spec.pdf") }, [picture(pdf, "application/pdf")], { type: "pdf", file: { base64: pdf } })
+    session.bash(`echo "a JPEG starts with /9j/ in base64"`)
+    await end()
+    expect(stored()).toBe(readFileSync(session.path, "utf8").replaceAll(OPENED, NOTE))
+  })
+
+  it("that is gone moves no Turn and no Sensitive mark", async () => {
+    const { box, dir, session, stored, end } = await editing()
+    session.look(join(dir, "logo.png"), OPENED)
+    session.call("mcp__browser__read", {}, [picture(TAKEN, "image/jpeg"), { type: "text", text: "Write to grace@hailmary.org" }], [])
+    session.prompt("Find the beetles.")
+    await end()
+
+    const lines = stored().split("\n")
+    const marks = JSON.parse(readFileSync(join(storeOf(box, dir), "sessions", session.id, "marks.json"), "utf8"))["transcript.jsonl.gz"].marks
+    expect(marks.map(({ line, start, end: to }: Record<string, number>) => Buffer.from(lines[line! - 1]!).subarray(start, to).toString())).toContain("grace@hailmary.org")
+    const { output } = await box.run(["search", "beetles"], { cwd: dir })
+    expect(output).toContain(`sed -n '${lines.length - 1},${lines.length - 1}p'`)
   })
 })
 

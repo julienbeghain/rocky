@@ -5,6 +5,7 @@ import { lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, realpath
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path"
 
 import { bringsContent } from "./git-commands.ts"
+import { isImage } from "./secrets.ts"
 import { isSecretFile, namesSecretFile, printsSecrets } from "./sources.ts"
 
 /** The Claude Code hook events rocky listens to, and the `rocky hook` event each one runs. */
@@ -298,6 +299,44 @@ function completeLines(file: string): Buffer {
   const bytes = readFileSync(file)
   return bytes.subarray(0, bytes.lastIndexOf(0x0a) + 1)
 }
+
+/** How the base64 of a PNG, JPEG, GIF or WebP starts. */
+const MAY_HOLD_PICTURE = /iVBORw0KGgo|\/9j\/|R0lGOD|UklGR/
+
+/**
+ * Transcript lines without the pictures that the agent took or opened: those in a tool
+ * result, and in Claude Code's own record of it. What `note` says of its size in bytes takes the place
+ * of each. The owner's pictures, all else in those lines and every other line stay as they are.
+ */
+export function withoutAgentPictures(lines: Buffer, note: (bytes: number) => string): Buffer {
+  const before = lines.toString("utf8")
+  const after = before.split("\n").map((line) => (MAY_HOLD_PICTURE.test(line) ? withNotes(line, note) : line)).join("\n")
+  return after === before ? lines : Buffer.from(after)
+}
+
+function withNotes(line: string, note: (bytes: number) => string): string {
+  const [entry] = parseLine(line)
+  if (!entry) return line
+  let found = false
+  const noted = (value: unknown): unknown => {
+    if (typeof value === "string") {
+      if (!isPicture(value)) return value
+      found = true
+      return note(Buffer.byteLength(value, "base64"))
+    }
+    if (Array.isArray(value)) return value.map(noted)
+    return isObject(value) ? Object.fromEntries(Object.entries(value).map(([key, held]) => [key, noted(held)])) : value
+  }
+  for (const { id, block } of toolResults(contentOf(entry))) if (!id.startsWith(OWNERS_PICK)) block.content = noted(block.content)
+  if ("toolUseResult" in entry) entry.toolUseResult = noted(entry.toolUseResult)
+  return found ? JSON.stringify(entry) : line
+}
+
+/** Claude Code gives what the owner selected on a page as the result of a call that no agent made, with an id that starts so. */
+const OWNERS_PICK = "selectedelements_"
+
+/** True for a whole text that is a picture in base64, and not a PDF. */
+const isPicture = (text: string): boolean => isImage(text) && !/^(?:data:[^,]{1,90},)?JVBERi0/.test(text)
 
 /**
  * A tool the agent called in a Turn: when it called it (`at`), when the result
