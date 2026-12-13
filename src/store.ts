@@ -23,7 +23,7 @@ import { isDeepStrictEqual } from "node:util"
 import { gunzipSync, gzipSync } from "node:zlib"
 
 import { type Opening, readSession, secretTexts, type Session, type TranscriptFile, type Turn, typed } from "./claude-code.ts"
-import { type Edit, type Hunk, type TurnEdit, turnEditsIn } from "./linker.ts"
+import { type Edit, type Hunk, type Script, scriptsIn, type TurnEdit, turnEditsIn, type Work, type Writer } from "./linker.ts"
 import { type Detector, findFileMarks, findMarks, type HandMark, type Mark } from "./marks.ts"
 import type { Anchor, Repo } from "./repo.ts"
 import { voice } from "./voice.ts"
@@ -159,14 +159,14 @@ export type LinkedCommit = Commit & { sessions: string[]; hunks?: Hunk[] }
  * Links Sessions to a commit. Each one that was not linked to it yet gets the
  * Snapshot that `snapshot` makes, if given. A Session the store does not hold,
  * such as one just forgotten, is left out. `hunks` links the lines the commit
- * added to the Turns that wrote them, from the edits of all the Sessions linked.
+ * added to the Turns that wrote them, from the work of all the Sessions linked.
  */
 export function linkCommit(
   home: string,
   repo: Repo,
   commit: Commit,
   sessions: string[],
-  hunks: (edits: TurnEdit[]) => Hunk[],
+  hunks: (work: Work) => Hunk[],
   snapshot?: () => Snapshot
 ): void {
   if (sessions.length === 0) return
@@ -178,7 +178,7 @@ export function linkCommit(
     const from = [...new Set([...linked.from, ...commit.from])]
     const all = [...linked.sessions, ...added]
     if (all.length === 0) return
-    const after: LinkedCommit = { ...linked, from, sessions: all, hunks: hunks(editsOf(db, all)) }
+    const after: LinkedCommit = { ...linked, from, sessions: all, hunks: hunks(workOf(db, all)) }
     if (isDeepStrictEqual(after, linked)) return
     for (const id of snapshot ? added : []) writeSnapshot(store, id, snapshot!())
     writeJson(join(store, "commits", `${sha}.json`), after)
@@ -214,24 +214,28 @@ export function linkedCommits(home: string, repo: Repo): LinkedCommit[] {
   return storedCommits(store).flatMap((sha) => commitFile(store, sha) ?? [])
 }
 
-/** The edits that Sessions in a Repo's store made, with the lines each one added, and the file's path as the Transcript gives it. */
-export function storedTurnEdits(home: string, repo: Repo, sessions: string[]): TurnEdit[] {
-  return withIndex(home, repo, (db) => editsOf(db, sessions))
+/** The work of Sessions in a Repo's store, with each edited file's path as the Transcript gives it. */
+export function storedWork(home: string, repo: Repo, sessions: string[]): Work {
+  return withIndex(home, repo, (db) => workOf(db, sessions))
 }
 
-/** The edits that Sessions made, with the lines each one added, and the file's path as the Transcript gives it. */
-function editsOf(db: DatabaseSync, sessions: string[]): TurnEdit[] {
-  const query = db.prepare("SELECT run, turn, call, file, at, until, added FROM edits WHERE session = ?")
-  return sessions.flatMap((session) =>
-    query.all(session).map((row) => ({
-      session,
-      run: row.run === "" ? null : String(row.run),
-      turn: Number(row.turn),
-      call: String(row.call),
-      ...changeOf(row),
-      added: JSON.parse(String(row.added)),
-    }))
-  )
+/** The work of Sessions, with each edited file's path as the Transcript gives it. */
+function workOf(db: DatabaseSync, sessions: string[]): Work {
+  const edits = db.prepare("SELECT * FROM edits WHERE session = ?")
+  const scripts = db.prepare("SELECT * FROM scripts WHERE session = ?")
+  return {
+    edits: sessions.flatMap((session) =>
+      edits.all(session).map((row): TurnEdit => ({ ...writerOf(session, row), ...changeOf(row), added: JSON.parse(String(row.added)) }))
+    ),
+    scripts: sessions.flatMap((session) =>
+      scripts.all(session).map((row): Script => ({ ...writerOf(session, row), at: String(row.at), text: String(row.text) }))
+    ),
+  }
+}
+
+/** The tool call that a row of a Session in the index is about. */
+function writerOf(session: string, { run, turn, call }: Record<string, unknown>): Writer {
+  return { session, run: run === "" ? null : String(run), turn: Number(turn), call: String(call) }
 }
 
 /** The file of an edit in the index, and when it was made. */
@@ -527,7 +531,7 @@ function indexContent(file: string): unknown {
 
 /** An index's version and rows, whatever the order they were added in. */
 function contentOf(db: DatabaseSync): unknown {
-  const rows = ["sessions", "turns", "edits", "texts", "commits"].map((table) =>
+  const rows = ["sessions", "turns", "edits", "scripts", "texts", "commits"].map((table) =>
     db.prepare(`SELECT * FROM ${table}`).all().map((row) => JSON.stringify(row)).sort()
   )
   return [db.prepare("PRAGMA user_version").get(), ...rows]
@@ -558,13 +562,14 @@ function append(file: string, lines: Buffer, copied: Copied = { source: 0, store
 }
 
 /** Bump when the index's tables change: an index of another version is rebuilt from the files. */
-const INDEX_VERSION = 6
+const INDEX_VERSION = 7
 
 const INDEX_TABLES = `
   DROP TABLE IF EXISTS sessions;
   DROP TABLE IF EXISTS turns;
   DROP TABLE IF EXISTS tool_calls;
   DROP TABLE IF EXISTS edits;
+  DROP TABLE IF EXISTS scripts;
   DROP TABLE IF EXISTS texts;
   DROP TABLE IF EXISTS commits;
   CREATE TABLE sessions (id TEXT PRIMARY KEY, agent TEXT NOT NULL, cwd TEXT, started TEXT, ended TEXT);
@@ -575,6 +580,10 @@ const INDEX_TABLES = `
   CREATE TABLE edits (
     session TEXT NOT NULL, run TEXT NOT NULL, turn INTEGER NOT NULL, call TEXT NOT NULL, file TEXT NOT NULL, at TEXT NOT NULL, until TEXT, added TEXT NOT NULL,
     PRIMARY KEY (session, run, call, file)
+  );
+  CREATE TABLE scripts (
+    session TEXT NOT NULL, run TEXT NOT NULL, turn INTEGER NOT NULL, call TEXT NOT NULL, at TEXT NOT NULL, text TEXT NOT NULL,
+    PRIMARY KEY (session, run, call)
   );
   CREATE VIRTUAL TABLE texts USING fts5 (
     text, kind UNINDEXED, session UNINDEXED, run UNINDEXED, turn UNINDEXED, snapshot UNINDEXED, at UNINDEXED, lines UNINDEXED
@@ -637,6 +646,7 @@ function indexSession(db: DatabaseSync, store: string, id: string): void {
   db.prepare("DELETE FROM sessions WHERE id = ?").run(id)
   db.prepare("DELETE FROM turns WHERE session = ?").run(id)
   db.prepare("DELETE FROM edits WHERE session = ?").run(id)
+  db.prepare("DELETE FROM scripts WHERE session = ?").run(id)
   db.prepare("DELETE FROM texts WHERE session = ?").run(id)
   const folder = join(store, "sessions", id)
   const meta = sessionFile(store, id)
@@ -649,6 +659,8 @@ function indexSession(db: DatabaseSync, store: string, id: string): void {
   for (const { run, turn: number, call, file, at, until, added } of turnEditsIn(id, session.turns)) {
     edit.run(id, run ?? "", number, call, file, at, until, JSON.stringify(added))
   }
+  const script = db.prepare("INSERT OR REPLACE INTO scripts VALUES (?, ?, ?, ?, ?, ?)")
+  for (const { run, turn: number, call, at, text } of scriptsIn(id, session.turns)) script.run(id, run ?? "", number, call, at, text)
   indexTexts(db, id, session, snapshotsOf(store, id))
 }
 

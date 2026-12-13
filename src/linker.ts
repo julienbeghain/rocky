@@ -1,6 +1,6 @@
 // The linking rule: which Sessions are behind a commit. Pure logic: it reads
 // neither the repo nor the store.
-import { join, resolve } from "node:path"
+import { basename, join, resolve } from "node:path"
 
 import type { ToolCall, Turn } from "./claude-code.ts"
 import { GIT_OPTIONS, WORD } from "./git-commands.ts"
@@ -92,8 +92,11 @@ function pathsOf({ worktree, files }: Commit): Set<string> {
   return new Set(files.map((file) => join(worktree, file)))
 }
 
-/** An edit that a tool call of a Session made, in a Turn of its main Transcript (`run` null) or of a Subagent run, with the lines it added. */
-export type TurnEdit = Edit & { run: string | null; turn: number; call: string; added: string[] }
+/** A tool call of a Session that wrote lines, in a Turn of its main Transcript (`run` null) or of a Subagent run. */
+export type Writer = { session: string; run: string | null; turn: number; call: string }
+
+/** An edit that a tool call made, with the lines it added. */
+export type TurnEdit = Edit & Writer & { added: string[] }
 
 /** The edits made in a Session's Turns, with each file's path as the Transcript gives it. A call that is not over has none yet. */
 export function turnEditsIn(session: string, turns: Turn[]): TurnEdit[] {
@@ -105,45 +108,110 @@ export function turnEditsIn(session: string, turns: Turn[]): TurnEdit[] {
   )
 }
 
+/**
+ * A shell command of several lines, begun at `at`, for which Claude Code kept no
+ * record of a change: nothing but its own `text` says what it may have written.
+ */
+export type Script = Writer & { at: string; text: string }
+
+/** The Scripts in a Session's Turns. */
+export function scriptsIn(session: string, turns: Turn[]): Script[] {
+  return turns.flatMap(({ run, turn, calls }) =>
+    calls.flatMap(({ id, at, bash, edits }) => (bash?.command.includes("\n") && at && edits.length === 0 ? { session, run, turn, call: id, at, text: bash.command } : []))
+  )
+}
+
+/** What Sessions did that can have written a line. Each edit gives its file by its real path, when linked. */
+export type Work = { edits: TurnEdit[]; scripts: Script[] }
+
 /** Lines a commit added to a file, by its path in the repo, from line `start` of its new content. */
 export type Added = { file: string; start: number; lines: string[] }
 
-/** Lines `start` to `end` that a commit added to a file, by its path in the repo, and the Turn whose edit (`call`) wrote them. */
-export type Hunk = { file: string; start: number; end: number; session: string; run: string | null; turn: number; call: string }
+/** Lines `start` to `end` that a commit added to a file, by its path in the repo, and the Turn whose tool call wrote them. */
+export type Hunk = Writer & { file: string; start: number; end: number }
 
 /**
- * Links each line a commit added to the Turn whose edit wrote it, by the time of
- * the commit, as `writersOf` finds it. A line no edit wrote is left out: it falls
- * back to the commit's Sessions. `edits` gives each file by its real path.
+ * Links each line a commit added to the Turn that wrote it, by the time of the
+ * commit, as `writersOf` finds it. A line nothing wrote is left out: it falls
+ * back to the commit's Sessions.
  */
-export function hunksOf(commit: Commit, added: Added[], edits: TurnEdit[]): Hunk[] {
-  const made = edits.filter(({ at }) => second(at) <= commit.at)
-  return added.flatMap(({ file, start, lines }) => {
-    const hunks: Hunk[] = []
-    for (const [i, edit] of writersOf(join(commit.worktree, file), lines, made).entries()) {
-      if (!edit) continue
-      const { session, run, turn, call } = edit
-      const last = hunks.at(-1)
-      if (last?.end === start + i - 1 && last.call === call && last.session === session) last.end++
-      else hunks.push({ file, start: start + i, end: start + i, session, run, turn, call })
-    }
-    return hunks
+export function hunksOf(commit: Commit, added: Added[], { edits, scripts }: Work): Hunk[] {
+  const before = ({ at }: { at: string }) => second(at) <= commit.at
+  const made = { edits: edits.filter(before), scripts: scripts.filter(before) }
+  return [...Map.groupBy(added, ({ file }) => file)].flatMap(([file, runs]) => {
+    const writers = writersOf(join(commit.worktree, file), made)
+    return runs.flatMap(({ start, lines }) => {
+      const hunks: Hunk[] = []
+      for (const [i, writer] of writers(lines).entries()) {
+        if (!writer) continue
+        const { session, run, turn, call } = writer
+        const last = hunks.at(-1)
+        if (last?.end === start + i - 1 && last.call === call && last.session === session) last.end++
+        else hunks.push({ file, start: start + i, end: start + i, session, run, turn, call })
+      }
+      return hunks
+    })
   })
 }
 
 /**
- * The edit that wrote each of these lines of a file, one after the other, as it
- * is: the last edit of the file whose added lines hold it. A line with no word,
- * such as a closing brace, is in many edits: it goes with the line before it when
- * the same edit added both. A line no edit wrote, such as one changed by hand
- * since, has none.
+ * Finds what wrote each of some lines of a file, one after the other, as it is:
+ * the last edit of the file whose added lines hold it, else a Script that names
+ * the file and holds it. A line with neither, such as one changed by hand since, has none.
  */
-export function writersOf(file: string, lines: string[], edits: TurnEdit[]): (TurnEdit | undefined)[] {
-  const own = ownEdits(edits.filter((edit) => edit.file === file)).toSorted((a, b) => a.at.localeCompare(b.at))
+export function writersOf(file: string, { edits, scripts }: Work): (lines: string[]) => (Writer | undefined)[] {
+  const byEdit = editorsOf(edits.filter((edit) => edit.file === file))
+  const byScript = scriptersOf(scripts.filter(({ text }) => namesFile(text, file)))
+  return (lines) => {
+    const editors = byEdit(lines)
+    return byScript(lines, editors)
+  }
+}
+
+/**
+ * The last of a file's edits that added each line. A line with no word, such as a
+ * closing brace, is in many edits: it goes with the line before it when the same edit added both.
+ */
+function editorsOf(edits: TurnEdit[]): (lines: string[]) => (Writer | undefined)[] {
+  const own = ownEdits(edits).toSorted((a, b) => a.at.localeCompare(b.at))
   const last = new Map(own.flatMap((edit) => edit.added.map((line) => [line, edit] as const)))
   const added = new Map(own.map((edit) => [edit, new Set(edit.added)]))
-  let before: TurnEdit | undefined
-  return lines.map((text) => (before = !/\w/.test(text) && before && added.get(before)!.has(text) ? before : last.get(text)))
+  return (lines) => {
+    let before: TurnEdit | undefined
+    return lines.map((text) => (before = !/\w/.test(text) && before && added.get(before)!.has(text) ? before : last.get(text)))
+  }
+}
+
+/**
+ * Fills the lines that no edit wrote with the Script that holds them. A later
+ * Script can repeat a line only to find its place in the file, so the one that
+ * holds the most lines in a row wrote them, and the first of those that hold as many.
+ */
+function scriptersOf(scripts: Script[]): (lines: string[], writers: (Writer | undefined)[]) => (Writer | undefined)[] {
+  const own = scripts.toSorted((a, b) => a.at.localeCompare(b.at)).map((script) => ({ script, held: new Set(script.text.split("\n")) }))
+  return (lines, writers) => {
+    const filled = [...writers]
+    const heldFrom = (held: Set<string>, start: number) => {
+      let end = start
+      while (end < lines.length && !filled[end] && held.has(lines[end]!)) end++
+      return end - start
+    }
+    for (let i = 0; i < lines.length; i++) {
+      if (filled[i] || !/\w/.test(lines[i]!)) continue
+      const runs = own.map(({ script, held }) => ({ script, length: heldFrom(held, i) }))
+      const longest = runs.reduce((best, run) => (run.length > best.length ? run : best), { script: undefined as Script | undefined, length: 0 })
+      filled.fill(longest.script, i, i + longest.length)
+      i += Math.max(longest.length - 1, 0)
+    }
+    return filled
+  }
+}
+
+/** True when a command's text names a file, by its own name: the folder it is in is often given once, in a `cd`. */
+export function namesFile(text: string, file: string): boolean {
+  const name = basename(file)
+  // Asked first, as most commands do not name it.
+  return text.includes(name) && new RegExp(`(?<![\\w.-])${name.replaceAll(/\W/g, "\\$&")}(?![\\w-])`).test(text)
 }
 
 /** A time without its milliseconds, to compare it with the reflog's, which have none. */

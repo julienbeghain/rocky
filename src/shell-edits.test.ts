@@ -18,6 +18,7 @@ async function watched() {
   return {
     box,
     dir,
+    clock,
     git: gitOn(clock),
     session: () => transcript(box.home, dir, undefined, clock),
     why,
@@ -154,6 +155,107 @@ describe("rocky why, on a line that a shell command wrote", () => {
       const { output } = await box.run(["why", place], { cwd: dir, github: { mergedAs: () => ({ number: 7, commits }) } })
       expect(output).toContain(`came from turn 1 of session ${agent.id}.`)
     }
+  })
+})
+
+describe("rocky why, on a line of a command that Claude Code kept no record for", () => {
+  /** A command that writes a text to a file of a repo, from another folder. */
+  const writes = (dir: string, file: string, text: string, how = ">") => `cd '${dir}'\ncat ${how} ${file} <<'EOF'\n${text}\nEOF`
+  const commits = (dir: string) => `cd '${dir}' && git add . && git commit -qm Notes`
+
+  /** A Watched repo, and a Session that started in a folder outside any repo. */
+  async function outside() {
+    const world = await watched()
+    const folder = join(world.box.home, "threads")
+    mkdirSync(folder)
+    return { ...world, agent: transcript(world.box.home, folder, undefined, world.clock) }
+  }
+
+  it("finds the Turn by the command's own text, in a Session that started outside the repo", async () => {
+    const { box, dir, agent, wrote } = await outside()
+    agent.prompt("Write the notes.")
+    agent.bash(writes(dir, "notes.md", "one\n\ntwo"))
+    agent.prompt("Commit them.")
+    agent.bash(commits(dir))
+    await hookFor(box, agent)
+
+    for (const line of [1, 2, 3]) expect(await wrote(`notes.md:${line}`)).toMatchObject({ turn: 1, session: agent.id })
+  })
+
+  it("finds it in a Subagent run, and when the command failed", async () => {
+    const { box, dir, agent, wrote } = await outside()
+    agent.prompt("Write the notes.")
+    const helper = agent.agent("a1")
+    helper.prompt("Write the first notes.")
+    helper.bash(writes(dir, "notes.md", "one"))
+    agent.bash(`${writes(dir, "more.md", "two")}\nfalse`)
+    agent.bash(commits(dir))
+    await hookFor(box, agent)
+
+    for (const file of ["notes.md", "more.md"]) expect(await wrote(`${file}:1`)).toMatchObject({ turn: 1, session: agent.id })
+  })
+
+  it("gives a line to the command that holds the most lines around it, not to a later one that only repeats it", async () => {
+    const { box, dir, agent, wrote } = await outside()
+    agent.prompt("Write the notes.")
+    agent.bash(writes(dir, "notes.md", "one\ntwo\nthree"))
+    agent.prompt("Add a line after two.")
+    agent.bash(`cd '${dir}'\npython3 - <<'EOF'\np = "notes.md"\ns = open(p).read()\ns = s.replace("""\ntwo\n""", """\ntwo\nand a half\n""")\nopen(p, "w").write(s)\nEOF`)
+    agent.bash(commits(dir))
+    await hookFor(box, agent)
+
+    const turns = await Promise.all([1, 2, 3, 4].map(async (line) => ((await wrote(`notes.md:${line}`)) as { turn: number }).turn))
+    expect(turns).toEqual([1, 1, 2, 1])
+  })
+
+  it("does not take a command that names another file, or that ran after the commit", async () => {
+    const { box, dir, git, agent, wrote } = await outside()
+    agent.prompt("Write other notes.")
+    agent.bash(writes(dir, "my-notes.md", "one"))
+    agent.bash(commits(dir))
+    writeFileSync(join(dir, "notes.md"), "one\n")
+    git(dir, "add", ".")
+    git(dir, "commit", "-qm", "By hand")
+    const byHand = box.git(dir, "rev-parse", "HEAD")
+    agent.bash(writes(dir, "notes.md", "one"))
+    agent.bash(`cd '${dir}' && git commit -q --amend -m 'By hand, again'`)
+    await hookFor(box, agent)
+    box.git(dir, "reset", "-q", "--hard", byHand)
+
+    expect(await wrote("my-notes.md:1")).toMatchObject({ turn: 1 })
+    expect(await wrote("notes.md:1")).not.toMatchObject({ turn: 1 })
+  })
+
+  it("prefers an edit that holds the line", async () => {
+    const { box, dir, agent, wrote } = await outside()
+    agent.prompt("Write the notes.")
+    agent.write(join(dir, "notes.md"), "one\n")
+    agent.prompt("Write them again.")
+    agent.bash(writes(dir, "notes.md", "one\ntwo"))
+    agent.bash(commits(dir))
+    await hookFor(box, agent)
+
+    expect([await wrote("notes.md:1"), await wrote("notes.md:2")]).toMatchObject([{ turn: 1 }, { turn: 2 }])
+  })
+
+  it("finds it on a line not committed yet, and in a commit that GitHub squashed from a PR", async () => {
+    const { box, dir, git, agent, wrote } = await outside()
+    box.git(dir, "remote", "add", "origin", "https://github.com/owner/app.git")
+    git(dir, "checkout", "-qb", "feat")
+    agent.prompt("Write the notes.")
+    agent.bash(writes(dir, "notes.md", "one"))
+    git(dir, "add", ".")
+    expect(await wrote("notes.md:1", { CLAUDE_CODE_SESSION_ID: agent.id })).toMatchObject({ turn: 1 })
+
+    agent.bash(commits(dir))
+    await hookFor(box, agent)
+    const originals = [box.git(dir, "rev-parse", "HEAD")]
+    git(dir, "checkout", "-q", "main")
+    git(dir, "merge", "--squash", "feat")
+    git(dir, "commit", "-qm", "Notes (#7)")
+    git(dir, "branch", "-qD", "feat")
+    const { output } = await box.run(["why", "notes.md:1"], { cwd: dir, github: { mergedAs: () => ({ number: 7, commits: originals }) } })
+    expect(output).toContain(`came from turn 1 of session ${agent.id}.`)
   })
 })
 
