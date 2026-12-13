@@ -4,7 +4,7 @@
 import { randomBytes } from "node:crypto"
 import { dirname, join } from "node:path"
 
-import { type Opening, openingOf, readSession, type SessionEvent, type ToolCall, type TranscriptFile, transcriptFiles } from "./claude-code.ts"
+import { type Opening, openingOf, readSession, type SessionEvent, type SessionSource, type ToolCall, type TranscriptFile, transcriptFiles } from "./claude-code.ts"
 import { type CommitRun, commitRun, type Edit, type Hunk, hunksOf, ranCommit, second, type TurnEdit, withUncommittedEdits } from "./linker.ts"
 import { envValues } from "./env-values.ts"
 import { type Detector, detector, type HandMark, handDetector } from "./marks.ts"
@@ -138,15 +138,43 @@ function reposSeen({ session, cwd }: SessionEvent, opening: Opening | null, chan
     edited.some((folder) => repo.tops.has(folder)) ||
     // Its commit may no longer show in a reflog, once the worktree is removed.
     hasSession(home, repo, session) ||
-    (runs.length > 0 && knownWorktrees(home, repo).some((worktree) => committedIn(worktree, repo, runs)))
+    (runs.length > 0 && knownWorktrees(home, repo).some((worktree) => committedIn(worktree, movesOf(worktree), repo, runs)))
   return findRepos(folders).map((repo) => ({
     repo,
     recorded: isRequested(home, repo, session) || (answerFor(home, repo) === "watch" && changed(repo)),
   }))
 }
 
-function committedIn(worktree: string, repo: FoundRepo, runs: CommitRun[]): boolean {
-  return movesOf(worktree).some((move) => madeCommit(move) && runs.some((run) => ranCommit(run, move, worktree, repo.tops)))
+/** True when one of the `git commit` runs made one of the moves of a worktree's HEAD. */
+function committedIn(worktree: string, moves: Move[], repo: FoundRepo, runs: CommitRun[]): boolean {
+  return moves.some((move) => madeCommit(move) && runs.some((run) => ranCommit(run, move, worktree, repo.tops)))
+}
+
+/** A Session that a Repo's store does not hold and that has to do with the Repo: it `changed` it, or only started in it. */
+export type LoadableSession = Opening & { id: string; transcript: string; changed: boolean }
+
+/**
+ * Those among `sources` that a Repo's store does not hold, that went on at `since`
+ * or later, and that started in the Repo or changed it, in time order. It
+ * changed the Repo by the rule that records a Session in a Watched repo.
+ */
+export function loadableSessions(home: string, repo: Repo, sources: SessionSource[], since: string, now: string): LoadableSession[] {
+  const read = sources.flatMap((source) => {
+    if (hasSession(home, repo, source.session)) return []
+    const session = readSession(transcriptFiles(source))
+    const opening = openingOf(session)
+    if (!opening || (session.ended ?? "") < since) return []
+    return { id: source.session, transcript: source.transcript, opening, changes: sessionChanges(session.turns.flatMap((turn) => turn.calls), home, now) }
+  })
+  // One search for the folders of every Session: each asks git.
+  const found = findRepos([repo.folder, ...read.flatMap(({ opening, changes }) => [opening.folder, ...foldersOf(changes)])])[0]!
+  const worktrees = knownWorktrees(home, found).map((worktree) => ({ worktree, moves: movesOf(worktree) }))
+  const changedBy = ({ edited, runs }: Changes) =>
+    edited.some((folder) => found.tops.has(folder)) || worktrees.some(({ worktree, moves }) => committedIn(worktree, moves, found, runs))
+  return read
+    .map(({ id, transcript, opening, changes }) => ({ id, transcript, ...opening, changed: changedBy(changes) }))
+    .filter(({ folder, changed }) => changed || found.tops.has(folder))
+    .sort((a, b) => a.started.localeCompare(b.started))
 }
 
 /** The worktrees of the clones that the event's folders are in, and of the Repo's other clones that rocky has seen. */

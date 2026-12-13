@@ -34,7 +34,7 @@ export function payloadCwd(payload: Record<string, unknown>): string | null {
 export type SessionEvent = { kind: "turn-end" | "pre-compact" | "session-end"; cwd: string | null } & SessionSource
 
 /** A Session's id, and where Claude Code keeps its Transcript. */
-type SessionSource = { session: string; transcript: string }
+export type SessionSource = { session: string; transcript: string }
 
 /**
  * The rocky event a Stop, PreCompact or SessionEnd payload stands for, or null
@@ -61,14 +61,41 @@ function isSessionId(id: unknown): id is string {
 export function currentSession(home: string, env: Record<string, string | undefined>): SessionSource | null {
   const session = env.CLAUDE_CODE_SESSION_ID
   if (!isSessionId(session)) return null
-  const [transcript] = [...configFolders(home, env.CLAUDE_CONFIG_DIR)]
-    .map((folder) => join(folder, "projects"))
-    .filter(isFolder)
-    .flatMap((projects) => readdirSync(projects).map((project) => join(projects, project, `${session}.jsonl`)))
+  const [transcript] = projectFolders(home, env.CLAUDE_CONFIG_DIR)
+    .map((project) => join(project, `${session}.jsonl`))
     .filter((file) => exists(file, statSync))
-    .sort((a, b) => statSync(b).mtimeMs - statSync(a).mtimeMs)
+    .sort((a, b) => writtenAt(b) - writtenAt(a))
   return transcript ? { session, transcript } : null
 }
+
+/**
+ * The Sessions whose Transcripts Claude Code still keeps, in any config folder,
+ * and wrote to at `since` or later. Each is given once, by the file written last.
+ */
+export function keptSessions(home: string, configDir: string | undefined, since: string): SessionSource[] {
+  const latest = new Map<string, { transcript: string; at: number }>()
+  for (const project of projectFolders(home, configDir)) {
+    for (const name of readdirSync(project).filter((each) => each.endsWith(".jsonl"))) {
+      const session = basename(name, ".jsonl")
+      const transcript = join(project, name)
+      const at = writtenAt(transcript)
+      if (isSessionId(session) && at >= Date.parse(since) && at > (latest.get(session)?.at ?? 0)) latest.set(session, { transcript, at })
+    }
+  }
+  return [...latest].map(([session, { transcript }]) => ({ session, transcript }))
+}
+
+/** The folders that hold the Transcripts in each config folder: one for each folder that Sessions started in. */
+function projectFolders(home: string, configDir: string | undefined): string[] {
+  return [...configFolders(home, configDir)]
+    .map((folder) => join(folder, "projects"))
+    .filter(isFolder)
+    .flatMap((projects) => readdirSync(projects).map((project) => join(projects, project)))
+    .filter(isFolder)
+}
+
+/** When a file was last written, in milliseconds, or 0 when it is gone. */
+const writtenAt = (file: string): number => statSync(file, { throwIfNoEntry: false })?.mtimeMs ?? 0
 
 /** What a SessionStart hook prints to add `context` to the agent's context. */
 export function sessionStartContext(context: string): string {

@@ -2,7 +2,8 @@
 // tuned in one place. Command names stay plain; only the text around them jokes.
 
 import type { Turn } from "./claude-code.ts"
-import type { Anchor } from "./repo.ts"
+import type { LoadableSession } from "./recorder.ts"
+import type { Anchor, Repo } from "./repo.ts"
 import type { Hit, ListedSession, Snapshot } from "./store.ts"
 
 const BAD = "Bad bad bad."
@@ -92,6 +93,9 @@ const behind = (sessions: Behind[]) =>
     `  Raw transcript: gzip -dc ${quoted(transcript)}`,
   ])
 
+/** What to do with the Sessions that a load leaves out. */
+const onlyStarted = (count: number) => `${counted(count, "more session")} only started there: add --all to load ${count === 1 ? "it" : "them"} too.`
+
 /** A file rocky installed to, with the symlinks that lead to it. */
 type Place = { file: string; links: string[] }
 
@@ -104,6 +108,7 @@ export const voice = {
     "Commands: rocky install, rocky doctor, rocky watch [<repo folder>], rocky ignore [<repo folder>], " +
     'rocky snapshot [--repo <repo folder>] --note "<note>", rocky log [<repo folder>], rocky show <sha> [<repo folder>], rocky why <file>:<line>, ' +
     'rocky record [<repo folder>] --note "<note>", rocky pending [<repo folder>] [--record <session id>], ' +
+    "rocky load [<repo folder>] [--since <YYYY-MM-DD>] [--all] [--yes], " +
     'rocky search "<text>" [--repo <repo folder>], ' +
     "rocky reindex [<repo folder>], rocky forget <session> [<repo folder>] [--yes], " +
     "rocky mark <secret|personal|client> <text> [<repo folder>], rocky rescan [<repo folder>], rocky hook <event>.",
@@ -213,6 +218,21 @@ export const voice = {
     `${BAD} ${id} is not an unrecorded session of ${name}. Fix: run rocky pending ${quoted(folder)} to see them.`,
   transcriptGone: (id: string, transcript: string) => `${BAD} Session ${id} is no longer recordable: its transcript ${transcript} is gone.`,
   sessionRecorded: (id: string, name: string) => `Amaze! Session ${id} recorded in ${name}.`,
+  load: {
+    usage: () => "Load from when, question? Run: rocky load [<repo folder>] [--since <YYYY-MM-DD>] [--all] [--yes].",
+    entry: ({ id, folder, started, prompt, changed }: LoadableSession) =>
+      `${started}  ${id}  ${folder}  ${oneLine(prompt)}${changed ? "" : "  (changed nothing here)"}`,
+    question: ({ name, folder }: Repo, count: number, left: number, since: string | undefined, all: boolean) =>
+      `Load ${counted(count, "session")} into ${name}, question? ${left > 0 ? `${onlyStarted(left)} ` : ""}Nothing is loaded yet. ` +
+      `To load, run: rocky load ${quoted(folder)}${since === undefined ? "" : ` --since ${since}`}${all ? " --all" : ""} --yes`,
+    nothing: (name: string, since: string, left: number) =>
+      `No session to load that changed ${name} since ${since}.${left > 0 ? ` ${onlyStarted(left)}` : ""}`,
+    done: (name: string, sessions: number, commits: number) =>
+      `Amaze! ${counted(sessions, "session")} loaded into ${name}, behind ${counted(commits, "commit")}.`,
+    failed: (id: string, error: unknown) =>
+      `${BAD} Session ${id} did not load whole: ${error instanceof Error ? error.name : "error"}. Fix: run rocky doctor, then load again.`,
+    unwatched: ({ name, folder }: Repo) => `rocky does not watch ${name}, so it records no new session there. To record them, run: rocky watch ${quoted(folder)}`,
+  },
   reindexed: (name: string, sessions: number) => `Amaze! Index rebuilt for ${name}: ${counted(sessions, "session")}.`,
   forgetWhich: () => "Forget which session, question? Run: rocky forget <session> [<repo folder>] [--yes].",
   forgetQuestion: (session: string, name: string, folder: string) =>
