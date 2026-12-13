@@ -8,7 +8,7 @@ import { type Opening, openingOf, readSession, type SessionEvent, type SessionSo
 import { type CommitRun, commitRun, type Edit, type Hunk, hunksOf, ranCommit, second, type TurnEdit, withUncommittedEdits } from "./linker.ts"
 import { envValues } from "./env-values.ts"
 import { type Detector, detector, type HandMark, handDetector } from "./marks.ts"
-import { anchorOf, findRepos, type FoundRepo, memo, realPath, type Repo, worktreesOf } from "./repo.ts"
+import { anchorOf, commitNamed, findRepos, type FoundRepo, memo, realPath, type Repo, worktreesOf } from "./repo.ts"
 import {
   addHandMark,
   addMarks,
@@ -20,7 +20,9 @@ import {
   isRequested,
   lastMoves,
   linkCommit,
+  type LinkedCommit,
   linkedCommit,
+  linkedCommits,
   listUnrecorded,
   requestedFolders,
   sessionIds,
@@ -118,7 +120,7 @@ type Changes = { edited: string[]; runs: CommitRun[] }
 
 function sessionChanges(calls: ToolCall[], home: string, now: string): Changes {
   const latest = calls.sort((a, b) => (b.at ?? "").localeCompare(a.at ?? ""))
-  return { edited: latest.flatMap((call) => (call.file ? dirname(call.file) : [])), runs: latest.flatMap((call) => commitRun(call, home, now) ?? []) }
+  return { edited: latest.flatMap((call) => call.edits.map(({ file }) => dirname(file))), runs: latest.flatMap((call) => commitRun(call, home, now) ?? []) }
 }
 
 function foldersOf({ edited, runs }: Changes): string[] {
@@ -245,13 +247,16 @@ function linkSessions(home: string, repo: FoundRepo, commit: SeenCommit, edits: 
   linkCommit(home, repo, commit, [...ran, ...uncommitted], hunksIn(commit), snapshot)
 }
 
-/** How to link the lines a commit added to the Turns whose edits wrote them, among the edits of the Sessions linked to it. */
-function hunksIn(commit: Commit): (edits: TurnEdit[]) => Hunk[] {
+/**
+ * How to link the lines a commit added to the Turns whose edits wrote them, among
+ * the edits of the Sessions linked to it. git reads the commit in `folder`: any worktree of a clone that has it.
+ */
+function hunksIn(commit: Commit, folder = commit.worktree): (edits: TurnEdit[]) => Hunk[] {
   return (edits) => {
     const real = memo(realPath)
     const own = edits.map((edit) => ({ ...edit, file: real(edit.file) }))
     const files = commit.files.filter((file) => own.some((edit) => edit.file === join(commit.worktree, file)))
-    return hunksOf(commit, files.flatMap((file) => linesAdded(commit.worktree, commit.sha, file)), own)
+    return hunksOf(commit, files.flatMap((file) => linesAdded(folder, commit.sha, file)), own)
   }
 }
 
@@ -270,6 +275,26 @@ export function rescan(home: string, repo: Repo): { marks: number; sessions: num
   const detect = detectorFor(home, findRepos([repo.folder])[0]!)
   const added = sessionIds(home, repo).map((id) => addMarks(home, repo, id, detect, { again: true, bySource: true }).added)
   return { marks: added.reduce((sum, marks) => sum + marks, 0), sessions: added.length }
+}
+
+/**
+ * Links the lines of every linked commit in a Repo's store again, by the current
+ * linking rule, among the edits of the Sessions linked to it. A commit that no
+ * clone holds any more (`gone`) keeps its links. `lines` counts those linked to a Turn, and `before` those that were.
+ */
+export function relink(home: string, repo: Repo): { lines: number; before: number; commits: number; gone: number } {
+  const worktrees = knownWorktrees(home, findRepos([repo.folder])[0]!)
+  const linked = linkedCommits(home, repo)
+  const gone = linked.filter((commit) => {
+    const folder = [commit.worktree, ...worktrees].find((worktree) => worktrees.includes(worktree) && commitNamed(worktree, commit.sha))
+    if (folder) linkCommit(home, repo, commit, commit.sessions, hunksIn(commit, folder))
+    return !folder
+  })
+  return { lines: linesLinked(linkedCommits(home, repo)), before: linesLinked(linked), commits: linked.length, gone: gone.length }
+}
+
+function linesLinked(commits: LinkedCommit[]): number {
+  return commits.flatMap(({ hunks = [] }) => hunks).reduce((sum, { start, end }) => sum + end - start + 1, 0)
 }
 
 /**

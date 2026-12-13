@@ -65,6 +65,21 @@ describe("a Session that changes a Watched repo", () => {
     expect(sessionsOf(box, dir)).toEqual([])
   })
 
+  it("is stored when it changes a file only with a shell command, and not when that command is a git pull", async () => {
+    const box = sandbox()
+    const dir = box.repo("app")
+    await box.run(["watch", dir])
+    const agent = transcript(box.home, dir)
+    agent.prompt("Bring it up to date.")
+    agent.bash("git pull || true", { named: [join(dir, "README.md")] })
+    await hookFor(box, agent)
+    expect(sessionsOf(box, dir)).toEqual([])
+
+    agent.bash("rm README.md", { deleted: [join(dir, "README.md")] })
+    await hookFor(box, agent)
+    expect(sessionsOf(box, dir)).toEqual([agent.id])
+  })
+
   it("is not stored when it edits nothing", async () => {
     const box = sandbox()
     const dir = box.repo("app")
@@ -198,7 +213,7 @@ describe("a real Session (trimmed, scrubbed fixtures)", () => {
     const rows = indexRows(index)
     const turns = rows.turns!.map((row) => JSON.parse(row))
     expect(turns.map(({ run, turn }) => `${run || "main"} ${turn}`).sort()).toEqual(["agent-afixture00000001 1", "main 1", "main 2"])
-    const edited = rows.tool_calls!.flatMap((row) => JSON.parse(row).file ?? [])
+    const edited = rows.edits!.map((row) => JSON.parse(row).file)
     expect(edited.sort()).toEqual(
       [join(folders.repo, "README.md"), join(folders.repo, "src/new.ts"), join(folders.subagent, "README.md"), join(folders.subagent, "src/new.ts")].sort()
     )

@@ -23,10 +23,10 @@ import {
 } from "./claude-code.ts"
 import type { GitHub, PullRequest } from "./github.ts"
 import { hook } from "./hook.ts"
-import { hunksOf, type TurnEdit, writersOf } from "./linker.ts"
+import { hunksOf, turnEditsIn, writersOf } from "./linker.ts"
 import { KINDS } from "./marks.ts"
-import { handle, type LoadableSession, loadableSessions, markByHand, rescan } from "./recorder.ts"
-import { blame, type Blamed, commitNamed, findRepo, realPath, type Repo } from "./repo.ts"
+import { handle, type LoadableSession, loadableSessions, markByHand, relink, rescan } from "./recorder.ts"
+import { blame, type Blamed, commitNamed, findRepo, memo, realPath, type Repo } from "./repo.ts"
 import {
   type Answer,
   answerFor,
@@ -97,6 +97,8 @@ export async function main(argv: string[], io: Io): Promise<Result> {
       return mark(argv.slice(1), io)
     case "rescan":
       return scanAgain(arg, io)
+    case "relink":
+      return linkAgain(arg, io)
     default:
       return { output: voice.usage(command), code: 1 }
   }
@@ -327,9 +329,13 @@ function mergedFrom({ home, repo }: Found, sha: string, originals: LinkedCommit[
   const commit = { sha, at, worktree: repo.folder, files: file === undefined ? [] : [file], from: [], sessions }
   if (file === undefined) return commit
   // An original may have been made in another worktree: its lines name each edit's file by its path in the repo.
-  const paths = new Map(originals.flatMap(({ hunks = [] }) => hunks.map((hunk) => [`${hunk.session} ${hunk.call}`, hunk.file] as const)))
+  const key = (session: string, call: string, path: string) => [session, call, path].join("\0")
+  const paths = new Map(
+    originals.flatMap(({ worktree, hunks = [] }) => hunks.map((hunk) => [key(hunk.session, hunk.call, join(worktree, hunk.file)), hunk.file] as const))
+  )
+  const real = memo(realPath)
   const edits = storedTurnEdits(home, repo, sessions).flatMap((edit) => {
-    const path = paths.get(`${edit.session} ${edit.call}`)
+    const path = paths.get(key(edit.session, edit.call, real(edit.file)))
     return path === undefined ? [] : { ...edit, file: join(repo.folder, path) }
   })
   return { ...commit, hunks: hunksOf(commit, linesAdded(repo.folder, sha, file), edits) }
@@ -399,11 +405,7 @@ function uncommitted(home: string, file: string, lines: string[], place: FileLin
   const source = currentSession(home, io.env)
   if (!source) return { output: voice.uncommittedNoSession(place), code: 0 }
   const { turns } = readSession(transcriptFiles(source))
-  const edits = turns.flatMap(({ run, turn, calls }) =>
-    calls.flatMap(({ id, file: edited, ended, added }): TurnEdit[] =>
-      edited && ended && added ? [{ session: source.session, run, turn, call: id, file: realPath(edited), at: ended, added }] : []
-    )
-  )
+  const edits = turnEditsIn(source.session, turns).map((edit) => ({ ...edit, file: realPath(edit.file) }))
   const edit = writersOf(file, lines, edits)[place.line - 1]
   const turn = edit && turns.find((each) => each.run === edit.run && each.turn === edit.turn)
   if (!edit || !turn) return { output: voice.uncommittedNotWritten(place, source.session), code: 0 }
@@ -456,6 +458,13 @@ function scanAgain(folder: string | undefined, io: Io): Result {
   if ("code" in found) return found
   const { marks, sessions } = rescan(found.home, found.repo)
   return { output: voice.rescanned(found.repo.name, marks, sessions), code: 0 }
+}
+
+/** Links the lines of every linked commit of the Repo that holds `folder` (the cwd by default) to their Turns again. */
+function linkAgain(folder: string | undefined, io: Io): Result {
+  const found = repoArgument("relink", folder, io)
+  if ("code" in found) return found
+  return { output: voice.relinked(found.repo.name, relink(found.home, found.repo)), code: 0 }
 }
 
 /**

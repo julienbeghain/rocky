@@ -4,6 +4,7 @@
 import { lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, statSync, writeFileSync } from "node:fs"
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path"
 
+import { bringsContent } from "./git-commands.ts"
 import { isSecretFile, namesSecretFile, printsSecrets } from "./sources.ts"
 
 /** The Claude Code hook events rocky listens to, and the `rocky hook` event each one runs. */
@@ -301,8 +302,8 @@ function completeLines(file: string): Buffer {
 /**
  * A tool the agent called in a Turn: when it called it (`at`), when the result
  * came back, or when a background call was over or stopped (`ended`), what it
- * acted on (`input`, such as a file or a command), the file it edited, if it
- * edited one, with the lines it `added`, and what it ran, if it ran Bash.
+ * acted on (`input`, such as a file or a command), the files it changed
+ * (`edits`), and what it ran, if it ran Bash.
  */
 export type ToolCall = {
   id: string
@@ -310,10 +311,12 @@ export type ToolCall = {
   ended: string | null
   tool: string
   input: string
-  file: string | null
-  added: string[] | null
+  edits: FileEdit[]
   bash: BashRun | null
 }
+
+/** A file that a tool call changed, with the lines it `added`, if any. */
+export type FileEdit = { file: string; added: string[] }
 
 /**
  * A Bash call's command, the folder it started in, what it printed, and whether it
@@ -341,9 +344,10 @@ export type Session = { title: string | null; cwd: string | null; started: strin
 
 /**
  * Reads a Session from its Transcript files. A Turn starts at each prompt the
- * owner typed. An edit is an Edit or Write call whose result is not an error:
- * a Subagent run's lines carry no patch record (`toolUseResult`), so the file
- * comes from the call's own `file_path`.
+ * owner typed. An edit is an Edit or Write call whose result is not an error, or
+ * a file that a Bash call changed. A Subagent run's lines carry no record of a
+ * change (`toolUseResult`): the file of an Edit or Write comes from the call's own
+ * `file_path`, and nothing says what its Bash calls changed.
  */
 export function readSession(files: TranscriptFile[]): Session {
   const session: Session = { title: null, cwd: null, started: null, ended: null, turns: [] }
@@ -405,7 +409,7 @@ function titleOf(entries: Record<string, unknown>[]): string | null {
  * Write call names and the lines its input adds, and the task a TaskStop call `stops`.
  */
 type Waiting = Map<string, WaitingCall>
-type WaitingCall = { call: ToolCall; edit: { file: string; added: string[] } | null; stops: string | null }
+type WaitingCall = { call: ToolCall; edit: FileEdit | null; stops: string | null }
 
 /** When background work ended, by the id of its tool call or of its task: the first notice that it is over, or the TaskStop call that stopped it. */
 type Ends = Map<string, string>
@@ -441,7 +445,7 @@ function addCall(block: ToolUse, turn: Turn, entry: Record<string, unknown>, wai
   const { command, run_in_background: background, task_id: task } = input
   const cwd = cwdOf(entry)
   const bash = block.name === "Bash" && typeof command === "string" ? { command, cwd, output: "", background: background === true, task: null } : null
-  const call: ToolCall = { id: block.id, at: timestamp(entry), ended: null, tool: block.name, input: inputOf(input, cwd), file: null, added: null, bash }
+  const call: ToolCall = { id: block.id, at: timestamp(entry), ended: null, tool: block.name, input: inputOf(input, cwd), edits: [], bash }
   turn.work.push(call)
   turn.calls.push(call)
   const stops = call.tool === "TaskStop" && typeof task === "string" ? task : null
@@ -519,16 +523,19 @@ function addResults(content: unknown, entry: Record<string, unknown>, waiting: W
 
 /**
  * Ends a call with its result: an Edit or Write call without an error gets its
- * file and the lines it added, and a Bash call what it printed, even when it failed. A background call
+ * file and the lines it added, and a Bash call the files it changed and what it printed, even when it failed. A background call
  * goes on after its result, unless it failed. A TaskStop call without an error ends the task it names.
  */
 function addResult({ call, edit, stops }: WaitingCall, block: Record<string, unknown>, entry: Record<string, unknown>, ends: Ends): void {
   const failed = block.is_error === true
   if (!failed) {
-    if (edit) Object.assign(call, { file: edit.file, added: patched(call.tool, entry) ?? edit.added })
+    if (edit) call.edits = [{ file: edit.file, added: patched(call.tool, entry) ?? edit.added }]
     if (stops) noteEnd(ends, stops, timestamp(entry))
   }
-  if (call.bash) addOutput(call.bash, block.content, entry, failed)
+  if (call.bash) {
+    call.edits = changedBy(call.bash, entry)
+    addOutput(call.bash, block.content, entry, failed)
+  }
   if (!call.bash?.background) call.ended = timestamp(entry)
 }
 
@@ -538,8 +545,33 @@ function addResult({ call, edit, stops }: WaitingCall, block: Record<string, unk
  */
 function patched(tool: string, { toolUseResult }: Record<string, unknown>): string[] | null {
   if (tool !== "Edit" || !isObject(toolUseResult) || !Array.isArray(toolUseResult.structuredPatch)) return null
-  const lines = toolUseResult.structuredPatch.flatMap((hunk) => (isObject(hunk) && Array.isArray(hunk.lines) ? hunk.lines : []))
+  return addedIn(toolUseResult.structuredPatch)
+}
+
+/** The lines that the hunks of a patch record add. */
+function addedIn(hunks: unknown[]): string[] {
+  const lines = hunks.flatMap((hunk) => (isObject(hunk) && Array.isArray(hunk.lines) ? hunk.lines : []))
   return lines.flatMap((line) => (typeof line === "string" && line.startsWith("+") ? line.slice(1) : []))
+}
+
+/**
+ * The files a Bash call changed, by the record Claude Code makes of them: it
+ * compares the folder before and after the command. It keeps the lines of a few
+ * files, and only the names of the others: the lines of the command itself, such as
+ * a script that holds a file's text, then stand for what it added. Content that git
+ * brought in, as a pull does, is not the agent's work: such a command changed nothing here.
+ */
+function changedBy({ command }: BashRun, { toolUseResult, bashEditDiff }: Record<string, unknown>): FileEdit[] {
+  // A failed call has its record beside its result, which is then only a text.
+  const diff = isObject(toolUseResult) ? toolUseResult.bashEditDiff : bashEditDiff
+  if (!isObject(diff) || bringsContent(command)) return []
+  const list = (value: unknown) => (Array.isArray(value) ? value : [])
+  const named = (files: unknown, added: string[]) => list(files).flatMap((file) => (typeof file === "string" ? [[file, added] as const] : []))
+  const patched = list(diff.files).flatMap((file) =>
+    isObject(file) && typeof file.filePath === "string" ? [[file.filePath, addedIn(list(file.hunks))] as const] : []
+  )
+  const edits = new Map([...named(diff.changedFiles, linesOf(command)), ...named(diff.deletedFiles, []), ...patched])
+  return [...edits].map(([file, added]) => ({ file, added }))
 }
 
 /** Keeps what a Bash call printed, and the task it goes on as in the background, unless it failed. */

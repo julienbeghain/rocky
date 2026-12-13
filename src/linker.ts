@@ -2,7 +2,8 @@
 // neither the repo nor the store.
 import { join, resolve } from "node:path"
 
-import type { ToolCall } from "./claude-code.ts"
+import type { ToolCall, Turn } from "./claude-code.ts"
+import { GIT_OPTIONS, WORD } from "./git-commands.ts"
 import type { Commit, Move } from "./watcher.ts"
 
 /**
@@ -12,9 +13,6 @@ import type { Commit, Move } from "./watcher.ts"
  */
 export type CommitRun = { from: string; to: string; folders: string[]; anywhere: boolean; shas: string[]; quiet: boolean }
 
-// A shell word: quoted, or up to the next space or operator.
-const WORD = String.raw`"[^"]*"|'[^']*'|(?:\\.|[^\s;&|()\\])+`
-const GIT_OPTIONS = String.raw`(?:\s+-C\s+(?<folder>${WORD})|\s+-c\s+(?:${WORD})|\s+--?[\w-]+(?:=(?:${WORD}))?)*`
 const CD_OR_COMMIT = new RegExp(String.raw`(?:^|[\s;&|(])(?:cd\s+(?<cd>${WORD})|git${GIT_OPTIONS}\s+commit(?![\w-]))`, "g")
 
 /** The commit run a tool call made, or null when it ran no `git commit`. `home` is what `~` stands for. A background call still at work ran until `now`. */
@@ -58,8 +56,22 @@ export function ranCommit(run: CommitRun, { sha, at }: Pick<Move, "sha" | "at">,
   return run.anywhere || run.folders.some((folder) => topOf.get(folder) === worktree)
 }
 
-/** A Session's edit of a file, by its real path, and when it was made. */
-export type Edit = { session: string; file: string; at: string }
+/**
+ * A Session's edit of a file, by its real path, and when it was made. One made by a
+ * shell command was made between `at`, when the command began, and `until`, when it
+ * was over: a commit that the same command made after it holds it.
+ */
+export type Edit = { session: string; file: string; at: string; until: string | null }
+
+/**
+ * Edits without those of a shell command that are not its own: Claude Code gives a
+ * command every change to a file while it ran, also one that an Edit or Write call
+ * made then, in any Session or Subagent run.
+ */
+function ownEdits<Kind extends Edit>(edits: Kind[]): Kind[] {
+  const direct = Map.groupBy(edits.filter(({ until }) => until === null), ({ file }) => file)
+  return edits.filter(({ file, at, until }) => until === null || !direct.get(file)?.some((other) => at <= other.at && other.at <= until))
+}
 
 /**
  * The Sessions with uncommitted edits, just before a commit, to the files it
@@ -68,7 +80,7 @@ export type Edit = { session: string; file: string; at: string }
  */
 export function withUncommittedEdits(commit: Commit, edits: Edit[], linkedTo: (session: string) => Commit[]): string[] {
   const files = pathsOf(commit)
-  const bySession = Map.groupBy(edits.filter(({ file, at }) => files.has(file) && second(at) <= commit.at), ({ session }) => session)
+  const bySession = Map.groupBy(ownEdits(edits.filter(({ file }) => files.has(file))).filter(({ at }) => second(at) <= commit.at), ({ session }) => session)
   return [...bySession].flatMap(([session, own]) => {
     const earlier = linkedTo(session).filter(({ sha, at }) => sha !== commit.sha && at <= commit.at)
     const committed = earlier.map((other) => ({ at: other.at, files: pathsOf(other) }))
@@ -80,8 +92,18 @@ function pathsOf({ worktree, files }: Commit): Set<string> {
   return new Set(files.map((file) => join(worktree, file)))
 }
 
-/** An Edit or Write call of a Session, in a Turn of its main Transcript (`run` null) or of a Subagent run, with the lines it added. */
+/** An edit that a tool call of a Session made, in a Turn of its main Transcript (`run` null) or of a Subagent run, with the lines it added. */
 export type TurnEdit = Edit & { run: string | null; turn: number; call: string; added: string[] }
+
+/** The edits made in a Session's Turns, with each file's path as the Transcript gives it. A call that is not over has none yet. */
+export function turnEditsIn(session: string, turns: Turn[]): TurnEdit[] {
+  return turns.flatMap(({ run, turn, calls }) =>
+    calls.flatMap(({ id, at, ended, bash, edits }) => {
+      const times = bash ? { at, until: ended } : { at: ended, until: null }
+      return ended && times.at ? edits.map((edit) => ({ session, run, turn, call: id, ...times, at: times.at!, ...edit })) : []
+    })
+  )
+}
 
 /** Lines a commit added to a file, by its path in the repo, from line `start` of its new content. */
 export type Added = { file: string; start: number; lines: string[] }
@@ -117,7 +139,7 @@ export function hunksOf(commit: Commit, added: Added[], edits: TurnEdit[]): Hunk
  * since, has none.
  */
 export function writersOf(file: string, lines: string[], edits: TurnEdit[]): (TurnEdit | undefined)[] {
-  const own = edits.filter((edit) => edit.file === file).toSorted((a, b) => a.at.localeCompare(b.at))
+  const own = ownEdits(edits.filter((edit) => edit.file === file)).toSorted((a, b) => a.at.localeCompare(b.at))
   const last = new Map(own.flatMap((edit) => edit.added.map((line) => [line, edit] as const)))
   const added = new Map(own.map((edit) => [edit, new Set(edit.added)]))
   let before: TurnEdit | undefined

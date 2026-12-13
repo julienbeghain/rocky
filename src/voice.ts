@@ -110,7 +110,7 @@ export const voice = {
     'rocky record [<repo folder>] --note "<note>", rocky pending [<repo folder>] [--record <session id>], ' +
     "rocky load [<repo folder>] [--since <YYYY-MM-DD>] [--all] [--yes], " +
     'rocky search "<text>" [--repo <repo folder>], ' +
-    "rocky reindex [<repo folder>], rocky forget <session> [<repo folder>] [--yes], " +
+    "rocky reindex [<repo folder>], rocky relink [<repo folder>], rocky forget <session> [<repo folder>] [--yes], " +
     "rocky mark <secret|personal|client> <text> [<repo folder>], rocky rescan [<repo folder>], rocky hook <event>.",
 
   hooksAdded: (file: string) => `Hooks added to ${file}.`,
@@ -234,6 +234,9 @@ export const voice = {
     unwatched: ({ name, folder }: Repo) => `rocky does not watch ${name}, so it records no new session there. To record them, run: rocky watch ${quoted(folder)}`,
   },
   reindexed: (name: string, sessions: number) => `Amaze! Index rebuilt for ${name}: ${counted(sessions, "session")}.`,
+  relinked: (name: string, { lines, before, commits, gone }: { lines: number; before: number; commits: number; gone: number }) =>
+    `Amaze! Linked the lines of ${counted(commits, "commit")} of ${name} again: ${counted(lines, "line")} ${lines === 1 ? "links" : "link"} to a Turn, ${before} did before.` +
+    (gone > 0 ? ` ${counted(gone, "commit")} ${gone === 1 ? "is in no clone any more, and keeps its links" : "are in no clone any more, and keep their links"}.` : ""),
   forgetWhich: () => "Forget which session, question? Run: rocky forget <session> [<repo folder>] [--yes].",
   forgetQuestion: (session: string, name: string, folder: string) =>
     `Forget session ${session} of ${name}, question? It deletes rocky's copy of its transcript, its Snapshots and their Notes, and its links to commits, for good. ` +
