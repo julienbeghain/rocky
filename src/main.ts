@@ -11,6 +11,7 @@ import {
   configEntries,
   currentSession,
   hasSkill,
+  keptSessions,
   missingHooks,
   ownersWords,
   readSession,
@@ -24,11 +25,13 @@ import type { GitHub, PullRequest } from "./github.ts"
 import { hook } from "./hook.ts"
 import { hunksOf, type TurnEdit, writersOf } from "./linker.ts"
 import { KINDS } from "./marks.ts"
-import { handle, markByHand, rescan } from "./recorder.ts"
+import { handle, type LoadableSession, loadableSessions, markByHand, rescan } from "./recorder.ts"
 import { blame, type Blamed, commitNamed, findRepo, realPath, type Repo } from "./repo.ts"
 import {
   type Answer,
+  answerFor,
   checkStores,
+  commitsLinkedTo,
   forget,
   hasSession,
   type LinkedCommit,
@@ -75,6 +78,8 @@ export async function main(argv: string[], io: Io): Promise<Result> {
       return record(argv.slice(1), io)
     case "pending":
       return pending(argv.slice(1), io)
+    case "load":
+      return load(argv.slice(1), io)
     case "log":
     case "petrova":
       return log(arg, io)
@@ -185,6 +190,9 @@ function snapshotByHand(command: "snapshot" | "record", folder: string | undefin
 
 const PENDING_DAYS = 30
 
+/** The time `days` days before now, as an ISO string. */
+const daysAgo = (days: number, env: Io["env"]) => new Date(Date.parse(now(env)) - days * 24 * 60 * 60 * 1000).toISOString()
+
 /**
  * Lists the unrecorded Sessions from the last 30 days of the Repo that holds the
  * folder named (the cwd by default), or records the one `--record` picks.
@@ -194,8 +202,7 @@ function pending(args: string[], io: Io): Result {
   if (!options || options.positionals.length > 1) return { output: voice.pendingUsage(), code: 1 }
   const found = repoArgument("pending", options.positionals[0], io)
   if ("code" in found) return found
-  const since = new Date(Date.parse(now(io.env)) - PENDING_DAYS * 24 * 60 * 60 * 1000).toISOString()
-  const sessions = pendingSessions(found.home, found.repo, since)
+  const sessions = pendingSessions(found.home, found.repo, daysAgo(PENDING_DAYS, io.env))
   if (options.values.record !== undefined) return recordPicked(options.values.record, sessions, found, io)
   if (sessions.length === 0) return { output: voice.nothingPending(found.repo.name, PENDING_DAYS), code: 0 }
   const how = sessions.some(({ gone }) => !gone) ? [voice.howToRecord(found.repo.folder)] : []
@@ -209,6 +216,55 @@ function recordPicked(id: string, sessions: ListedSession[], { home, repo }: { h
   if (picked.gone) return { output: voice.transcriptGone(id, picked.transcript), code: 1 }
   handle({ kind: "picked", session: id, transcript: picked.transcript, repo }, home, now(io.env))
   return { output: voice.sessionRecorded(id, repo.name), code: 0 }
+}
+
+/** Claude Code deletes a Transcript after 30 days, unless its settings say otherwise. */
+const KEPT_DAYS = 30
+
+/**
+ * Loads the Sessions Claude Code still keeps into the Repo that holds the folder
+ * named (the cwd by default): those that changed it and went on at `--since` (30
+ * days ago by default) or later, and with `--all` also those that only started in it. Without
+ * `--yes`, only lists them.
+ */
+function load(args: string[], io: Io): Result {
+  const flags = ["--all", "--yes"]
+  const options = parse(args.filter((arg) => !flags.includes(arg)), ["since"])
+  const since = options?.values.since === undefined ? daysAgo(KEPT_DAYS, io.env) : dayStart(options.values.since)
+  if (!options || !since || options.positionals.length > 1) return { output: voice.load.usage(), code: 1 }
+  const found = repoArgument("load", options.positionals[0], io)
+  if ("code" in found) return found
+  const { home, repo } = found
+  const loadable = loadableSessions(home, repo, keptSessions(home, io.env.CLAUDE_CONFIG_DIR, since), since, now(io.env))
+  const all = args.includes("--all")
+  const chosen = loadable.filter(({ changed }) => all || changed)
+  const left = loadable.length - chosen.length
+  if (chosen.length === 0) return { output: voice.load.nothing(repo.name, options.values.since ?? since.slice(0, "YYYY-MM-DD".length), left), code: 0 }
+  if (args.includes("--yes")) return loadSessions(found, chosen, io)
+  return { output: [...chosen.map(voice.load.entry), voice.load.question(repo, chosen.length, left, options.values.since, all)].join("\n"), code: 0 }
+}
+
+/** The start of a day given as YYYY-MM-DD, here, as an ISO string, or null when there is no such day. */
+function dayStart(day: string): string | null {
+  const [, year, month, date] = /^(\d{4})-(\d{2})-(\d{2})$/.exec(day) ?? []
+  const start = new Date(Number(year), Number(month) - 1, Number(date))
+  return start.getMonth() === Number(month) - 1 && start.getDate() === Number(date) ? start.toISOString() : null
+}
+
+/** Records each of these Sessions in a Repo, with its links to commits. One that fails does not stop the others. */
+function loadSessions({ home, repo }: Found, sessions: LoadableSession[], io: Io): Result {
+  const failed = sessions.flatMap(({ id, transcript }) => {
+    try {
+      handle({ kind: "picked", session: id, transcript, repo }, home, now(io.env))
+      return []
+    } catch (error) {
+      return voice.load.failed(id, error)
+    }
+  })
+  const stored = sessions.filter(({ id }) => hasSession(home, repo, id))
+  const commits = new Set(stored.flatMap(({ id }) => commitsLinkedTo(home, repo, id).map(({ sha }) => sha)))
+  const unwatched = answerFor(home, repo) === "watch" ? [] : [voice.load.unwatched(repo)]
+  return { output: [voice.load.done(repo.name, stored.length, commits.size), ...failed, ...unwatched].join("\n"), code: failed.length > 0 ? 1 : 0 }
 }
 
 /** Lists the Snapshots of the Repo that holds `folder` (the cwd by default), in time order, with their Notes and their Sessions' Transcripts. */
