@@ -67,17 +67,18 @@ export function memo<T>(find: (key: string) => T): (key: string) => T {
   }
 }
 
-/** The worktrees of the clones that hold `folders`: each one's top folder, once. */
-export function worktreesOf(folders: Iterable<string>): string[] {
-  const worktrees = new Set<string>()
+/** The clones that hold `folders`, once each: the top folder of each of its worktrees. */
+export function clonesOf(folders: Iterable<string>): string[][] {
+  const clones: string[][] = []
   for (const folder of folders) {
-    if (worktrees.has(folder)) continue
+    if (clones.some((worktrees) => worktrees.includes(folder))) continue
     const lines = git(folder, "worktree", "list", "--porcelain")?.split("\n") ?? []
     const listed = lines.flatMap((line) => (line.startsWith("worktree ") ? line.slice("worktree ".length) : []))
     // A worktree whose folder was deleted stays listed until git prunes it.
-    for (const worktree of listed.filter((path) => existsSync(path))) worktrees.add(realpathSync(worktree))
+    const worktrees = [...new Set(listed.filter((path) => existsSync(path)).map((path) => realpathSync(path)))]
+    if (worktrees.length > 0 && !clones.some(([first]) => first === worktrees[0])) clones.push(worktrees)
   }
-  return [...worktrees]
+  return clones
 }
 
 /** The top folder of the clone or worktree that holds `folder`. */

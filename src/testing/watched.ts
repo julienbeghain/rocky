@@ -22,7 +22,7 @@ export async function watched() {
     /** A new Session, started in `cwd`. */
     session: (cwd = dir) => transcript(box.home, cwd, undefined, clock),
     /** The Session edits a file for real, and its Transcript says so. */
-    edit(session: ReturnType<typeof transcript>, file: string, content: string) {
+    edit(session: Pick<ReturnType<typeof transcript>, "write">, file: string, content: string) {
       writeFileSync(file, content)
       session.write(file, content)
     },

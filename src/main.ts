@@ -365,7 +365,7 @@ function mergedFrom({ home, repo }: Found, sha: string, originals: LinkedCommit[
   })
   const calls = new Set(originals.flatMap(({ hunks = [] }) => hunks.map(({ session, call }) => key(session, call, ""))))
   const scripts = work.scripts.filter(({ session, call }) => calls.has(key(session, call, "")))
-  return { ...commit, hunks: hunksOf(commit, linesAdded(repo.folder, sha, file), { edits, scripts }) }
+  return { ...commit, hunks: hunksOf(commit, linesAdded(repo.folder, sha, [file]), { edits, scripts }) }
 }
 
 /**

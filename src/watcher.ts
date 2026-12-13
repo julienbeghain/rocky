@@ -1,6 +1,7 @@
 // The commit watcher: reads the reflog of each worktree's HEAD, which says every
-// move HEAD made, and finds the commits made since rocky last looked. It only
-// reads the repo.
+// move HEAD made, and finds the commits made since rocky last looked. A worktree
+// takes that reflog with it when it is removed: the reflogs of the branches then
+// still show its commits. It only reads the repo.
 import { readFileSync } from "node:fs"
 import { join } from "node:path"
 
@@ -20,16 +21,29 @@ type Reset = { from: string; to: string; at: string }
 /**
  * A commit the watcher found, with the branch it was made on, and the resets
  * before it in its worktree. It is not `made` when a rebase only copied it: it then holds no new work.
+ * git reads it in `folder`: its worktree, or another one of the clone when that one is gone.
  */
-export type SeenCommit = Commit & { made: boolean; branch: string | null; resets: Reset[] }
+export type SeenCommit = Commit & { folder: string; made: boolean; branch: string | null; resets: Reset[] }
 
 /** Every move of a worktree's HEAD that its reflog still holds, oldest first. */
 export function movesOf(worktree: string): Move[] {
-  const lines = git(worktree, "log", "-g", "--no-show-signature", "--date=unix", "--format=%H%x00%gd%x00%gs", "HEAD")?.split("\n") ?? []
+  return reflogs(worktree, "HEAD").map(({ move }) => move)
+}
+
+/** Every move of each branch of a clone that the branch's own reflog still holds, oldest first, by the branch's name. */
+export function branchMovesOf(folder: string): Map<string, Move[]> {
+  const byRef = Map.groupBy(reflogs(folder, "--branches"), ({ ref }) => ref.replace("refs/heads/", ""))
+  return new Map([...byRef].map(([branch, moves]) => [branch, moves.map(({ move }) => move)]))
+}
+
+/** The moves in the reflogs of some refs, oldest first for each. */
+function reflogs(folder: string, refs: string): { ref: string; move: Move }[] {
+  const lines = git(folder, "log", "-g", "--no-show-signature", "--date=unix", "--format=%H%x00%gD%x00%gs", refs)?.split("\n") ?? []
   return lines.reverse().map((line) => {
     const [sha = "", selector = "", message = ""] = line.split("\0")
+    const [, ref = "", time] = /^(.*)@\{(\d+)\}$/.exec(selector) ?? []
     const [action = "", ...detail] = message.split(": ")
-    return { sha, at: new Date(Number(/\{(\d+)\}/.exec(selector)?.[1]) * 1000).toISOString(), action, detail: detail.join(": ") }
+    return { ref, move: { sha, at: new Date(Number(time) * 1000).toISOString(), action, detail: detail.join(": ") } }
   })
 }
 
@@ -41,14 +55,25 @@ export function madeCommit({ action }: Move): boolean {
 /** The commits that the moves `isNew` accepts made in a worktree, oldest first. Those a rebase rewrites come when its steps end. */
 export function commitsSeen(worktree: string, moves: Move[], isNew: (move: Move, index: number) => boolean): SeenCommit[] {
   const seen = moves.flatMap((move, i) => {
-    const { sha, at, action } = move
-    const from = action === "commit (amend)" ? moves.slice(i - 1, i).map((old) => old.sha) : []
-    const made =
-      madeCommit(move) && isNew(move, i) ? [{ sha, at, made: true, branch: branchAfter(moves, i, worktree), from, resets: resetsIn(moves.slice(0, i)) }] : []
+    const made = madeCommit(move) && isNew(move, i) ? [{ ...madeAt(moves, i), branch: branchAfter(moves, i, worktree) }] : []
     return [...made, ...rebasedBy(worktree, moves, i, isNew).map((rewrite) => ({ ...rewrite, made: false, branch: null, resets: [] }))]
   })
   const files = filesOf(worktree, seen.map(({ sha }) => sha))
-  return seen.map((commit) => ({ ...commit, worktree, files: files.get(commit.sha) ?? [] }))
+  return seen.map((commit) => ({ ...commit, worktree, folder: worktree, files: files.get(commit.sha) ?? [] }))
+}
+
+/** The commits that the moves `isNew` accepts made on a branch, oldest first. Its reflog does not say in which worktree. */
+export function commitsOn(branch: string, folder: string, moves: Move[], isNew: (move: Move, index: number) => boolean): Omit<SeenCommit, "worktree">[] {
+  const seen = moves.flatMap((move, i) => (madeCommit(move) && isNew(move, i) ? [madeAt(moves, i)] : []))
+  const files = filesOf(folder, seen.map(({ sha }) => sha))
+  return seen.map((commit) => ({ ...commit, branch, folder, files: files.get(commit.sha) ?? [] }))
+}
+
+/** The commit that the move at `i` made, with the one it amends, and the resets before it. */
+function madeAt(moves: Move[], i: number): Pick<SeenCommit, "sha" | "at" | "from" | "resets"> & { made: true } {
+  const { sha, at, action } = moves[i]!
+  const from = action === "commit (amend)" ? moves.slice(i - 1, i).map((old) => old.sha) : []
+  return { sha, at, made: true, from, resets: resetsIn(moves.slice(0, i)) }
 }
 
 /** The resets among a worktree's moves that left a commit for another: `git reset` alone only unstages. */
@@ -80,17 +105,17 @@ export function inOneOrder(seen: SeenCommit[][]): SeenCommit[] {
  * It is not undone while `commit` or a branch holds it, as when another reset put it back.
  */
 export function stillHeld(linked: Commit[], commit: SeenCommit): Commit[] {
-  const { sha, worktree, files, resets } = commit
+  const { sha, worktree, folder, files, resets } = commit
   const shared = linked.filter((other) => other.worktree === worktree && other.files.some((file) => files.includes(file)))
   if (shared.length === 0) return linked
   const later = resets.filter(({ at }) => shared.some((other) => other.at <= at))
   const undoings = later.map((reset) => {
     const { from, to } = reset
-    const undone = new Set(git(worktree, "rev-list", from, `^${to}`)?.split("\n"))
+    const undone = new Set(git(folder, "rev-list", from, `^${to}`)?.split("\n"))
     // A Set also goes through what is added on the way.
     for (const newer of undone) for (const old of linked.find((other) => other.sha === newer)?.from ?? []) undone.add(old)
-    const gone = notHeld(worktree, shared.filter((other) => undone.has(other.sha)), sha)
-    return { gone, putBack: gone.length > 0 ? files.filter((file) => putsBack(worktree, file, sha, reset)) : [] }
+    const gone = notHeld(folder, shared.filter((other) => undone.has(other.sha)), sha)
+    return { gone, putBack: gone.length > 0 ? files.filter((file) => putsBack(folder, file, sha, reset)) : [] }
   })
   return linked.map((other) => {
     const letGo = undoings.flatMap(({ gone, putBack }) => (gone.includes(other) ? putBack : []))
@@ -118,9 +143,13 @@ function contentPut(worktree: string, file: string, ...commits: string[]): strin
   return [...(id ? [id] : []), ...hunks.join("").split("\n").filter((line) => /^\+.*\w/.test(line))]
 }
 
-/** The lines a commit added to a file, by its path in the repo, in runs, each from its line in the new content. A merge adds none. */
-export function linesAdded(worktree: string, sha: string, file: string): Added[] {
-  return runsIn(file, patchOf(worktree, file, sha))
+/** The lines a commit added to some of its files, by their paths in the repo, in runs, each from its line in the new content. A merge adds none. */
+export function linesAdded(worktree: string, sha: string, files: string[]): Added[] {
+  if (files.length === 0) return []
+  // One call for all: git gives the patches in the order of the files, as it listed them.
+  const patches = patchesOf(worktree, files, sha)?.split(/^(?=diff --git )/m) ?? []
+  if (patches.length === files.length) return files.flatMap((file, i) => runsIn(file, hunksOf(patches[i]!)))
+  return files.flatMap((file) => runsIn(file, patchOf(worktree, file, sha)))
 }
 
 /** The lines that the files `isWanted` accepts have in a worktree and not in its last commit, in runs: those of a new file that git does not ignore too. */
@@ -157,7 +186,11 @@ const PATCH = ["-p", "-U0", "--full-index", "--no-renames", "--no-ext-diff", "--
 
 /** The patch of a file in a commit, or between two: its header, then each hunk. */
 function patchOf(worktree: string, file: string, ...commits: string[]): string[] {
-  return hunksOf(git(worktree, "--literal-pathspecs", "diff-tree", "-r", "--root", "--no-commit-id", ...PATCH, ...commits, "--", file))
+  return hunksOf(patchesOf(worktree, [file], ...commits))
+}
+
+function patchesOf(worktree: string, files: string[], ...commits: string[]): string | null {
+  return git(worktree, "--literal-pathspecs", "diff-tree", "-r", "--root", "--no-commit-id", ...PATCH, ...commits, "--", ...files)
 }
 
 /** A patch's header, then each of its hunks. */
