@@ -65,7 +65,7 @@ A **Snapshot**'s place in a **Repo**'s history: the commit it was taken on, its 
 _Avoid_: Empty commit, marker commit
 
 **Script**:
-A shell command of several lines for which the agent kept no record of the files it changed. rocky knows what it may have written only from its own text.
+A shell command of several lines for which the agent kept no record of the files it changed. rocky knows what it wrote only when git shows lines that its own text holds.
 _Avoid_: Bash edit, heredoc
 
 **Link**:
