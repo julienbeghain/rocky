@@ -1,6 +1,9 @@
 // What a rebase rewrote. The reflog gives the new commits, one step at a time,
 // and not the old commit each one comes from, so this pairs them.
-import { git } from "./repo.ts"
+import { existsSync, readFileSync } from "node:fs"
+import { join } from "node:path"
+
+import { git, gitLayout, isReftable } from "./repo.ts"
 import type { Move } from "./watcher.ts"
 
 /** A commit a rebase made, with the commits it rewrites. */
@@ -49,9 +52,36 @@ export function rewritesOf(worktree: string, rebase: { before?: Move; start: Mov
 function oldTip(worktree: string, finish: Move | undefined): string | undefined {
   const branch = finish && /^returning to (refs\/heads\/.+)$/.exec(finish.detail)?.[1]
   if (!branch) return undefined
+  const direct = oldTipFromReflog(worktree, branch, finish.sha)
+  if (direct !== null) return direct
   const moves = git(worktree, "log", "-g", "--no-show-signature", "--format=%H %gs", branch)?.split("\n") ?? []
   const end = moves.findIndex((line) => line.startsWith(finish.sha) && line.includes("(finish): "))
   return end < 0 ? undefined : moves[end + 1]?.split(" ")[0]
+}
+
+function oldTipFromReflog(worktree: string, branch: string, finishSha: string): string | undefined | null {
+  const layout = gitLayout(worktree)
+  if (!layout || isReftable(layout.commonDir)) return null
+  const file = join(layout.commonDir, "logs", branch)
+  if (!existsSync(file)) return null
+  try {
+    const lines = readFileSync(file, "utf8").split("\n").filter(Boolean)
+    const idx = lines.findLastIndex((line) => isFinishEntry(line, finishSha))
+    return idx > 0 ? newShaOf(lines[idx - 1]!) : undefined
+  } catch {
+    return null
+  }
+}
+
+function isFinishEntry(line: string, finishSha: string): boolean {
+  const tab = line.indexOf("\t")
+  return tab >= 0 && newShaOf(line.slice(0, tab)) === finishSha && line.slice(tab + 1).includes("(finish): ")
+}
+
+function newShaOf(left: string): string | undefined {
+  const sp1 = left.indexOf(" ")
+  const sp2 = sp1 >= 0 ? left.indexOf(" ", sp1 + 1) : -1
+  return sp2 > sp1 ? left.slice(sp1 + 1, sp2) : undefined
 }
 
 function infoOf(worktree: string, ...commits: string[]): Info[] {

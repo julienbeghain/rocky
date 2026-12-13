@@ -30,7 +30,7 @@
 import { readdirSync, readFileSync, statSync } from "node:fs"
 import { dirname, join } from "node:path"
 
-import { git, memo } from "./repo.ts"
+import { git, gitLayout, memo } from "./repo.ts"
 import { isFillInValue, isRandomLooking, namesCredential } from "./secrets.ts"
 
 const ENV_FILE = /^\.env(?:\.[\w.-]+)?$/
@@ -64,13 +64,29 @@ function envFiles(worktrees: string[]): string[] {
   )
 }
 
+const foldersCache = new Map<string, string[]>()
+
 function foldersIn(worktree: string): string[] {
+  const layout = gitLayout(worktree)
+  let cacheKey: string | null = null
+  if (layout) {
+    const indexStat = statSync(join(layout.gitDir, "index"), { throwIfNoEntry: false })
+    if (!indexStat) return ["."]
+    cacheKey = `${layout.gitDir}\0${indexStat.ino}\0${indexStat.mtimeMs}\0${indexStat.size}`
+    const cached = foldersCache.get(cacheKey)
+    if (cached) return cached
+  }
   const folders = new Set(["."])
   const add = memo((folder: string) => {
     for (let at = folder; !folders.has(at); at = dirname(at)) folders.add(at)
   })
   for (const file of git(worktree, "ls-files", "-z")?.split("\0") ?? []) add(dirname(file))
-  return [...folders]
+  const result = [...folders]
+  if (cacheKey) {
+    if (foldersCache.size >= 1024) foldersCache.clear()
+    foldersCache.set(cacheKey, result)
+  }
+  return result
 }
 
 function namesIn(folder: string): string[] {
