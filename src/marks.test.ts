@@ -4,6 +4,7 @@ import { gunzipSync } from "node:zlib"
 
 import { describe, expect, it } from "vitest"
 
+import { envValues } from "./env-values.ts"
 import { hookFor, type Sandbox, sandbox, storeOf, unzipped } from "./testing/harness.ts"
 import { transcript } from "./testing/transcript.ts"
 
@@ -213,5 +214,18 @@ describe("rocky rescan", () => {
     await box.run(["rescan", dir])
 
     expect(marked(box, dir, session.id)).toEqual(["personal: grace@hailmary.org"])
+  })
+
+  it("does not reuse cached tracked folders across folders that share a git dir", () => {
+    const box = sandbox()
+    const dir = box.repo("app")
+    box.write("app/sub-a/a.ts", "export const a = 1\n")
+    box.write("app/sub-b/b.ts", "export const b = 2\n")
+    box.git(dir, "add", ".")
+    box.git(dir, "commit", "--quiet", "-m", "add subfolders")
+    box.write("app/sub-b/.env", "APP_SECRET_TOKEN=supersecretvalue123456\n")
+
+    expect(envValues([join(dir, "sub-a")])).toEqual([])
+    expect(envValues([dir])).toEqual(["supersecretvalue123456"])
   })
 })

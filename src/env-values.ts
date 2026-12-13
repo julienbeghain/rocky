@@ -72,7 +72,7 @@ function foldersIn(worktree: string): string[] {
   if (layout) {
     const indexStat = statSync(join(layout.gitDir, "index"), { throwIfNoEntry: false })
     if (!indexStat) return ["."]
-    cacheKey = `${layout.gitDir}\0${indexStat.ino}\0${indexStat.mtimeMs}\0${indexStat.size}`
+    cacheKey = `${worktree}\0${layout.gitDir}\0${indexStat.ino}\0${indexStat.mtimeMs}\0${indexStat.size}`
     const cached = foldersCache.get(cacheKey)
     if (cached) return cached
   }

@@ -95,8 +95,8 @@ const SCAN_PASSES: ScanPass[] = [
   { by: "cut-token", minLen: 10, run: cutTokens },
   { by: "keychain-password", minLen: 29, hint: (t) => t.includes("security"), run: keychainPasswords },
   { by: "header-credentials", minLen: 14, hint: (t) => t.includes("Basic") || t.includes("Bearer"), run: headerCredentials },
-  { by: "credentialed-uri", minLen: 12, hint: (t) => t.includes("://") && t.includes("@"), run: credentialedUris },
-  { by: "shell-stdin", minLen: 25, hint: (t) => t.includes("|") && /printf/i.test(t), run: shellStdinSecrets },
+  { by: "credentialed-uri", minLen: 9, hint: (t) => t.includes("://") && t.includes("@"), run: credentialedUris },
+  { by: "shell-stdin", minLen: 21, hint: (t) => t.includes("|") && /printf/i.test(t), run: shellStdinSecrets },
 ]
 
 function scan(text: string, includeEntropy: boolean): Found[] {

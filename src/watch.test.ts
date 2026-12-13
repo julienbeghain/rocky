@@ -184,4 +184,19 @@ describe("a Repo", () => {
     expect(readdirSync(join(home, STORES))).toEqual([root])
     expect(JSON.parse(read(`${STORES}/${root}/repo.json`)).answer).toBe("watch")
   })
+
+  it("names a Repo with no origin after its first remote in sorted order", async () => {
+    const { home, run, repo, git, read } = sandbox()
+    const dir = repo("app")
+    git(dir, "remote", "add", "zeta", "https://example.com/org/zeta.git")
+    git(dir, "remote", "add", "alpha", "https://example.com/org/alpha.git")
+
+    expect(await run(["watch", dir])).toEqual({ output: "You sleep. I watch. (alpha)", code: 0 })
+    const root = git(dir, "rev-list", "--max-parents=0", "HEAD")
+    expect(JSON.parse(read(`${STORES}/${root}/repo.json`))).toEqual({
+      name: "alpha",
+      remote: "https://example.com/org/alpha.git",
+      answer: "watch",
+    })
+  })
 })

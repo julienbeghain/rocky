@@ -478,6 +478,25 @@ describe("a commit made from a terminal", () => {
     expect(await show(head())).not.toContain(other.id)
   })
 
+  it("links a commit made in a worktree created with worktree.useRelativePaths=true", async () => {
+    const { box, dir, git, agent, session, edit, show, head } = await withUncommittedEdit()
+    git(dir, "config", "worktree.useRelativePaths", "true")
+    const side = join(dir, ".claude/worktrees/side")
+    git(dir, "worktree", "add", "-b", "side", side)
+    const other = session(side)
+    other.prompt("Make it say farewell, on a relative worktree.")
+    edit(other, join(side, "README.md"), "farewell\n")
+    await hookFor(box, other)
+    git(side, "commit", "-am", "Say farewell")
+
+    // Running the hook from the main worktree must still discover `side` through its relative gitdir file.
+    await hookFor(box, agent)
+
+    expect(await show(head(side))).toContain(other.id)
+    const linked = JSON.parse(readFileSync(join(storeOf(box, dir), "commits", `${head(side)}.json`), "utf8"))
+    expect(linked.worktree).toBe(box.git(side, "rev-parse", "--show-toplevel"))
+  })
+
   it.each([
     ["--soft", "and made again as it was", "goodbye\n", "goodbye\n"],
     ["--mixed", "and made again as it was", "goodbye\n", "goodbye\n"],

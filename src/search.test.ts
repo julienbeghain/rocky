@@ -1,3 +1,4 @@
+import { spawnSync } from "node:child_process"
 import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 
@@ -292,6 +293,36 @@ describe("rocky search", () => {
     expect(await search("goodbye")).toEqual(before)
 
     expect(logged(box)).toEqual(log)
+  })
+
+  it("recovers from a hot journal left by a killed write, in search and session-start", async () => {
+    const { box, dir, session: start, search } = await watched()
+    const agent = start()
+    await hookFor(box, agent)
+    const before = await search("goodbye")
+    const index = join(storeOf(box, dir), "index.sqlite")
+    const leaveHotJournal = () => {
+      spawnSync(process.execPath, [
+        "-e",
+        `const { DatabaseSync } = require("node:sqlite");
+         const db = new DatabaseSync(${JSON.stringify(index)});
+         db.exec("PRAGMA cache_size = 1");
+         db.exec("BEGIN IMMEDIATE");
+         const insert = db.prepare("INSERT INTO turns VALUES (?, '', ?, NULL, ?)");
+         for (let i = 100; i < 20100; i++) insert.run("killed-session", i, "x".repeat(200));
+         process.kill(process.pid, "SIGKILL");`,
+      ])
+      expect(existsSync(`${index}-journal`)).toBe(true)
+    }
+
+    leaveHotJournal()
+    expect(await search("goodbye")).toEqual(before)
+    expect(logged(box)).toEqual([])
+
+    leaveHotJournal()
+    await hookFor(box, start(), "session-start")
+    expect(await search("goodbye")).toEqual(before)
+    expect(logged(box)).toEqual([])
   })
 
   it("finds nothing, and stores nothing, in a Repo with no Session", async () => {

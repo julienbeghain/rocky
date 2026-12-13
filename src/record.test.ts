@@ -562,6 +562,16 @@ describe("rocky doctor, on the stores", () => {
     await box.run(["reindex", dir])
     expect(await box.run(["doctor"])).toEqual(WHOLE)
   })
+
+  it("stores a Session again on its next turn end after its folder was deleted by hand", async () => {
+    const { box, dir, store, sessions } = await recorded()
+    rmSync(join(store, "sessions", sessions[0].id), { recursive: true })
+    sessions[0].prompt("Continue after folder deletion.")
+
+    await hookFor(box, sessions[0])
+
+    expect(await box.run(["doctor"])).toEqual(WHOLE)
+  })
 })
 
 /** Changes a store's index behind rocky's back. */

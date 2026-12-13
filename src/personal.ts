@@ -51,7 +51,7 @@ const PERSONAL_RULES: PersonalRule[] = [
   // International, with separators or none. In a diff, +2026-11-06 is a date: a country code has at most 3 digits.
   {
     by: "phone",
-    minLen: 10,
+    minLen: 7,
     needsDigit: true,
     hint: (t) => t.includes("+"),
     pattern: /(?<![\w/+.-])\+(?:\d{9,15}|\d{4,6} \d{3} ?\d{3}|\d{1,3}(?:[ -]|[ -]?\(\d{1,4}\)[ -]?)\d{1,5}(?:[ -]\d{2,8}){1,5})(?![\w/]|[.-]\d)/g,
@@ -66,7 +66,7 @@ const PERSONAL_RULES: PersonalRule[] = [
   },
   {
     by: "phone",
-    minLen: 11,
+    minLen: 10,
     needsDigit: true,
     hint: (t) => t.includes("0"),
     pattern: /(?<![\w/+.-])(?:07\d{3} ?\d{3} ?\d{3}|\(?0[1-3]\d{1,3}\)? \d{3,4} ?\d{3,4})(?![\w/]|[.-]\d)/g,
