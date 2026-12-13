@@ -1,7 +1,7 @@
 // The detectors as an internal seam, for the shapes that are tedious through the
 // CLI. Every secret is made up, and put together from parts so that no scanner
 // takes this file for a leak.
-import { randomBytes } from "node:crypto"
+import { generateKeyPairSync, randomBytes } from "node:crypto"
 
 import { describe, expect, it } from "vitest"
 
@@ -18,6 +18,8 @@ const SWEPT = 100_000
  * hours.
  */
 const SECONDS_NOT_HOURS = 30_000
+const SLACK = ["https://hooks.slack.com", "services/T0ROCKY00/B0ROCKY00/aaaabbbbccccddddeeeeffff"].join("/")
+const BASIC = Buffer.from("rocky:hunter2hunter2").toString("base64")
 const pem = (name: string) => `-----${name} RSA PRIVATE KEY-----`
 
 /** What the detectors mark in one Transcript line, each as its kind and the bytes it covers. */
@@ -63,6 +65,22 @@ describe("a secret in a text", () => {
     ["a quoted password that holds the other quote", `userPassword: "it's 4 me"`, "it's 4 me"],
     ["a secret piped into a secret store", "printf 'hunter2' | npx wrangler secret put STRIPE_KEY", "hunter2"],
     ["a default in a shell expansion", "DB_PASSWORD=${X:-hunter2}", "${X:-hunter2}"],
+    ["a Keychain password on the command line", "security add-generic-password -a rocky -s app -w hunter2 -U", "hunter2"],
+    ["a quoted Keychain password", "security add-internet-password -s app -w 'open sesame'", "open sesame"],
+    ["a password that opens a Keychain", "security unlock-keychain -p hunter2 build.keychain", "hunter2"],
+    ["a Keychain password after a flag", "security -v add-internet-password -s app -w hunter2", "hunter2"],
+    ["a Slack webhook", `post to ${SLACK} now`, SLACK],
+    ["a DigitalOcean token", `${"dop_v1"}_${"a1b2c3d4".repeat(8)}`, `${"dop_v1"}_${"a1b2c3d4".repeat(8)}`],
+    ["Basic credentials with no header's name", `curl says Basic ${BASIC}`, BASIC],
+    ["a bearer token with no header's name", `send Bearer ${HEX} there`, HEX],
+    ["a Shopify token", `${"shpat"}_${HEX}`, `${"shpat"}_${HEX}`],
+    ["a Hugging Face token", `${"hf"}_${"aB3d".repeat(9)}`, `${"hf"}_${"aB3d".repeat(9)}`],
+    ["a SendGrid key", `${"SG"}.${"aB3d".repeat(5)}.${"eF6g".repeat(10)}`, `${"SG"}.${"aB3d".repeat(5)}.${"eF6g".repeat(10)}`],
+    ["a Google client secret", `${"GOCSPX"}-${"aB3d".repeat(7)}`, `${"GOCSPX"}-${"aB3d".repeat(7)}`],
+    ["a Telegram bot's token", `bot ${"123456789"}:${"AA"}${"aB3".repeat(11)}`, `${"123456789"}:${"AA"}${"aB3".repeat(11)}`],
+    ["a GitHub token cut short", `the token is ${"gho"}_a1b2c3d4e5`, `${"gho"}_a1b2c3d4e5`],
+    ["a Stripe key cut short before an ellipsis", `${"sk_live"}_a1b2c3…`, `${"sk_live"}_a1b2c3`],
+    ["a private key that was cut short", `${pem("BEGIN")}\nMIIabc/defghijklmn\nopqrstuvwxyzabcd`, `${pem("BEGIN")}\\nMIIabc/defghijklmn\\nopqrstuvwxyzabcd`],
   ])("is marked: %s", (_case, text, secret) => {
     expect(inText(text)).toEqual([`secret: ${secret}`])
   })
@@ -79,8 +97,33 @@ describe("a secret in a text", () => {
     ["a count of tests and a word that ends like a password", "pass: 12, tests_pass = 128, bypass=release12"],
     ["a page token", "next_page_token=abc123"],
     ["the shell's own folder", "env: host=mac user=grace PWD=/Users/grace/app7"],
+    ["a Keychain command with no password in it", "security add-generic-password -a rocky -s app -w \"$PASSWORD\""],
+    ["a Keychain command that makes its password", "security add-generic-password -s app -w $(openssl rand -hex 8)"],
+    ["the word Basic", "Basic internationalization support, and a Bearer authenticationheadervalue too"],
+    ["names that start like a token, at the end of a text", "see hf_transfer, npm_registry, sk-learn-contrib"],
+    ["a private key's first line alone", `grep -c "${pem("BEGIN")}" certs`],
   ])("is not seen in %s", (_case, text) => {
     expect(inText(text)).toEqual([])
+  })
+})
+
+describe("a private key without its BEGIN and END lines", () => {
+  const kinds = {
+    "RSA PKCS#8": () => generateKeyPairSync("rsa", { modulusLength: 2048 }).privateKey.export({ type: "pkcs8", format: "pem" }),
+    "RSA PKCS#1": () => generateKeyPairSync("rsa", { modulusLength: 2048 }).privateKey.export({ type: "pkcs1", format: "pem" }),
+    "EC PKCS#8": () => generateKeyPairSync("ec", { namedCurve: "P-256" }).privateKey.export({ type: "pkcs8", format: "pem" }),
+    "EC SEC1": () => generateKeyPairSync("ec", { namedCurve: "P-384" }).privateKey.export({ type: "sec1", format: "pem" }),
+    Ed25519: () => generateKeyPairSync("ed25519").privateKey.export({ type: "pkcs8", format: "pem" }),
+  }
+
+  it.each(Object.entries(kinds))("is marked in every line: %s", (name, make) => {
+    for (let i = 0; i < (name.startsWith("RSA") ? 5 : 200); i++) {
+      const body = String(make()).trim().split("\n").slice(1, -1)
+      const left = [body.join("\n"), body.join(String.raw`\n`), body.map((line, n) => `${n + 1}\t${line}`).join("\n"), body.map((line) => `+${line}`).join("\n")].map((text) =>
+        marksIn({ text: `key:\n${text}\nend` }).join(" ")
+      )
+      for (const marks of left) expect(body.filter((line) => !marks.includes(line))).toEqual([])
+    }
   })
 })
 
@@ -180,7 +223,7 @@ describe("a line", () => {
     ["after an open quote", 'api_key="', ""],
     ["between a URI and its host", "postgres://a:", "@db/x"],
   ])("of any repeated piece, %s, is scanned in step with its length", (_case, head, tail) => {
-    const starts = ["a", "eyJ", "pwd", "password", "api_key", "server", "jdbc:a", "redis://a", "Bearer a", "a@b", "+44 20", "-----BEGIN"]
+    const starts = ["a", "eyJ", "pwd", "password", "api_key", "server", "jdbc:a", "redis://a", "Bearer a", "a@b", "+44 20", "-----BEGIN", "-----BEGIN PRIVATE KEY-----", "MHcCAQEEI", "gho_a1b2c3d4", "Basic a", "Bearer a1", "SG.a", "security add-generic-password -w", "https://hooks.slack.com/services/a"]
     const ends = ["", " ", "=", "={;", "=\"", "='", ";", ":", "/", "@", ".", "-", "\\", "\n"]
     const took = (text: string) => {
       const start = performance.now()

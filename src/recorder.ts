@@ -6,7 +6,8 @@ import { dirname, join } from "node:path"
 
 import { type Opening, openingOf, readSession, type SessionEvent, type ToolCall, type TranscriptFile, transcriptFiles } from "./claude-code.ts"
 import { type CommitRun, commitRun, type Edit, type Hunk, hunksOf, ranCommit, second, type TurnEdit, withUncommittedEdits } from "./linker.ts"
-import { detector, type HandMark, handDetector } from "./marks.ts"
+import { envValues } from "./env-values.ts"
+import { type Detector, detector, type HandMark, handDetector } from "./marks.ts"
 import { anchorOf, findRepos, type FoundRepo, memo, realPath, type Repo, worktreesOf } from "./repo.ts"
 import {
   addHandMark,
@@ -227,14 +228,19 @@ function hunksIn(commit: Commit): (edits: TurnEdit[]) => Hunk[] {
 }
 
 /** Marks what is sensitive in what a Repo now holds of a Session and has not scanned yet. */
-function markNew(session: string, repo: Repo, home: string): void {
-  addMarks(home, repo, session, detector(clientRules(home), handMarks(home, repo)))
+function markNew(session: string, repo: FoundRepo, home: string): void {
+  addMarks(home, repo, session, detectorFor(home, repo), { bySource: true })
+}
+
+/** The current detectors for a Repo, with the values that the env files of its clones and worktrees hold now. */
+function detectorFor(home: string, repo: FoundRepo): Detector {
+  return detector(clientRules(home), handMarks(home, repo), envValues(knownWorktrees(home, repo)))
 }
 
 /** Scans every Session in a Repo's store again with the current detectors, and adds the marks they lack. */
 export function rescan(home: string, repo: Repo): { marks: number; sessions: number } {
-  const detect = detector(clientRules(home), handMarks(home, repo))
-  const added = sessionIds(home, repo).map((id) => addMarks(home, repo, id, detect, true).added)
+  const detect = detectorFor(home, findRepos([repo.folder])[0]!)
+  const added = sessionIds(home, repo).map((id) => addMarks(home, repo, id, detect, { again: true, bySource: true }).added)
   return { marks: added.reduce((sum, marks) => sum + marks, 0), sessions: added.length }
 }
 
@@ -245,6 +251,6 @@ export function rescan(home: string, repo: Repo): { marks: number; sessions: num
 export function markByHand(home: string, repo: Repo, mark: HandMark): { places: number; sessions: number } {
   addHandMark(home, repo, mark)
   const detect = handDetector([mark])
-  const places = sessionIds(home, repo).map((id) => addMarks(home, repo, id, detect, true).found)
+  const places = sessionIds(home, repo).map((id) => addMarks(home, repo, id, detect, { again: true }).found)
   return { places: places.reduce((sum, found) => sum + found, 0), sessions: places.filter((found) => found > 0).length }
 }

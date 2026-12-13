@@ -4,6 +4,8 @@
 import { lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, statSync, writeFileSync } from "node:fs"
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path"
 
+import { isSecretFile, namesSecretFile, printsSecrets } from "./sources.ts"
+
 /** The Claude Code hook events rocky listens to, and the `rocky hook` event each one runs. */
 const ROCKY_HOOKS = {
   SessionStart: "session-start",
@@ -581,4 +583,134 @@ function texts(content: unknown): string[] {
   if (typeof content === "string") return [content]
   if (!Array.isArray(content)) return []
   return content.flatMap((block) => (isObject(block) && block.type === "text" && typeof block.text === "string" ? [block.text] : []))
+}
+
+/** The texts in one Transcript file that came from a secret's source, by the place of their line in the file, from 0. */
+export type SecretTexts = Map<number, Set<string>>
+
+/** A tool call, with whether its own input says that its result holds secrets. `reads` names the outputs of other calls that it reads. */
+type SourceCall = { isSecret: boolean; reads: string[] }
+
+/**
+ * The texts in a Session's Transcript files that hold secrets because of where
+ * they came from, whatever they look like: the result of a tool call that prints
+ * secrets by design or reads a file that holds them, what it reads of such a call's
+ * output, what an agent writes to such a file, what a command the owner ran printed,
+ * and a file a prompt names. `files` gives each file's lines. A line can repeat
+ * a message, as the record of an API request does, so every message counts.
+ */
+export function secretTexts(files: string[][]): SecretTexts[] {
+  const entries = files.map((lines) => lines.flatMap((line, at) => (MAY_HOLD_SOURCE.test(line) ? parseLine(line).map((entry) => ({ entry, at })) : [])))
+  const isSecret = secretCalls(entries.flat().map(({ entry }) => entry))
+  return entries.map((inFile) => {
+    const found: SecretTexts = new Map()
+    let ownersCommand = false
+    for (const { entry, at } of inFile) {
+      const content = contentOf(entry)
+      const said = texts(content)
+      const commands = said.flatMap(ownersCommands)
+      if (commands.length > 0) ownersCommand = commands.some(printsSecrets)
+      const printed = ownersCommand ? said.filter((text) => text.includes("<bash-stdout>")) : []
+      const given = [...resultTexts(entry, content, isSecret), ...writtenTexts(content), ...attachedTexts(entry), ...printed]
+      if (given.length > 0) found.set(at, new Set(given))
+    }
+    return found
+  })
+}
+
+/** The lines worth reading for a source: JSON keeps these names as they are. */
+const MAY_HOLD_SOURCE = /"tool_use"|"tool_result"|<bash-|"attachment"/
+
+/** The commands the owner ran in a prompt. Found without a pattern: one over unclosed tags is quadratic. */
+function ownersCommands(text: string): string[] {
+  return text.split("<bash-input>").slice(1).flatMap((rest) => {
+    const end = rest.indexOf("</bash-input>")
+    return end === -1 ? [] : [rest.slice(0, end)]
+  })
+}
+
+/** Tells whether the result of a tool call, by its id, holds secrets. */
+function secretCalls(entries: Record<string, unknown>[]): (id: string) => boolean {
+  const calls = new Map<string, SourceCall>()
+  const writers = new Map<string, Set<string>>()
+  for (const entry of entries) {
+    const content = contentOf(entry)
+    for (const { id, name, input } of toolUses(content)) if (isObject(input)) calls.set(id, sourceCall(name, input))
+    for (const { id, block } of toolResults(content)) {
+      for (const output of [...texts(block.content).flatMap((text) => [...outputFiles(text), ...outputsSaid(text)]), ...taskIds(entry.toolUseResult)]) {
+        writers.set(output, (writers.get(output) ?? new Set()).add(id))
+      }
+    }
+  }
+  const known = new Map<string, boolean>()
+  const isSecret = (id: string): boolean => {
+    const call = calls.get(id)
+    if (!call || known.has(id)) return known.get(id) ?? false
+    // Set first, so that two calls that name each other's output end.
+    known.set(id, call.isSecret)
+    // With no call known to write an output, nothing says that it is safe.
+    const answer = call.isSecret || call.reads.some((output) => (writers.has(output) ? [...writers.get(output)!].some((writer) => writer !== id && isSecret(writer)) : true))
+    known.set(id, answer)
+    return answer
+  }
+  return isSecret
+}
+
+function sourceCall(tool: string, input: Record<string, unknown>): SourceCall {
+  const { command } = input
+  // TaskOutput and BashOutput read an output by its id; TaskStop takes one too, and reads nothing.
+  const ids = tool.endsWith("Output") ? [input.task_id, input.bash_id].filter((id) => typeof id === "string") : []
+  return {
+    isSecret: namesSecretFile(input) || (typeof command === "string" && printsSecrets(command)),
+    reads: [...ids, ...[input.file_path, input.path, command].filter((text) => typeof text === "string").flatMap(outputFiles)],
+  }
+}
+
+/** The ids of the outputs whose files a text names: a background call's, and one Claude Code saved because it was too long. */
+const outputFiles = (text: string): string[] => [...text.matchAll(/\/(?:tasks\/([\w-]{1,100})\.output\b|tool-results\/([\w-]{1,100})\.\w)/g)].map((match) => (match[1] ?? match[2])!)
+
+/** The ids of the background calls that a result says it started. */
+const outputsSaid = (text: string): string[] => [...text.matchAll(/(?:\bwith |\()ID: ([\w-]{1,100})/g)].map((match) => match[1]!)
+
+/** The ids that Claude Code's own record of a result gives to what goes on in the background. */
+function taskIds(record: unknown): string[] {
+  return isObject(record) ? [record.backgroundTaskId, record.agentId].filter((id) => typeof id === "string") : []
+}
+
+/** The texts of each result that holds secrets, in the message and in Claude Code's own record of it. */
+function resultTexts(entry: Record<string, unknown>, content: unknown, isSecret: (id: string) => boolean): string[] {
+  const results = toolResults(content).filter(({ id }) => isSecret(id))
+  return results.length === 0 ? [] : [...results.map(({ block }) => block.content), entry.toolUseResult].flatMap(stringsIn)
+}
+
+/** What an agent writes to a file that holds secrets. */
+function writtenTexts(content: unknown): string[] {
+  return toolUses(content).flatMap(({ name, input }) => {
+    if (!/^(?:Write|(?:Multi|Notebook)?Edit)$/.test(name) || !isObject(input) || !namesSecretFile(input)) return []
+    const { file_path: _, ...written } = input
+    return stringsIn(written)
+  })
+}
+
+/** The text of a secret file that Claude Code attached, because a prompt names it or because it changed. */
+function attachedTexts({ attachment }: Record<string, unknown>): string[] {
+  if (!isObject(attachment) || typeof attachment.filename !== "string" || !isSecretFile(attachment.filename)) return []
+  return [attachment.content, attachment.snippet].flatMap(stringsIn)
+}
+
+/** Fields that name or label a result and hold nothing of it. */
+const LABELS = new Set(["type", "filePath", "persistedOutputPath", "backgroundOutputPath", "backgroundTaskId", "agentId"])
+
+/** Every string with something in it that a value holds, at any depth, but for its labels. */
+function stringsIn(value: unknown): string[] {
+  if (typeof value === "string") return value.trim() === "" ? [] : [value]
+  if (Array.isArray(value)) return value.flatMap(stringsIn)
+  return isObject(value) ? Object.entries(value).flatMap(([name, held]) => (LABELS.has(name) ? [] : stringsIn(held))) : []
+}
+
+const contentOf = ({ message }: Record<string, unknown>): unknown => (isObject(message) ? message.content : undefined)
+
+function toolResults(content: unknown): { id: string; block: Record<string, unknown> }[] {
+  if (!Array.isArray(content)) return []
+  return content.filter(isObject).flatMap((block) => (block.type === "tool_result" && typeof block.tool_use_id === "string" ? [{ id: block.tool_use_id, block }] : []))
 }

@@ -24,6 +24,11 @@
 //   OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 //   SOFTWARE.
 //
+// The patterns from Threadbear (https://github.com/mikecann/threadbear, commit 32c3bd0,
+// file runner/src/redaction.ts) are under the same licence, Copyright (c) 2026 Mike Cann:
+// `PRIVATE_KEY_BODY`, `CUT_SHORT`, `KEYCHAIN_PASSWORD`, `BEARER`, and the rules of
+// `VENDOR_TOKENS` from Slack webhooks to Telegram.
+//
 // What differs from Entire:
 // - Entire also runs betterleaks, a Go library with several hundred vendor rules.
 //   `vendorTokens` and `looseCredentials` are rocky's own stand-in for it, for the
@@ -74,6 +79,10 @@ type Pass = [name: string, pass: (text: string) => Span[]]
 const KNOWN_SHAPES: Pass[] = [
   ["provider-token", providerTokens],
   ["vendor-token", vendorTokens],
+  ["private-key", privateKeyBodies],
+  ["cut-token", cutTokens],
+  ["keychain-password", keychainPasswords],
+  ["header-credentials", headerCredentials],
   ["credentialed-uri", credentialedUris],
   ["connection-string", connectionStrings],
   ["shell-stdin", shellStdinSecrets],
@@ -299,6 +308,13 @@ function namesPassword(key: string): boolean {
   return keyForms(key).some((form) => PASSWORD_WORD.test(form) || /(?:password|passwd|pwd)$/.test(form))
 }
 
+/** True when an env file's variable is named as a secret, whatever its prefix. */
+export const namesCredential = (name: string): boolean =>
+  isCredentialKey(name, true) || /(?:^|_)(?:secret|token|key|dsn)$/.test(camelForm(name))
+
+/** True for an env file's value that only stands where a secret would be. */
+export const isFillInValue = (name: string, value: string): boolean => !isRealValue(name, value)
+
 // Entropy
 
 const TOKEN = /[A-Za-z0-9+_=-]{10,}/g
@@ -327,6 +343,10 @@ function entropy(text: string): number {
 }
 
 const isRandom = (text: string) => entropy(text) > ENTROPY_THRESHOLD
+
+/** True for a value that could be a credential whatever its name says. In an env file, less entropy will do than in a text. */
+export const isRandomLooking = (value: string): boolean =>
+  value.length >= 20 && !/\s|^[~/]|:\/\//.test(value) && /\d/.test(value) && /[A-Za-z]/.test(value) && entropy(value) >= 3.5
 
 /**
  * Hashes of public content: go.sum lines and Subresource Integrity values, as in
@@ -417,12 +437,97 @@ const VENDOR_TOKENS = [
   /(?:[sr]k_(?:live|test)|whsec)_[A-Za-z0-9]{16,}/g,
   /AIza[\w-]{35}/g,
   /npm_[A-Za-z0-9]{36}/g,
+  /https:\/\/hooks\.slack\.com\/services\/[\w/-]{20,}/g,
+  /dop_v1_[a-f0-9]{64}/g,
+  /shp(?:at|ss|ca|pa)_[a-fA-F0-9]{32}/g,
+  /(?<![A-Za-z0-9])hf_[A-Za-z0-9]{30,}/g,
+  /(?<![A-Za-z0-9])SG\.[\w-]{16,64}\.[\w-]{16,}/g,
+  /GOCSPX-[\w-]{20,}/g,
+  // A Telegram bot's token.
+  /(?<!\d)\d{8,10}:AA[\w-]{33}/g,
   // JSON Web Tokens. One starts only where a run of its characters does, or eyJeyJeyJ… goes quadratic.
   /(?:(?<=\\[bfnrt])|(?<![\w-]))eyJ[\w-]{8,}\.eyJ[\w-]{8,}\.[\w-]*/g,
 ]
 
 function vendorTokens(text: string): Span[] {
   return VENDOR_TOKENS.flatMap((pattern) => spansOf(text, pattern))
+}
+
+/** How the base64 of an unencrypted private key starts, whatever its length: RSA, EC, Ed25519 and X25519 keys, and OpenSSH's own format. */
+const PRIVATE_KEY_HEADS = [
+  "MII[A-Za-z0-9+/]{3}IBADANBgkqhkiG9w0BAQEF",
+  "MII[A-Za-z0-9+/]{3}IBAAKC",
+  "MI[GH][A-Za-z0-9+/]AgEAMB[AM]GByqGSM49AgEG",
+  "MHcCAQEEI",
+  // Threadbear has only the A: the last character also holds the first two bits of the key.
+  "MIGkAgEBBD[A-D]",
+  "MIHcAgEBBEI",
+  "MC4CAQAwBQYDK2V[uw]",
+  "b3BlbnNzaC1rZXktdjEA",
+]
+/** What can stand between two lines of a key: white space, escapes, quotes, a diff's signs and line numbers. */
+const KEY_LINE_BREAK = String.raw`(?:\s|\\[nrt"']|["'\x60,|>+]|\d{1,6}(?:\t|→)){1,40}`
+const KEY_LINE = "[A-Za-z0-9+/=]"
+/** The lines of a private key whose BEGIN or END line is gone, known by its head or by the BEGIN line before it. */
+const PRIVATE_KEY_BODY = new RegExp(
+  String.raw`(?:(?<=^|[^A-Za-z0-9+/=]|\\[nrt]|(?:^|\n|\\n)\+)(?:${PRIVATE_KEY_HEADS.join("|")})${KEY_LINE}{20,16384}` +
+    String.raw`|-----BEGIN [A-Z0-9 ]{0,40}PRIVATE KEY-----${KEY_LINE_BREAK}${KEY_LINE}{16,16384})` +
+    `(?:${KEY_LINE_BREAK}${KEY_LINE}{16,16384}(?!${KEY_LINE}))*` +
+    // A last line can be short, as a P-256 key's is.
+    `(?:${KEY_LINE_BREAK}(?=[A-Za-z]{0,14}[0-9+/=])${KEY_LINE}{1,15}(?!${KEY_LINE}))?`,
+  "g"
+)
+
+function privateKeyBodies(text: string): Span[] {
+  return spansOf(text, PRIVATE_KEY_BODY)
+}
+
+/** The starts of tokens that a known prefix makes plain, too short for the rules above. */
+const CUT_TOKENS = [
+  String.raw`gh[pousr]_[A-Za-z0-9]{8,}`,
+  String.raw`github_pat_\w{8,}`,
+  String.raw`glpat-[\w-]{8,}`,
+  String.raw`xox[abeoprs]-[\w-]{8,}`,
+  String.raw`(?:[sr]k_(?:live|test)|whsec)_[A-Za-z0-9]{4,}`,
+  String.raw`AKIA[0-9A-Z]{8,}`,
+  String.raw`AIza[\w-]{8,}`,
+  String.raw`dop_v1_[a-f0-9]{8,}`,
+  String.raw`sb_secret_[\w-]{8,}`,
+  // A digit keeps out names such as npm_registry and sk-learn-contrib.
+  String.raw`npm_(?=[A-Za-z]{0,36}\d)[A-Za-z0-9]{8,}`,
+  String.raw`sk-(?=[A-Za-z_-]{0,40}\d)[\w-]{8,}`,
+  String.raw`eyJ[\w-]{8,}(?:\.[\w-]*){0,2}`,
+]
+const CUT_SHORT = new RegExp(String.raw`(?<![A-Za-z0-9_])(?<value>${CUT_TOKENS.join("|")})(?:…|\.\.\.)?\s{0,8}$`, "dg")
+/** Longer than the start of any token. */
+const CUT_TAIL = 600
+
+/** A token cut short at the end of a text, as a title or a preview ends. */
+function cutTokens(text: string): Span[] {
+  const from = Math.max(text.length - CUT_TAIL, 0)
+  return spansOf(text.slice(from), CUT_SHORT, ({ start, end }) => ({ start: from + start, end: from + end }))
+}
+
+// Commands and headers that carry a password
+
+const KEYCHAIN_PASSWORD =
+  /\bsecurity\s{1,8}(?:-\w{1,8}\s{1,8}){0,4}(?:add-(?:generic|internet)-password\b[^\n]{0,500}?\s-w|(?:unlock|create)-keychain\b[^\n]{0,500}?\s-p)\s{1,8}(?<value>"[^"\n]{1,512}"|'[^'\n]{1,512}'|(?!-|\$\()[^\s"'\\]{1,512})/dg
+
+/** The password that a macOS `security` command stores, or opens a Keychain with. */
+function keychainPasswords(text: string): Span[] {
+  return spansOf(text, KEYCHAIN_PASSWORD, (span) => realValue(text, "password", span))
+}
+
+const BASIC = /\bBasic\s{1,8}(?<value>[A-Za-z0-9+/]{8,4096}={0,2})/dg
+const BEARER = /\bBearer\s{1,8}(?<value>[\w.~+/-]{20,4096}=*)/dg
+
+/** The credentials after `Basic` or `Bearer`, with or without their header's name: base64 that reads as `user:password`, or a token with a digit. */
+function headerCredentials(text: string): Span[] {
+  const basic = spansOf(text, BASIC, (span) => {
+    const decoded = Buffer.from(text.slice(span.start, span.end), "base64").toString("latin1")
+    return /^[\x20-\x7e]*:[\x20-\x7e]+$/.test(decoded) ? span : null
+  })
+  return [...basic, ...spansOf(text, BEARER, (span) => (/\d/.test(text.slice(span.start, span.end)) ? span : null))]
 }
 
 // URIs and connection strings
