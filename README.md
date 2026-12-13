@@ -111,7 +111,8 @@ Each session linked gets a Snapshot at the commit. After `git commit --amend` or
 Four cases are not covered. A commit that a script makes is linked only by the edits it holds, when the command the agent ran does not say `git commit`. A quiet commit in another repo that only a variable names is not linked. A worktree takes its reflog with it when it is removed, so a commit made in one that is gone before the next turn end is not linked. And amending or rebasing the repo's first commit makes a new repo for rocky, as a store is named by that commit.
 
 ```sh
-rocky show <sha> [<repo folder>]   # the sessions behind a commit, with all their Snapshots and Notes
+rocky show <sha> [<repo folder>]            # the sessions behind a commit, with all their Snapshots and Notes
+rocky show <session:turn> [<repo folder>]   # one turn in short form, as rocky search names it
 ```
 
 Each session ends with the command that prints its raw transcript. `<sha>` can be short, or any name git knows, such as `HEAD~2`. When a commit has no session behind it, rocky asks GitHub whether it merged a PR as that commit (see **Squash merges**), and otherwise says so.
@@ -194,26 +195,42 @@ The scan runs after the transcript is stored, so a scan that fails loses nothing
 ## Search
 
 ```sh
-rocky search "<text>" [--repo <repo folder>]   # the 20 best matches, best first
+rocky search "<text>" [--repo <repo folder>]   # the 10 best matches, best first
 ```
 
 It finds the repo's recorded sessions by their title, their turns by the prompt and the agent's own text (subagent runs included), and Notes by their text. Thinking, tool calls and tool results are not searched. A match holds at least one of the words, whole and in any case; rarer words count more, and so do texts that repeat a word or are short. It looks only in the repo of the current folder, or in the one `--repo` names.
 
 ```
-2026-12-07T12:01:00.000Z  Note  session 3f2a…, turn 2  snapshot 3fa9c1d2e4b5  main at 086b11eb1a, merge-base 086b11eb1a
+3f2a91c4:2  Note  2026-12-07, 6 days old  on main  ran before it 12 Bash, 5 Read, 3 Edit
     Decided: teal. Rejected: salmon, too loud.
-  Raw transcript: gzip -dc '…/sessions/3f2a…/transcript.jsonl.gz'
+To read one in short: rocky show <session:turn>
 ```
 
-Each match shows its time, what it is (Session, Turn or Note), its session and turn, a Snapshot with its Anchor, the words around the match, and the command that prints its raw transcript: for a turn, only that turn's lines, from its subagent run's transcript when it is in one; for a session or a Note, the session's whole transcript. A Note has its own Snapshot, and the turn it was taken in. A turn has the first Snapshot after it started, or else the session's last one; a session has its last one.
+A match is short, because an agent reads all of them into its context: what `rocky show` takes to print it, what it is (Session, Turn or Note), its date and age, the branch its Snapshot was taken on, the tool calls that could back what it claims, and the words around the match. `3f2a91c4` is the start of the session's id, as long as it takes to name no other one; a subagent run's turn is `3f2a91c4/agent-<id>:1`. A Note has the turn it was taken in, and a session matched by its title has its first one.
+
+The tool calls are counted by tool, the 3 most called by name: for a turn, those it made; for a Note, those that were over in its session, subagent runs included, before it was taken. They tell you what ran, not that it proves the claim: "I checked production" beside `ran no tool, so checked nothing` has nothing behind it in that turn. Beside `ran 3 Bash`, read the turn to see what the commands were.
+
+`rocky show 3f2a91c4:2` prints that turn as `rocky why` does: the owner's prompt, the agent's own text and one line per tool call, then the Notes taken in it, and the command that prints its raw transcript. That short form is a small part of the raw one, which holds every tool result.
 
 ## Recall skill
 
 `rocky install` gives every Claude Code session a skill, `rocky-recall`, that the agent uses by itself, with no word from you:
 
 - `rocky why` when you ask why a line or a piece of code exists, before it changes code it does not know, and on the changed lines of a PR or a commit it reviews;
-- `rocky show` on each commit of a PR or a commit it reviews;
-- `rocky search` when you ask what was decided about something.
+- `rocky show` on each commit of a PR or a commit it reviews, and on a match of `rocky search` it needs to read;
+- `rocky search` before it adds something new, as no line holds its reasons yet, and when you ask what was decided about something.
+
+A skill alone is easy to miss, so in a watched repo with recorded sessions, the SessionStart hook also gives the agent one line of context:
+
+```
+rocky has records of past sessions on this repo. Before you design or change code, use the rocky-recall skill.
+```
+
+It comes when a session starts, and again after `/clear` or a compaction, which drop it; a resumed session still has it.
+
+For code that exists it starts from `rocky why`: the link from a line to its turn is exact and costs little context, and a search is for what no line holds.
+
+It also tells the agent how far to trust a record: to check a claim about the code in the code, and to call a claim about production, an outside service or a person unverified, with its date and session, until someone checks it.
 
 The skill lets the agent run these three commands without asking you each time: none of them changes the repo or a stored session. You can also call it by hand with `/rocky-recall`.
 
@@ -254,7 +271,7 @@ In a commit's file, `at` is when the commit was made, and a commit that a rebase
 
 Every folder in the store is readable only by you (700), and every file too (600).
 
-`index.sqlite` has six tables, rebuilt from the files at any time: `sessions` (id, agent, cwd, started, ended), `turns` (session, run, turn, at, prompt), `edits` (session, run, turn, call, file, at, until, added), `scripts` (session, run, turn, call, at, text, cwd), `commits` (session, sha) and `texts`, the full-text table behind `rocky search` (text, kind, session, run, turn, snapshot, at, lines). `run` is empty for the main transcript and `agent-<id>` for a subagent run; an edit's `call` is its tool call id, `at` is when it was made, and `added` is the lines it added, as a JSON list. A Bash call's edit was made between `at`, when the command began, and `until`, when it was over; `until` is null for any other. A script is a Bash command of several lines with no record of a change. A turn's `lines` are its first and last line in its transcript, from 1, as a JSON list. Delete the index whenever you like:
+`index.sqlite` has six tables, rebuilt from the files at any time: `sessions` (id, agent, cwd, started, ended), `turns` (session, run, turn, at, prompt), `edits` (session, run, turn, call, file, at, until, added), `scripts` (session, run, turn, call, at, text, cwd), `commits` (session, sha) and `texts`, the full-text table behind `rocky search` (text, kind, session, run, turn, snapshot, at, calls). `run` is empty for the main transcript and `agent-<id>` for a subagent run; an edit's `call` is its tool call id, `at` is when it was made, and `added` is the lines it added, as a JSON list. A Bash call's edit was made between `at`, when the command began, and `until`, when it was over; `until` is null for any other. A script is a Bash command of several lines with no record of a change. A text's `calls` are the tool calls that could back it, as a JSON list of tool and count. Delete the index whenever you like:
 
 ```sh
 rocky reindex [<repo folder>]   # "Amaze! Index rebuilt for human-hum: 12 sessions."

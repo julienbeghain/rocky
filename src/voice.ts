@@ -4,7 +4,7 @@
 import type { Turn } from "./claude-code.ts"
 import type { LoadableSession } from "./recorder.ts"
 import type { Anchor, Repo } from "./repo.ts"
-import type { Hit, ListedSession, Snapshot } from "./store.ts"
+import type { CallCounts, Hit, ListedSession, Snapshot } from "./store.ts"
 
 const BAD = "Bad bad bad."
 
@@ -24,6 +24,23 @@ const SNAPSHOT_KINDS: Record<Snapshot["kind"], string> = {
 }
 
 const HIT_KINDS: Record<Hit["kind"], string> = { session: "Session", turn: "Turn", note: "Note" }
+
+/** The day of a text, with its `age` in whole days. */
+function dated(at: string | null, age: number | null): string {
+  if (at === null || age === null) return "undated"
+  return `${at.slice(0, 10)}, ${age === 0 ? "today" : `${counted(age, "day")} old`}`
+}
+
+/** How many tools a match names, the most called first. */
+const TOOLS = 3
+
+/** The tool calls that could back what a Turn or a Note claims. They show what ran, not that it proves the claim. */
+function backing(kind: Hit["kind"], calls: CallCounts): string {
+  if (calls.length === 0) return "ran no tool, so checked nothing"
+  const named = calls.slice(0, TOOLS).map(([tool, count]) => `${count} ${tool}`)
+  const others = calls.slice(TOOLS).reduce((sum, [, count]) => sum + count, 0)
+  return `${kind === "note" ? "ran before it" : "ran"} ${[...named, ...(others > 0 ? [`${others} more`] : [])].join(", ")}`
+}
 
 /** An Anchor in a few words, with short SHAs. */
 function place({ head, branch, mergeBase }: Anchor): string {
@@ -68,9 +85,9 @@ const turnName = ({ turn, run }: Turn) => `turn ${turn}${run ? ` of Subagent run
 
 /**
  * A Turn as rocky shows it without a model: the owner's prompt, with the Turn it
- * was asked in when that is an earlier one, the agent's own text, and one line per tool call, that names what it acted on.
+ * was asked in when that is an earlier one, the agent's own text, and one line per tool call, that names what it acted on, and marks the one that `wrote` a line.
  */
-function compact({ prompt, work }: Turn, askedIn: number | undefined, wrote: string): string[] {
+function compact({ prompt, work }: Turn, askedIn?: number, wrote?: string): string[] {
   const lines = (text: string) => (text.trim() ? text.trim().split("\n") : [])
   return [
     ...(askedIn === undefined ? [] : [`Asked in turn ${askedIn}:`]),
@@ -106,7 +123,7 @@ export const voice = {
   usage: (command: string | undefined) =>
     `${command === undefined ? "Command, question?" : `Unknown command ${command}, question?`} ` +
     "Commands: rocky install, rocky doctor, rocky watch [<repo folder>], rocky ignore [<repo folder>], " +
-    'rocky snapshot [--repo <repo folder>] --note "<note>", rocky log [<repo folder>], rocky show <sha> [<repo folder>], rocky why <file>:<line>, ' +
+    'rocky snapshot [--repo <repo folder>] --note "<note>", rocky log [<repo folder>], rocky show <sha or session:turn> [<repo folder>], rocky why <file>:<line>, ' +
     'rocky record [<repo folder>] --note "<note>", rocky pending [<repo folder>] [--record <session id>], ' +
     "rocky load [<repo folder>] [--since <YYYY-MM-DD>] [--all] [--yes], " +
     'rocky search "<text>" [--repo <repo folder>], ' +
@@ -150,6 +167,9 @@ export const voice = {
     `If they say yes, run: rocky watch ${quoted(folder)}. If they say no, run: rocky ignore ${quoted(folder)}. ` +
     "If they give no answer, run neither: rocky asks again at the next session.",
 
+  /** Every Session of a Watched repo starts with this, so each word costs context each time. */
+  recordsReminder: () => "rocky has records of past sessions on this repo. Before you design or change code, use the rocky-recall skill.",
+
   watching: (name: string) => `You sleep. I watch. (${name})`,
   ignoring: (name: string) => `Understand. No watch, and no question again. (${name})`,
   notARepo: (command: string, path: string) =>
@@ -169,7 +189,16 @@ export const voice = {
   snapshotEntry: (snapshot: Snapshot & { session: string; transcript: string }) =>
     [...snapshotLines(snapshot, `  session ${snapshot.session}`), `  Raw transcript: gzip -dc ${quoted(snapshot.transcript)}`].join("\n"),
   noSnapshots: (name: string) => `No Snapshots of ${name} yet. The Petrova line is dark.`,
-  showWhich: () => "Show which commit, question? Run: rocky show <sha> [<repo folder>].",
+  showWhich: () => "Show which commit or turn, question? Run: rocky show <sha or session:turn> [<repo folder>].",
+  noSuchTurn: (turn: string, name: string) =>
+    `${BAD} ${name} has no turn ${turn}. Fix: name it as rocky search does, <session:turn>.`,
+  turnShown: ({ session, turn, askedIn, notes, raw }: Pick<Found, "session" | "turn" | "askedIn" | "raw"> & { notes: Snapshot[] }) =>
+    [
+      `${turn.at ?? "undated"}  ${turnName(turn)} of session ${session}`,
+      ...compact(turn, askedIn),
+      ...notes.flatMap((note) => snapshotLines(note)),
+      `Raw transcript of this turn: ${printed(raw, turn.lines)}`,
+    ].join("\n"),
   noSuchCommit: (commit: string, name: string) =>
     `${BAD} ${name} has no commit ${commit} here, and rocky has no session behind it. Fix: check the SHA, or run git fetch.`,
   noSessionBehind: (commit: Of) => `No session behind commit ${named(commit)}. rocky did not see why.`,
@@ -199,14 +228,13 @@ export const voice = {
   uncommittedNotWritten: ({ file, line }: FileLine, session: string) =>
     `Line ${line} of ${file} is not committed yet, and session ${session} did not write it as it is. rocky did not see why.`,
   searchUsage: () => 'Search for what, question? Run: rocky search "<text>" [--repo <repo folder>].',
-  hit: ({ kind, at, session, run, turn, snapshot, excerpt, lines, transcript }: Hit & { transcript: string }) => {
-    const where = snapshot ? `snapshot ${snapshot.id}  ${place(snapshot.anchor)}` : "no Snapshot yet"
-    const during = turn === null ? "" : `, turn ${turn}${run && ` of ${run}`}`
-    const raw = lines
-      ? `Raw transcript of this turn: ${printed({ file: transcript, zipped: true }, lines)}`
-      : `Raw transcript: gzip -dc ${quoted(transcript)}`
-    return `${at ?? "undated"}  ${HIT_KINDS[kind]}  session ${session}${during}  ${where}\n    ${flat(excerpt)}\n  ${raw}`
+  hit: ({ kind, at, age, session, run, turn, snapshot, excerpt, calls }: Hit & { age: number | null }) => {
+    const branch = snapshot?.anchor.branch
+    const about = [HIT_KINDS[kind], dated(at, age), branch && `on ${branch}`, calls && backing(kind, calls)].filter(Boolean)
+    // A Session's title names no Turn: its first one shows what it is about.
+    return `${session}${run && `/${run}`}:${turn ?? 1}  ${about.join("  ")}\n    ${flat(excerpt)}`
   },
+  howToShow: (folder: string | undefined) => `To read one in short: rocky show <session:turn>${folder === undefined ? "" : ` ${quoted(folder)}`}`,
   moreHits: (shown: number) => `Only the ${shown} best matches are shown. Rarer words, question?`,
   noHits: (text: string, name: string) => `Nothing about "${text}" in ${name}. rocky looked.`,
   pendingUsage: () => "Which session, question? Run: rocky pending [<repo folder>] [--record <session id>].",

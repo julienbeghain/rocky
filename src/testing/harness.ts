@@ -91,7 +91,8 @@ const HOOK_PAYLOADS = {
 
 /**
  * Runs the hook Claude Code runs when a Session starts, a turn ends (Stop),
- * before compaction or when the Session ends, at the time `now` when given, and checks it stayed silent.
+ * before compaction or when the Session ends, at the time `now` when given, and checks it logged
+ * nothing and stayed silent. Only a start may speak: it gives the agent context.
  */
 export async function hookFor(
   { home, run }: Sandbox,
@@ -101,7 +102,8 @@ export async function hookFor(
 ) {
   const payload = { session_id: session.id, transcript_path: session.path, cwd: session.cwd, permission_mode: "default", ...HOOK_PAYLOADS[event] }
   const env: Record<string, string> = now ? { ROCKY_NOW: now } : {}
-  expect(await run(["hook", event], { stdin: JSON.stringify(payload), env })).toEqual({ output: "", code: 0 })
+  const result = await run(["hook", event], { stdin: JSON.stringify(payload), env })
+  expect(result).toEqual({ output: event === "session-start" ? expect.any(String) : "", code: 0 })
   const log = join(home, ".local/share/rocky/rocky.log")
   expect(existsSync(log) && readFileSync(log, "utf8")).toBe(false)
 }

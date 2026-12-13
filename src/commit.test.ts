@@ -378,7 +378,7 @@ describe("rocky show", () => {
   it("asks which commit when none is named, and fails outside a git repo", async () => {
     const { home, run } = sandbox()
 
-    expect(await run(["show"])).toEqual({ output: "Show which commit, question? Run: rocky show <sha> [<repo folder>].", code: 1 })
+    expect(await run(["show"])).toEqual({ output: "Show which commit or turn, question? Run: rocky show <sha or session:turn> [<repo folder>].", code: 1 })
     expect(await run(["show", "HEAD", home])).toEqual({
       output: `Bad bad bad. ${home} is not in a git repo. Fix: run rocky show inside the repo, or name a folder in it.`,
       code: 1,

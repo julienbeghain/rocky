@@ -3,13 +3,14 @@ import { join } from "node:path"
 
 import { describe, expect, it } from "vitest"
 
-import { sandbox } from "./testing/harness.ts"
+import { hookFor, sandbox } from "./testing/harness.ts"
+import { transcript } from "./testing/transcript.ts"
 
 const STORES = ".local/share/rocky/blip-a"
 
 /** Runs the SessionStart hook for a session started in `cwd`, and returns the context it gives the agent. */
-async function sessionStart(run: ReturnType<typeof sandbox>["run"], cwd: string): Promise<string> {
-  const payload = JSON.stringify({ session_id: "abc", hook_event_name: "SessionStart", source: "startup", cwd })
+async function sessionStart(run: ReturnType<typeof sandbox>["run"], cwd: string, source = "startup"): Promise<string> {
+  const payload = JSON.stringify({ session_id: "abc", hook_event_name: "SessionStart", source, cwd })
   const result = await run(["hook", "session-start"], { stdin: payload })
   expect(result.code).toBe(0)
   if (result.output === "") return ""
@@ -57,6 +58,42 @@ describe("the watch question", () => {
     await sessionStart(run, dir)
 
     expect(await sessionStart(run, dir)).toContain('"Watch app, question?"')
+  })
+})
+
+describe("the reminder", () => {
+  const REMINDER = "rocky has records of past sessions on this repo. Before you design or change code, use the rocky-recall skill."
+
+  /** A Repo with the owner's answer, and one Session that edited it and that the owner's agent recorded. */
+  async function recorded(answer: "watch" | "ignore") {
+    const box = sandbox()
+    const dir = box.repo("app")
+    await box.run([answer, dir])
+    const session = transcript(box.home, dir)
+    session.prompt("Make it say goodbye.")
+    session.edit(join(dir, "README.md"), "hello", "goodbye")
+    await hookFor(box, session)
+    if (answer === "ignore") await box.run(["record", dir, "--note", "Decided: goodbye."], { env: { CLAUDE_CODE_SESSION_ID: session.id } })
+    return { run: box.run, dir }
+  }
+
+  it.each(["startup", "clear", "compact"])("is all a session gets at %s in a watched repo with a recorded session", async (source) => {
+    const { run, dir } = await recorded("watch")
+
+    expect(await sessionStart(run, dir, source)).toBe(REMINDER)
+  })
+
+  it("does not come again when a session resumes, which still has it", async () => {
+    const { run, dir } = await recorded("watch")
+
+    expect(await sessionStart(run, dir, "resume")).toBe("")
+  })
+
+  it("does not come in a repo the owner ignores, even with a recorded session", async () => {
+    const { run, dir } = await recorded("ignore")
+    expect((await run(["search", "goodbye", "--repo", dir])).output).toContain("Make it say goodbye.")
+
+    expect(await sessionStart(run, dir)).toBe("")
   })
 })
 

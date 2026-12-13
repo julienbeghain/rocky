@@ -246,7 +246,7 @@ describe("a picture in a Session", () => {
     const lines = stored().split("\n")
     const marks = JSON.parse(readFileSync(join(storeOf(box, dir), "sessions", session.id, "marks.json"), "utf8"))["transcript.jsonl.gz"].marks
     expect(marks.map(({ line, start, end: to }: Record<string, number>) => Buffer.from(lines[line! - 1]!).subarray(start, to).toString())).toContain("grace@hailmary.org")
-    const { output } = await box.run(["search", "beetles"], { cwd: dir })
+    const { output } = await box.run(["show", `${session.id}:2`], { cwd: dir })
     expect(output).toContain(`sed -n '${lines.length - 1},${lines.length - 1}p'`)
   })
 })

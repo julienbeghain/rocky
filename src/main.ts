@@ -41,11 +41,15 @@ import {
   pendingSessions,
   reindex,
   search,
+  sessionIds,
+  sessionsNamed,
   setAnswer,
+  shortId,
   storedSnapshots,
   storedTranscript,
   storedTurns,
   storedWork,
+  turnAt,
 } from "./store.ts"
 import { type FileLine, type Of, voice } from "./voice.ts"
 import { linesAdded } from "./watcher.ts"
@@ -278,17 +282,37 @@ function log(folder: string | undefined, io: Io): Result {
   return { output: snapshots.length > 0 ? snapshots.map(voice.snapshotEntry).join("\n") : voice.noSnapshots(repo.name), code: 0 }
 }
 
-/** Lists the Sessions behind a commit of the Repo that holds `folder` (the cwd by default), with their Snapshots and Notes. */
+/**
+ * Lists the Sessions behind a commit of the Repo that holds `folder` (the cwd by
+ * default), with their Snapshots and Notes, or shows the Turn that `name` names, as `rocky search` does.
+ */
 function show(name: string | undefined, folder: string | undefined, io: Io): Result {
   if (!name) return { output: voice.showWhich(), code: 1 }
   const found = repoArgument("show", folder, io)
   if ("code" in found) return found
   const { home, repo } = found
+  if (TURN_NAME.test(name)) return showTurn(found, name)
   const sha = commitNamed(repo.folder, name) ?? linkedSha(home, repo, name)
   if (!sha) return { output: voice.noSuchCommit(name, repo.name), code: 1 }
   const links = linksOf(found, sha, io.github)
   if ("code" in links) return links
   return { output: voice.behindCommit(links.of, sessionsBehind(found, links.commit)), code: 0 }
+}
+
+/** A Turn's name in `rocky search`: the start of its Session's id, its Subagent run if it is in one, and its number. */
+const TURN_NAME = /^([\w-]+)(?:\/(agent-[\w-]+))?:(\d+)$/
+
+/** Shows the Turn that `name` names without a model, with the Notes taken in it. */
+function showTurn({ home, repo }: Found, name: string): Result {
+  const [, start = "", run = null, digits] = TURN_NAME.exec(name) ?? []
+  const number = Number(digits)
+  const [id, ...others] = sessionsNamed(home, repo, start)
+  const turns = (id !== undefined && others.length === 0 && storedTurns(home, repo, id, run)) || []
+  const turn = turns.find((each) => each.turn === number)
+  if (!id || !turn) return { output: voice.noSuchTurn(name, repo.name), code: 1 }
+  const notes = run ? [] : storedSnapshots(home, repo).filter(({ session, at, note }) => session === id && note !== undefined && turnAt(turns, at) === number)
+  const raw = { file: storedTranscript(home, repo, id, run), zipped: true }
+  return { output: voice.turnShown({ session: id, ...spoken(turn, turns), notes, raw }), code: 0 }
 }
 
 /**
@@ -426,11 +450,12 @@ function spoken(turn: Turn, turns: Turn[]): { turn: Turn; askedIn?: number } {
   return { turn: { ...turn, prompt: asked ? ownersWords(asked.prompt) : "" }, ...(asked && asked !== turn ? { askedIn: asked.turn } : {}) }
 }
 
-const SEARCH_HITS = 20
+/** Few, as an agent reads them all and searches several times: each match costs it context. */
+const SEARCH_HITS = 10
 
 /**
- * Lists the 20 best matches for a text among the Sessions, Turns and Notes of
- * the Repo that holds `--repo` (the cwd by default), each with its Transcript file.
+ * Lists the 10 best matches for a text among the Sessions, Turns and Notes of
+ * the Repo that holds `--repo` (the cwd by default), each with its age and the name that `rocky show` takes.
  */
 function searchRepo(args: string[], io: Io): Result {
   const options = parse(args, ["repo"])
@@ -443,9 +468,14 @@ function searchRepo(args: string[], io: Io): Result {
   const hits = search(home, repo, text, SEARCH_HITS + 1)
   if (hits.length === 0) return { output: voice.noHits(text, repo.name), code: 0 }
   const more = hits.length > SEARCH_HITS ? [voice.moreHits(SEARCH_HITS)] : []
-  // A Turn of a Subagent run is in that run's file; any other match, in the Session's main one.
-  const shown = hits.slice(0, SEARCH_HITS).map((hit) => voice.hit({ ...hit, transcript: storedTranscript(home, repo, hit.session, hit.run || null) }))
-  return { output: [...shown, ...more].join("\n"), code: 0 }
+  const ids = sessionIds(home, repo)
+  const shown = hits.slice(0, SEARCH_HITS).map((hit) => voice.hit({ ...hit, session: shortId(hit.session, ids), age: daysSince(hit.at, now(io.env)) }))
+  return { output: [...shown, voice.howToShow(options.values.repo), ...more].join("\n"), code: 0 }
+}
+
+/** The whole days from `at` to `until`, or null when there is no time to count from. */
+function daysSince(at: string | null, until: string): number | null {
+  return at === null ? null : Math.max(0, Math.floor((Date.parse(until) - Date.parse(at)) / 86_400_000))
 }
 
 /** Rebuilds the index of the Repo that holds `folder` (the cwd by default) from its store files. */

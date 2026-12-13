@@ -70,7 +70,7 @@ describe("rocky load", () => {
     expect((await box.run(["show", first.sha, dir])).output).toContain(`Session ${first.id}\n`)
     expect((await box.run(["show", first.sha, dir])).output).not.toContain(second.id)
     expect((await box.run(["why", "README.md:1"], { cwd: dir })).output).toContain(`came from turn 1 of session ${second.id}`)
-    expect((await box.run(["search", "goodbye", "--repo", dir])).output).toContain(first.id)
+    expect((await box.run(["search", "goodbye", "--repo", dir])).output).toContain(first.id.slice(0, 8))
   })
 
   it("loads a Session older than those in the store, and skips those", async () => {
