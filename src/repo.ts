@@ -168,9 +168,10 @@ function linkedWorktrees(commonDir: string): string[] | null {
   try {
     const out: string[] = []
     for (const name of readdirSync(wtRoot)) {
-      const gitdirFile = join(wtRoot, name, "gitdir")
+      const wtMetaDir = join(wtRoot, name)
+      const gitdirFile = join(wtMetaDir, "gitdir")
       if (!existsSync(gitdirFile)) continue
-      const wtPath = dirname(readFileSync(gitdirFile, "utf8").trim())
+      const wtPath = dirname(resolve(wtMetaDir, readFileSync(gitdirFile, "utf8").trim()))
       if (existsSync(wtPath)) out.push(realpathSync(wtPath))
     }
     return out
@@ -551,7 +552,7 @@ function remoteInfo(layout: GitLayout): { name: string | undefined; url: string 
   const remotes = parseConfigRemotes(config)
   if (remotes === null) return remoteInfoViaCli(layout.top)
   if (remotes.size === 0) return { name: undefined, url: null }
-  const name = remotes.has("origin") ? "origin" : remotes.keys().next().value
+  const name = remotes.has("origin") ? "origin" : [...remotes.keys()].sort()[0]
   if (!name) return { name: undefined, url: null }
   const url = remotes.get(name)
   return url === undefined || globalHasInsteadOf() ? { name, url: git(layout.top, "remote", "get-url", name) } : { name, url }

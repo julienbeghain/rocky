@@ -124,17 +124,22 @@ export function storeSession(
   // The index's write lock also keeps two hooks, such as a Stop and the SessionEnd after it, from appending at once.
   return withIndex(home, repo, (db) => {
     const before = sessionFile(store, session.id)
-    const endedBefore = before ? queryString(db, "SELECT ended FROM sessions WHERE id = ?", [session.id], "ended") : null
+    const { hasRow, endedBefore } = existingSessionRow(db, session.id)
     const copied = appendAll(folder, files, before?.copied)
     const { id, transcript, requested = before?.requested } = session
     const { changed, grew } = updateSession(folder, before, { id, agent: "claude-code", transcript, requested, copied })
     if (snapshot) writeSnapshot(store, session.id, snapshot)
     const canReuseParsed = noPictures && Object.keys(copied).length === nonEmpty.length
-    reindexIfNeeded(db, store, session.id, changed || snapshot?.note !== undefined, before === null, canReuseParsed ? parsed : undefined)
+    reindexIfNeeded(db, store, session.id, changed || snapshot?.note !== undefined, before === null && !hasRow, canReuseParsed ? parsed : undefined)
     rmSync(pendingFile(store, session.id), { force: true })
     const earliestStart = queryString(db, "SELECT MIN(started) AS earliest FROM sessions WHERE started IS NOT NULL", [], "earliest")
     return { endedBefore, earliestStart, grew, inMemoryFiles: cachedTranscriptFiles(canReuseParsed, nonEmpty) }
   })
+}
+
+function existingSessionRow(db: DatabaseSync, id: string): { hasRow: boolean; endedBefore: string | null } {
+  const row = db.prepare("SELECT ended FROM sessions WHERE id = ?").get(id)
+  return { hasRow: row !== undefined, endedBefore: typeof row?.ended === "string" ? row.ended : null }
 }
 
 function cachedTranscriptFiles(canReuse: boolean, files: TranscriptFile[]): (TranscriptFile & { name: string })[] | null {
@@ -684,6 +689,11 @@ function isDamagedIndex(error: unknown): boolean {
   return error instanceof Error && "errcode" in error && [11, 26].includes(Number(error.errcode) & 0xff)
 }
 
+/** True for SQLITE_READONLY (8), such as when a read-only open meets a hot rollback journal. */
+function isReadonlyError(error: unknown): boolean {
+  return error instanceof Error && "errcode" in error && (Number(error.errcode) & 0xff) === 8
+}
+
 /**
  * A Repo's store as `rocky doctor` finds it: the folders of Sessions with
  * unreadable files, the unreadable files of commits, and whether its index has drifted.
@@ -807,13 +817,14 @@ const INDEX_TABLES = `
 
 /**
  * Runs a read-only `use` on a Repo's index without acquiring a write lock or
- * creating a rollback journal when the index already exists and matches
- * `INDEX_VERSION`. Falls back to `withIndex` when missing, outdated or damaged.
+ * creating a rollback journal when the index already exists, has no hot journal
+ * to roll back, and matches `INDEX_VERSION`. Falls back to `withIndex` when
+ * missing, outdated, damaged, or needing hot-journal recovery.
  */
 function readIndex<T>(home: string, repo: Repo, use: (db: DatabaseSync) => T): T {
   const store = storeOf(home, repo)
   const file = join(store, "index.sqlite")
-  if (existsSync(file)) {
+  if (existsSync(file) && !existsSync(`${file}-journal`)) {
     let db: DatabaseSync | null = null
     try {
       db = new DatabaseSync(file, { readOnly: true, timeout: 5000 })
@@ -821,7 +832,7 @@ function readIndex<T>(home: string, repo: Repo, use: (db: DatabaseSync) => T): T
         return use(db)
       }
     } catch (error) {
-      if (!isDamagedIndex(error)) throw error
+      if (!isDamagedIndex(error) && !isReadonlyError(error)) throw error
     } finally {
       db?.close()
     }
