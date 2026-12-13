@@ -135,7 +135,9 @@ When GitHub merged no PR as that commit, or none of the PR's commits has a sessi
 
 When rocky records a session, it scans the new lines and the Notes of its Snapshots, and writes a mark for each secret, piece of personal data and client name it sees. The text itself never changes; the marks are for hiding text when reasoning is shared, which rocky does not do yet.
 
-- **secret**: API keys, tokens, private keys, passwords, connection strings, and any text that reads as random.
+- **secret**: API keys, tokens, private keys, passwords, connection strings, and any text that reads as random. Two kinds of secret need more than their own text:
+  - **by source**: the whole result of a call that prints secrets by design (`printenv`, `security find-generic-password`) or reads a file that holds them (`.env`, `.pem`, `~/.ssh/`). It also covers a later call that reads such a call's output, what an agent writes to such a file, such a file attached to a prompt, and what your own `!` command printed (`by` is `secret-source`).
+  - **by value**: the secret values in the repo's `.env` files, wherever they appear (`by` is `env-value`). rocky reads the files at each scan and keeps the values in memory only, never in the store or in `rocky.log`. It knows only the values the files hold at that moment, and skips examples (`.env.example`), files it cannot read, values under 12 characters, and names that hold an address or a label.
 - **personal**: emails, phone numbers, street addresses and UK National Insurance numbers.
 - **client**: the names in your client rules, `~/.local/share/rocky/clients.txt`, one a line (`#` starts a comment). A name matches as a whole word in any case, and its spaces also match `-` and `_`: `Tau Ceti` covers `tau-ceti`.
 
@@ -152,7 +154,7 @@ The mark covers every place that exact text appears in the repo's stored session
 rocky rescan [<repo folder>]   # "Amaze! Scanned human-hum again: 4 new marks in 12 sessions."
 ```
 
-`rocky rescan` scans every stored session of the repo again, with the current detectors and client rules: run it after you add a client rule or update rocky. It adds marks and removes none.
+`rocky rescan` scans every stored session of the repo again, with the current detectors, client rules and `.env` values: run it after you add a client rule or update rocky. It adds marks and removes none.
 
 The scan runs after the transcript is stored, so a scan that fails loses nothing; the next turn end scans those lines. A text the detectors cannot read, which takes one of many MB, is marked `secret` as a whole (`by` is `unscanned`). Only transcripts and Notes are scanned: `session.json`, `repo.json`, and the first prompt an unrecorded session keeps in `pending/` get no marks. The scan reads about 4 MB of transcript a second.
 
@@ -248,4 +250,4 @@ pnpm check   # typecheck, tests, fallow
 
 The CLI enters through one function, `main(argv, { stdin, env, cwd, github })` in `src/main.ts`; `bin/rocky.ts` is a thin wrapper, which passes the `gh` adapter as `github`. `src/claude-code.ts` owns every Claude Code format, `src/recorder.ts` (`handle(event)`) is the only writer to the store, `src/watcher.ts` finds new commits in the reflogs (`src/rebase.ts` pairs a rebase's old and new ones), `src/linker.ts` holds the linking rule and the rule that links a line to its Turn, `src/store.ts` owns every read and write of the store files, the index and rocky's log, and `src/github.ts` is the GitHub port: one question, from a commit to the PR GitHub merged as it and that PR's original commits. Tests drive `main` against a temp HOME and temp git repos (`src/testing/harness.ts`), with GitHub faked at its port, with the time set through `ROCKY_NOW`, with a session trimmed from real transcripts and scrubbed (`src/testing/fixtures/claude-code/`, see its README), and made-up transcripts in the same shape for edge cases (`src/testing/transcript.ts`). Every string rocky shows lives in `src/voice.ts`, the `/rocky record` command in `skills/rocky/SKILL.md`, and the recall skill in `skills/rocky-recall/SKILL.md`.
 
-`src/marks.ts` finds what is sensitive, with no reads or writes of its own. Its secret passes (`src/secrets.ts`) are ported, and its email, phone and street address rules (`src/personal.ts`) adapted, from [Entire's CLI](https://github.com/entireio/cli) (MIT, Copyright (c) 2026 Entire Inc.); the licence is at the top of both files and stays there.
+`src/marks.ts` finds what is sensitive, with no reads or writes of its own. `src/sources.ts` tells from a tool call whether its result holds secrets, and `src/env-values.ts` reads the secret values of the `.env` files. Both, and some patterns of `src/secrets.ts`, are adapted from [Threadbear](https://github.com/mikecann/threadbear) (MIT, Copyright (c) 2026 Mike Cann). Its secret passes (`src/secrets.ts`) are ported, and its email, phone and street address rules (`src/personal.ts`) adapted, from [Entire's CLI](https://github.com/entireio/cli) (MIT, Copyright (c) 2026 Entire Inc.); each licence is at the top of the files it covers and stays there.
