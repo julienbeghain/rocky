@@ -75,6 +75,12 @@ function bashEditDiff({ added = {}, named = [], deleted = [] }: Changed) {
   return { files, moreFiles: named.length, changedFiles: [...Object.keys(added), ...named], deletedFiles: deleted }
 }
 
+/** A block of a message or a tool result, such as a text or a picture. */
+export type Block = Record<string, unknown> & { type: string }
+
+/** A picture as Claude Code writes it in a message or a tool result. */
+export const picture = (data: string, media_type = "image/png"): Block => ({ type: "image", source: { type: "base64", media_type, data } })
+
 function lines(path: string, cwd: string, sessionId: string, isSidechain: boolean, clock: Clock) {
   const add = (line: Record<string, unknown>) => {
     mkdirSync(dirname(path), { recursive: true })
@@ -86,12 +92,12 @@ function lines(path: string, cwd: string, sessionId: string, isSidechain: boolea
     add({ type: "assistant", message: { role: "assistant", content: [{ type: "tool_use", id, name, input }] } })
     return id
   }
-  const result = (id: string, content: string, toolUseResult: Record<string, unknown> | string, error = {}, beside = {}) => {
+  const result = (id: string, content: string | Block[], toolUseResult: Record<string, unknown> | Block[] | string, error = {}, beside = {}) => {
     // As in real Transcripts, a Subagent run's tool results carry no `toolUseResult`.
     const record = isSidechain ? {} : { toolUseResult, ...beside }
     add({ type: "user", message: { role: "user", content: [{ type: "tool_result", tool_use_id: id, content, ...error }] }, ...record })
   }
-  const call = (name: string, input: Record<string, unknown>, content: string, toolUseResult: Record<string, unknown>, error = {}) =>
+  const call = (name: string, input: Record<string, unknown>, content: string | Block[], toolUseResult: Record<string, unknown> | Block[], error = {}) =>
     result(use(name, input), content, toolUseResult, error)
   const run = (command: string) => spawnSync("bash", ["-c", command], { cwd, encoding: "utf8", env: { ...process.env, ...gitEnv(clock) } })
   const start = (command: string, changed?: Changed) => {
@@ -142,10 +148,13 @@ function lines(path: string, cwd: string, sessionId: string, isSidechain: boolea
       const stopped = { message: `Successfully stopped task: ${task} (${command})`, task_id: task, task_type: "local_bash", command }
       call("TaskStop", { task_id: task }, JSON.stringify(stopped), stopped)
     },
-    prompt: (text: string) => add({ type: "user", message: { role: "user", content: text } }),
+    prompt: (text: string | Block[]) => add({ type: "user", message: { role: "user", content: text } }),
     say: (text: string) => add({ type: "assistant", message: { role: "assistant", content: [{ type: "text", text }] } }),
     read: (file: string) =>
       call("Read", { file_path: file }, "1\thello", { type: "text", file: { filePath: file, content: "hello\n", numLines: 1 } }),
+    /** Opens a picture with the Read tool, which keeps it in its own record too. */
+    look: (file: string, data: string) =>
+      call("Read", { file_path: file }, [picture(data)], { type: "image", file: { base64: data, type: "image/png", originalSize: 9 } }),
     edit: (file: string, oldString: string, newString: string) =>
       call("Edit", { file_path: file, old_string: oldString, new_string: newString, replace_all: false }, `The file ${file} has been updated.`, {
         filePath: file,

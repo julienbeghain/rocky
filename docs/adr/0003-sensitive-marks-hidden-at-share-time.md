@@ -1,6 +1,6 @@
 # Unredacted store, sensitive marks hidden at share time
 
-rocky stores every transcript whole and unredacted. At record time it detects secrets, personal data and client data and writes **Sensitive marks** beside the transcript; the owner or the agent can add marks by hand. Nothing is hidden until text leaves the store (a share, an export, the cloud adapter, or text sent to a model). Then the owner chooses per mark: secrets become `SECRET` by default, and personal and client data get consistent stand-ins such as `Client-1`, so the reasoning still reads. The local store has the same trust level as the agent's own transcripts, which already hold the same text in plaintext.
+rocky stores every transcript unredacted, and whole but for the agent's pictures (ADR 0004). At record time it detects secrets, personal data and client data and writes **Sensitive marks** beside the transcript; the owner or the agent can add marks by hand. Nothing is hidden until text leaves the store (a share, an export, the cloud adapter, or text sent to a model). Then the owner chooses per mark: secrets become `SECRET` by default, and personal and client data get consistent stand-ins such as `Client-1`, so the reasoning still reads. The local store has the same trust level as the agent's own transcripts, which already hold the same text in plaintext.
 
 ## Considered Options
 
