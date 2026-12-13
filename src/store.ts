@@ -270,6 +270,16 @@ export function setLastMove(home: string, repo: Repo, worktree: string, move: Mo
   writeJson(join(storeOf(home, repo), "worktrees.json"), { ...lastMoves(home, repo), [worktree]: move })
 }
 
+/** The last move that rocky saw of each branch, by clone and name. */
+export function lastBranchMoves(home: string, repo: Repo): Record<string, Move> {
+  return readJson<Record<string, Move>>(join(storeOf(home, repo), "branches.json")) ?? {}
+}
+
+/** Stores the last moves of branches that rocky saw. */
+export function setLastBranchMoves(home: string, repo: Repo, moves: Record<string, Move>): void {
+  writeJson(join(storeOf(home, repo), "branches.json"), { ...lastBranchMoves(home, repo), ...moves })
+}
+
 /** When the Sessions a store holds began and were last added to, by id. */
 export function sessionTimes(home: string, repo: Repo): Map<string, { started: string; ended: string }> {
   const store = storeOf(home, repo)
@@ -737,6 +747,11 @@ export function storedTranscript(home: string, repo: Repo, session: string, run:
 export function storedTurns(home: string, repo: Repo, session: string, run: string | null): Turn[] | null {
   const [file] = storedFiles(join(storeOf(home, repo), "sessions", session), [storedName(run)])
   return file ? readSession([file]).turns : null
+}
+
+/** A stored Session, with the Turns of its Subagent runs. */
+export function storedSession(home: string, repo: Repo, session: string): Session {
+  return readSession(storedFiles(join(storeOf(home, repo), "sessions", session)))
 }
 
 /** A stored Session's Transcript files, decompressed, with their names in its folder: all of them, or those `named`. */

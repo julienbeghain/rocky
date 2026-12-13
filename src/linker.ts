@@ -46,14 +46,13 @@ function goTo(folder: string | null, word: string, home: string): string | null 
 }
 
 /**
- * True when a run made the commit that a move of `worktree`'s HEAD shows: git
- * printed its SHA, or a quiet run was at work in that worktree, or `anywhere`, at
- * that moment. `topOf` gives the worktree that holds a folder.
+ * True when a run made the commit that a move shows: git printed its SHA, or a
+ * quiet run was at work in the commit's worktree (`isThere`), or `anywhere`, at that moment.
  */
-export function ranCommit(run: CommitRun, { sha, at }: Pick<Move, "sha" | "at">, worktree: string, topOf: Map<string, string>): boolean {
+export function ranCommit(run: CommitRun, { sha, at }: Pick<Move, "sha" | "at">, isThere: (folder: string) => boolean): boolean {
   if (run.shas.some((short) => sha.startsWith(short))) return true
   if (!run.quiet || at < second(run.from) || at > second(run.to)) return false
-  return run.anywhere || run.folders.some((folder) => topOf.get(folder) === worktree)
+  return run.anywhere || run.folders.some(isThere)
 }
 
 /**
@@ -86,6 +85,58 @@ export function withUncommittedEdits(commit: Commit, edits: Edit[], linkedTo: (s
     const committed = earlier.map((other) => ({ at: other.at, files: pathsOf(other) }))
     return own.some((edit) => !committed.some(({ at, files }) => files.has(edit.file) && second(edit.at) <= at)) ? session : []
   })
+}
+
+/** The edits that wrote one of the lines `added` to a file, by its path in the repo: a line with no word says nothing. */
+export function editsHeld(worktree: string, added: Added[], edits: TurnEdit[]): TurnEdit[] {
+  const lines = wordedLines(added)
+  return edits.filter((edit) => {
+    const own = edit.file.startsWith(`${worktree}/`) && lines.get(edit.file.slice(worktree.length + 1))
+    return own && edit.added.some((line) => own.has(line))
+  })
+}
+
+/**
+ * The top folder of the worktree that a commit was made in, when no reflog says it
+ * any more, or null. It is where a run that made the commit was (`ranIn`), else
+ * where the edits made before the commit wrote lines it `added`. Of several, it is the
+ * one where they wrote the most. `isGone` is true for a folder that may have been it.
+ */
+export function worktreeGone({ at, files }: Pick<Commit, "at" | "files">, added: Added[], edits: TurnEdit[], ranIn: string[], isGone: (folder: string) => boolean): string | null {
+  const held = linesHeldIn(files, added, edits.filter((edit) => second(edit.at) <= at))
+  const count = (folder: string) => held.get(folder) ?? 0
+  const most = (folders: Iterable<string>) => [...folders].filter(isGone).sort((a, b) => count(b) - count(a))
+  // A run can be in a folder of the worktree.
+  const topOf = (folder: string) => most(held.keys()).find((top) => isIn(top, folder)) ?? folder
+  const [first, other] = most(new Set(ranIn.map(topOf)))
+  // Two runs that were going on at that moment, with nothing to tell which one made it.
+  if (first && other && count(first) === count(other)) return null
+  return first ?? most(held.keys()).find((folder) => count(folder) > 0) ?? null
+}
+
+/** The folders that the edited files would be in if they were the commit's `files`, each with the number of lines `added` that the edits wrote there. */
+function linesHeldIn(files: string[], added: Added[], edits: TurnEdit[]): Map<string, number> {
+  const lines = wordedLines(added)
+  const held = new Map<string, Set<string>>()
+  for (const edit of edits) {
+    for (const file of files.filter((name) => edit.file.endsWith(`/${name}`))) {
+      const folder = edit.file.slice(0, -file.length - 1)
+      const own = edit.added.filter((line) => lines.get(file)?.has(line)).map((line) => `${file}\n${line}`)
+      held.set(folder, new Set([...(held.get(folder) ?? []), ...own]))
+    }
+  }
+  return new Map([...held].map(([folder, own]) => [folder, own.size]))
+}
+
+/** True for a folder, and for every path in it. */
+export function isIn(folder: string, path: string): boolean {
+  return path === folder || path.startsWith(`${folder}/`)
+}
+
+/** The lines added to each file that hold a word. */
+function wordedLines(added: Added[]): Map<string, Set<string>> {
+  const byFile = Map.groupBy(added, ({ file }) => file)
+  return new Map([...byFile].map(([file, runs]) => [file, new Set(runs.flatMap(({ lines }) => lines.filter((line) => /\w/.test(line))))]))
 }
 
 function pathsOf({ worktree, files }: Commit): Set<string> {

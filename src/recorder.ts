@@ -2,13 +2,14 @@
 // what rocky keeps goes through `handle`; marks asked for go through `rescan` and
 // `markByHand`.
 import { randomBytes } from "node:crypto"
+import { existsSync } from "node:fs"
 import { dirname, join } from "node:path"
 
 import { type Opening, openingOf, readSession, type SessionEvent, type SessionSource, type TranscriptFile, transcriptFiles, type Turn } from "./claude-code.ts"
-import { type Added, type CommitRun, commitRun, type Edit, type Hunk, hunksOf, namesFile, placesNamed, ranCommit, type Script, scriptEdits, scriptsIn, second, withUncommittedEdits, type Work } from "./linker.ts"
+import { type Added, type CommitRun, commitRun, type Edit, editsHeld, type Hunk, hunksOf, isIn, namesFile, placesNamed, ranCommit, type Script, scriptEdits, scriptsIn, second, withUncommittedEdits, type Work, worktreeGone } from "./linker.ts"
 import { envValues } from "./env-values.ts"
 import { type Detector, detector, type HandMark, handDetector } from "./marks.ts"
-import { anchorOf, commitNamed, findRepos, type FoundRepo, memo, realPath, type Repo, topFinder, worktreesOf } from "./repo.ts"
+import { anchorOf, clonesOf, commitNamed, findRepos, type FoundRepo, memo, realPath, type Repo, topFinder } from "./repo.ts"
 import {
   addHandMark,
   addMarks,
@@ -18,6 +19,7 @@ import {
   handMarks,
   hasSession,
   isRequested,
+  lastBranchMoves,
   lastMoves,
   linkCommit,
   type LinkedCommit,
@@ -27,13 +29,16 @@ import {
   requestedFolders,
   sessionIds,
   sessionTimes,
+  setLastBranchMoves,
   setLastMove,
   type Snapshot,
   storedEdits,
   storedScripts,
+  storedSession,
+  storedWork,
   storeSession,
 } from "./store.ts"
-import { type Commit, commitsSeen, inOneOrder, linesAdded, linesNotCommitted, madeCommit, type Move, movesOf, type SeenCommit, stillHeld } from "./watcher.ts"
+import { branchMovesOf, type Commit, commitsOn, commitsSeen, inOneOrder, linesAdded, linesNotCommitted, madeCommit, type Move, movesOf, type SeenCommit, stillHeld } from "./watcher.ts"
 
 /** A Session starting in `cwd`. */
 type SessionStart = { kind: "session-start"; cwd: string }
@@ -158,7 +163,7 @@ function reposSeen({ session, cwd }: SessionEvent, opening: Opening | null, chan
     edited.some((folder) => repo.tops.has(folder)) ||
     // Its commit may no longer show in a reflog, once the worktree is removed.
     hasSession(home, repo, session) ||
-    (runs.length > 0 && knownWorktrees(home, repo).some((worktree) => committedIn(worktree, movesOf(worktree), repo, runs))) ||
+    (runs.length > 0 && committedIn(reflogsOf(home, repo), repo, runs)) ||
     scriptChanged(repo, scripts)
   return findRepos([...folders, ...new Set(tops)])
     .map((repo) => ({ repo, recorded: isRequested(home, repo, session) || (answerFor(home, repo) === "watch" && changed(repo)) }))
@@ -185,13 +190,22 @@ function scriptChanged(repo: FoundRepo, scripts: PlacedScript[]): boolean {
 }
 
 /** The lines a commit added to the files `isWanted` accepts. */
-function linesOf({ worktree, sha, files }: Commit, isWanted: (file: string) => boolean): Added[] {
-  return files.filter(isWanted).flatMap((file) => linesAdded(worktree, sha, file))
+function linesOf({ folder, sha, files }: Pick<SeenCommit, "folder" | "sha" | "files">, isWanted: (file: string) => boolean): Added[] {
+  return linesAdded(folder, sha, files.filter(isWanted))
 }
 
-/** True when one of the `git commit` runs made one of the moves of a worktree's HEAD. */
-function committedIn(worktree: string, moves: Move[], repo: FoundRepo, runs: CommitRun[]): boolean {
-  return moves.some((move) => madeCommit(move) && runs.some((run) => ranCommit(run, move, worktree, repo.tops)))
+/** True when one of the `git commit` runs made one of the commits that a Repo's reflogs show. */
+function committedIn({ heads, branches }: Reflogs, repo: FoundRepo, runs: CommitRun[]): boolean {
+  const madeOne = (moves: Move[], isThere: (folder: string) => boolean) => moves.some((move) => madeCommit(move) && runs.some((run) => ranCommit(run, move, isThere)))
+  return (
+    heads.some(({ worktree, moves }) => madeOne(moves, (folder) => repo.tops.get(folder) === worktree)) ||
+    branches.some(({ moves, isLeft }) => madeOne(moves.filter(isLeft), (folder) => isGoneFrom(repo, folder)))
+  )
+}
+
+/** True for a folder a Session worked in that was in one of a Repo's clones and is gone, as with a worktree removed since. */
+function isGoneFrom(repo: FoundRepo, folder: string): boolean {
+  return repo.tops.has(folder) && !existsSync(folder)
 }
 
 /** A Session that a Repo's store does not hold and that has to do with the Repo: it `changed` it, or only started in it. */
@@ -214,10 +228,10 @@ export function loadableSessions(home: string, repo: Repo, sources: SessionSourc
   // One search for the folders of every Session: each asks git.
   const folders = read.flatMap(({ opening, changes }) => [opening.folder, ...foldersOf(changes), ...changes.scripts.flatMap(({ tops }) => [...tops])])
   const found = findRepos([repo.folder, ...new Set(folders)])[0]!
-  const worktrees = knownWorktrees(home, found).map((worktree) => ({ worktree, moves: movesOf(worktree) }))
+  const reflogs = reflogsOf(home, found)
   const changedBy = ({ edited, runs, scripts }: Changes) =>
     edited.some((folder) => found.tops.has(folder)) ||
-    worktrees.some(({ worktree, moves }) => committedIn(worktree, moves, found, runs)) ||
+    committedIn(reflogs, found, runs) ||
     scriptChanged(found, scripts)
   return read
     .map(({ id, transcript, opening, changes }) => ({ id, transcript, ...opening, changed: changedBy(changes) }))
@@ -225,13 +239,38 @@ export function loadableSessions(home: string, repo: Repo, sources: SessionSourc
     .sort((a, b) => a.started.localeCompare(b.started))
 }
 
-/** The worktrees of the clones that the event's folders are in, and of the Repo's other clones that rocky has seen. */
-function knownWorktrees(home: string, repo: FoundRepo): string[] {
-  const own = worktreesOf(repo.tops.values())
-  const others = Object.keys(lastMoves(home, repo)).filter((worktree) => !own.includes(worktree))
+/** The clones that the event's folders are in, and the Repo's other clones that rocky has seen, each with its worktrees. */
+function knownClones(home: string, repo: FoundRepo): string[][] {
+  const own = clonesOf(repo.tops.values())
+  const others = Object.keys(lastMoves(home, repo)).filter((worktree) => !own.flat().includes(worktree))
   // Another repo may be at that path by now.
   const same = findRepos(others).filter(({ root }) => root === repo.root)
-  return worktreesOf([...own, ...same.flatMap(({ tops }) => [...tops.values()])])
+  return clonesOf([...own.flat(), ...same.flatMap(({ tops }) => [...tops.values()])])
+}
+
+function knownWorktrees(home: string, repo: FoundRepo): string[] {
+  return knownClones(home, repo).flat()
+}
+
+/**
+ * What the reflogs of a Repo's clones show: the moves of each worktree's HEAD, and
+ * those of each branch, read in a `folder` of its clone. `isLeft` is true for a
+ * commit that only the branch still shows, as the worktree it was made in is gone.
+ */
+type Reflogs = {
+  heads: { worktree: string; moves: Move[] }[]
+  branches: { branch: string; folder: string; moves: Move[]; isLeft: (move: Move) => boolean }[]
+}
+
+function reflogsOf(home: string, repo: FoundRepo): Reflogs {
+  const clones = knownClones(home, repo).map((worktrees) => worktrees.map((worktree) => ({ worktree, moves: movesOf(worktree) })))
+  const branches = clones.flatMap((heads) => {
+    const shown = new Set(heads.flatMap(({ moves }) => moves.filter(madeCommit).map(({ sha }) => sha)))
+    const isLeft = (move: Move) => madeCommit(move) && !shown.has(move.sha)
+    const folder = heads[0]!.worktree
+    return [...branchMovesOf(folder)].map(([branch, moves]) => ({ branch, folder, moves, isLeft }))
+  })
+  return { heads: clones.flat(), branches }
 }
 
 /** The Session an event is about, with its `git commit` runs, and the time since when the commits are judged with them. */
@@ -251,17 +290,91 @@ function linkCommits(home: string, repo: FoundRepo, current: Current | null): vo
   const starts = [...sessionTimes(home, repo).values()].map(({ started }) => started)
   if (starts.length === 0) return
   const earliest = starts.sort()[0]!
-  const before = lastMoves(home, repo)
-  const worktrees = knownWorktrees(home, repo).map((worktree) => {
-    const moves = movesOf(worktree)
-    const last = before[worktree]
+  /** Tells which moves are to be judged, and whether there is one after the `last` that rocky saw. */
+  const newIn = (moves: Move[], last: Move | undefined) => {
     const seen = moves.findLastIndex((move) => move.sha === last?.sha && move.at === last.at && move.action === last.action)
     const isNew = ({ at }: Move, i: number) => at >= second(earliest) && (i > seen || (current !== null && at >= second(current.since)))
-    return { worktree, moves, commits: commitsSeen(worktree, moves, isNew), moved: seen < moves.length - 1 }
+    return { isNew, moved: seen < moves.length - 1 }
+  }
+  const { heads, branches } = reflogsOf(home, repo)
+  const before = lastMoves(home, repo)
+  const worktrees = heads.map(({ worktree, moves }) => {
+    const { isNew, moved } = newIn(moves, before[worktree])
+    return { worktree, moves, commits: commitsSeen(worktree, moves, isNew), moved }
   })
-  const work = new Map(worktrees.flatMap(({ worktree, moves, commits }) => (commits.length > 0 ? [[worktree, workIn(home, repo, moves)] as const] : [])))
-  for (const commit of inOneOrder(worktrees.map(({ commits }) => commits))) linkSessions(home, repo, commit, work.get(commit.worktree)!, current)
+  const beforeOn = lastBranchMoves(home, repo)
+  const left = branches.map(({ branch, folder, moves, isLeft }) => {
+    const { isNew, moved } = newIn(moves, beforeOn[`${folder}:${branch}`])
+    return { key: `${folder}:${branch}`, last: moves.at(-1)!, commits: commitsOn(branch, folder, moves, (move, i) => isLeft(move) && isNew(move, i)), moved }
+  })
+  const gone = commitsGone(home, repo, left.flatMap(({ commits }) => commits), heads, current)
+  const there = worktrees.flatMap(({ worktree, moves, commits }) => {
+    if (commits.length === 0) return []
+    const work = workIn(home, repo, moves)
+    const isThere = (folder: string) => repo.tops.get(folder) === worktree
+    return commits.map((commit) => ({ commit, work, ran: current?.runs.some((run) => ranCommit(run, commit, isThere)) ? [current.id] : [] }))
+  })
+  const linkable = new Map([...gone, ...there].map((found) => [found.commit, found]))
+  for (const commit of inOneOrder([gone.map(({ commit }) => commit), ...worktrees.map(({ commits }) => commits)])) linkSessions(home, repo, linkable.get(commit)!)
   for (const { worktree, moves, moved } of worktrees) if (moved) setLastMove(home, repo, worktree, moves.at(-1)!)
+  const movedOn = left.filter(({ moved }) => moved).map(({ key, last }) => [key, last] as const)
+  if (movedOn.length > 0) setLastBranchMoves(home, repo, Object.fromEntries(movedOn))
+}
+
+/** A commit to link, with the stored work it can hold, and the Sessions whose runs made it. */
+type Linkable = { commit: SeenCommit; work: StoredWork; ran: string[] }
+
+/**
+ * The commits that only a branch still shows, in time order, each with the
+ * worktree it was made in: the one it was linked in, else the one that the runs and
+ * the edits of the Sessions tell. A commit with none holds no work of a Session, and is left out.
+ */
+function commitsGone(home: string, repo: FoundRepo, commits: Omit<SeenCommit, "worktree">[], heads: Reflogs["heads"], current: Current | null): Linkable[] {
+  if (commits.length === 0) return []
+  const real = memo(realPath)
+  const stored = storedWork(home, repo, sessionIds(home, repo))
+  const edits = stored.edits.map((edit) => ({ ...edit, file: real(edit.file) }))
+  const runs = runsAround(home, repo, commits, current)
+  const firstMoves = new Map(heads.map(({ worktree, moves }) => [worktree, moves[0]]))
+  return commits
+    .toSorted((a, b) => a.at.localeCompare(b.at))
+    .flatMap((commit) => {
+      const added = linesOf(commit, () => true)
+      // Another worktree may be at that path by now.
+      const isGone = (folder: string) => {
+        const first = firstMoves.get(folder)
+        return first ? first.at > commit.at : !existsSync(folder)
+      }
+      const ranIn = runs.filter(({ run }) => ranCommit(run, commit, isGone)).flatMap(({ run }) => run.folders.filter(isGone).map(real))
+      const worktree = linkedCommit(home, repo, commit.sha)?.worktree ?? worktreeGone(commit, added, edits, ranIn, isGone)
+      if (!worktree) return []
+      const ran = runs.filter(({ run }) => ranCommit(run, commit, (folder) => isGone(folder) && isIn(worktree, real(folder)))).map(({ session }) => session)
+      // An edit at the same path may be older than that worktree: only its own lines tell that the commit holds it.
+      return [{ commit: { ...commit, worktree }, work: { edits: editsHeld(worktree, added, edits), scripts: stored.scripts }, ran }]
+    })
+}
+
+/** How long after a Session's main Transcript ends its helpers may still commit, in ms. */
+const HELPERS_GO_ON = 24 * 60 * 60 * 1000
+
+/**
+ * The `git commit` runs of the `current` Session, and, when none of them made one
+ * of the commits, those of the stored Sessions that were going on at that time:
+ * these are read from their Transcripts, which takes time.
+ */
+function runsAround(home: string, repo: FoundRepo, commits: Pick<SeenCommit, "sha" | "at">[], current: Current | null): { session: string; run: CommitRun }[] {
+  const own = current?.runs ?? []
+  const unknown = commits.filter((commit) => !own.some((run) => ranCommit(run, commit, (folder) => isGoneFrom(repo, folder))))
+  const lastOf = (ended: string) => new Date(Date.parse(ended) + HELPERS_GO_ON).toISOString()
+  const around = [...sessionTimes(home, repo)].filter(
+    ([id, { started, ended }]) => id !== current?.id && unknown.some(({ at }) => second(started) <= at && at <= lastOf(ended))
+  )
+  const stored = around.flatMap(([session, { ended }]) =>
+    storedSession(home, repo, session)
+      .turns.flatMap(({ calls }) => calls.flatMap((call) => commitRun(call, home, ended) ?? []))
+      .map((run) => ({ session, run }))
+  )
+  return [...stored, ...own.map((run) => ({ session: current!.id, run }))]
 }
 
 /** The edits and the Scripts of the stored Sessions that a worktree's commits can hold. */
@@ -286,20 +399,20 @@ function workIn(home: string, repo: Repo, [first]: Move[]): StoredWork {
  * work it holds. Each of these gets a Snapshot at the commit, unless it was behind
  * a rewritten one too: it then has its Snapshot there, as when it amends its own commit.
  */
-function linkSessions(home: string, repo: FoundRepo, commit: SeenCommit, { edits, scripts }: StoredWork, current: Current | null): void {
-  const { worktree, made } = commit
+function linkSessions(home: string, repo: FoundRepo, { commit, work: { edits, scripts }, ran }: Linkable): void {
+  const { worktree, folder, made } = commit
   const old = commit.from.flatMap((sha) => linkedCommit(home, repo, sha) ?? [])
   // A copy keeps the time of the work: it does not hold the edits made since then.
   const copy = { ...commit, at: made ? commit.at : (old.at(-1)?.at ?? commit.at) }
-  linkCommit(home, repo, copy, old.flatMap(({ sessions }) => sessions), hunksIn(copy))
+  linkCommit(home, repo, copy, old.flatMap(({ sessions }) => sessions), hunksIn(copy, folder))
   if (!made) return
-  const ran = current?.runs.some((run) => ranCommit(run, commit, worktree, repo.tops)) ? [current.id] : []
   const topOf = topFinder()
-  const isThere = (script: Script) => topsOf(script, home, topOf).has(worktree)
+  // A worktree that is gone is the top of nothing.
+  const isThere = (script: Script) => (folder !== worktree ? placesNamed(script, home).some((place) => isIn(worktree, realPath(place))) : topsOf(script, home, topOf).has(worktree))
   const added = linesOf(commit, (file) => scripts.some(({ text }) => namesFile(text, file)))
   const uncommitted = withUncommittedEdits(commit, [...edits, ...scriptEdits(worktree, added, scripts, isThere)], (session) => stillHeld(commitsLinkedTo(home, repo, session), commit))
-  const snapshot = () => ({ id: newId(), at: commit.at, kind: "commit" as const, anchor: anchorOf(worktree, commit) })
-  linkCommit(home, repo, commit, [...ran, ...uncommitted], hunksIn(commit), snapshot)
+  const snapshot = () => ({ id: newId(), at: commit.at, kind: "commit" as const, anchor: anchorOf(folder, commit) })
+  linkCommit(home, repo, commit, [...ran, ...uncommitted], hunksIn(commit, folder), snapshot)
 }
 
 /**
@@ -314,7 +427,7 @@ function hunksIn(commit: Commit, folder = commit.worktree): (work: Work) => Hunk
       const path = join(commit.worktree, file)
       return own.some((edit) => edit.file === path) || scripts.some(({ text }) => namesFile(text, path))
     })
-    return hunksOf(commit, files.flatMap((file) => linesAdded(folder, commit.sha, file)), { edits: own, scripts })
+    return hunksOf(commit, linesAdded(folder, commit.sha, files), { edits: own, scripts })
   }
 }
 
