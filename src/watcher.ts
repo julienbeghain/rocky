@@ -1,6 +1,9 @@
 // The commit watcher: reads the reflog of each worktree's HEAD, which says every
 // move HEAD made, and finds the commits made since rocky last looked. It only
 // reads the repo.
+import { readFileSync } from "node:fs"
+import { join } from "node:path"
+
 import type { Added } from "./linker.ts"
 import { isRebaseStart, isRebaseStep, type Rewrite, rewritesOf } from "./rebase.ts"
 import { branchOf, git, gitWith } from "./repo.ts"
@@ -117,7 +120,31 @@ function contentPut(worktree: string, file: string, ...commits: string[]): strin
 
 /** The lines a commit added to a file, by its path in the repo, in runs, each from its line in the new content. A merge adds none. */
 export function linesAdded(worktree: string, sha: string, file: string): Added[] {
-  const [, ...hunks] = patchOf(worktree, file, sha)
+  return runsIn(file, patchOf(worktree, file, sha))
+}
+
+/** The lines that the files `isWanted` accepts have in a worktree and not in its last commit, in runs: those of a new file that git does not ignore too. */
+export function linesNotCommitted(worktree: string, isWanted: (file: string) => boolean): Added[] {
+  const list = (...args: string[]) => git(worktree, ...args)?.split("\0").filter((file) => file !== "" && isWanted(file)) ?? []
+  const changed = list("diff-index", "--name-only", "--no-renames", "-z", "HEAD")
+  const untracked = list("ls-files", "--others", "--exclude-standard", "-z")
+  return [
+    ...changed.flatMap((file) => runsIn(file, hunksOf(git(worktree, "--literal-pathspecs", "diff-index", ...PATCH, "HEAD", "--", file)))),
+    ...untracked.flatMap((file) => ({ file, start: 1, lines: contentOf(join(worktree, file)).split("\n") })),
+  ]
+}
+
+/** A file's text, or none when it cannot be read, as for a repo inside the repo. */
+function contentOf(path: string): string {
+  try {
+    return readFileSync(path, "utf8")
+  } catch {
+    return ""
+  }
+}
+
+/** The lines that a patch of a file adds, in runs. */
+function runsIn(file: string, [, ...hunks]: string[]): Added[] {
   return hunks.map((hunk) => {
     const [header = "", ...lines] = hunk.split("\n")
     const start = Number(/^@@ -\S+ \+(\d+)/.exec(header)?.[1])
@@ -125,10 +152,17 @@ export function linesAdded(worktree: string, sha: string, file: string): Added[]
   })
 }
 
-/** The patch of a file in a commit, or between two, with no lines around each change: its header, then each hunk. */
+/** The options for a patch with no lines around each change. */
+const PATCH = ["-p", "-U0", "--full-index", "--no-renames", "--no-ext-diff", "--no-textconv"]
+
+/** The patch of a file in a commit, or between two: its header, then each hunk. */
 function patchOf(worktree: string, file: string, ...commits: string[]): string[] {
-  const options = ["-r", "--root", "--no-commit-id", "-p", "-U0", "--full-index", "--no-renames", "--no-ext-diff", "--no-textconv"]
-  return (git(worktree, "--literal-pathspecs", "diff-tree", ...options, ...commits, "--", file) ?? "").split(/^(?=@@ )/m)
+  return hunksOf(git(worktree, "--literal-pathspecs", "diff-tree", "-r", "--root", "--no-commit-id", ...PATCH, ...commits, "--", file))
+}
+
+/** A patch's header, then each of its hunks. */
+function hunksOf(patch: string | null): string[] {
+  return (patch ?? "").split(/^(?=@@ )/m)
 }
 
 /** The commits rewritten by the rebase whose last step is the move at `last`, if it is one and any of its moves is new. */

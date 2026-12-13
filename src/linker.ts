@@ -109,16 +109,45 @@ export function turnEditsIn(session: string, turns: Turn[]): TurnEdit[] {
 }
 
 /**
- * A shell command of several lines, begun at `at`, for which Claude Code kept no
+ * A shell command of several lines, begun at `at` in the folder `cwd`, for which Claude Code kept no
  * record of a change: nothing but its own `text` says what it may have written.
  */
-export type Script = Writer & { at: string; text: string }
+export type Script = Writer & { at: string; text: string; cwd: string }
 
 /** The Scripts in a Session's Turns. */
 export function scriptsIn(session: string, turns: Turn[]): Script[] {
   return turns.flatMap(({ run, turn, calls }) =>
-    calls.flatMap(({ id, at, bash, edits }) => (bash?.command.includes("\n") && at && edits.length === 0 ? { session, run, turn, call: id, at, text: bash.command } : []))
+    calls.flatMap(({ id, at, bash, edits }) => (bash?.command.includes("\n") && at && edits.length === 0 ? { session, run, turn, call: id, at, text: bash.command, cwd: bash.cwd } : []))
   )
+}
+
+const CD = new RegExp(String.raw`(?:^|[\s;&|(])cd\s+(${WORD})`, "g")
+
+/**
+ * The places a Script may have worked in: the folders it went to, else the one it
+ * began in, and each path its text gives in full. `home` is what `~` stands for.
+ */
+export function placesNamed({ text, cwd }: Script, home: string): string[] {
+  const known = text.replaceAll(/\$(?:HOME\b|\{HOME\})/g, home)
+  let folder: string | null = cwd
+  const visited = [...known.matchAll(CD)].flatMap((match) => (folder = goTo(folder, match[1]!, home)) ?? [])
+  const paths = known.match(/(?<![\w.~:/-])~?\/[^\s"'`$;&|()<>,:*?=\\]+/g) ?? []
+  return [...new Set([...(visited.length > 0 ? visited : [cwd]), ...paths.map((path) => path.replace(/^~/, home))])]
+}
+
+/**
+ * The edits that Scripts made of files in a worktree, as far as their text says:
+ * a Script that worked there (`isThere`), that names a file and holds one of the
+ * lines `added` to it, as it is.
+ */
+export function scriptEdits(worktree: string, added: Added[], scripts: Script[], isThere: (script: Script) => boolean): Edit[] {
+  return scripts.flatMap((script) => {
+    const lines = new Set(script.text.split("\n").filter((line) => /\w/.test(line)))
+    const held = added.filter((run) => run.lines.some((line) => lines.has(line)) && namesFile(script.text, run.file))
+    if (held.length === 0 || !isThere(script)) return []
+    const { session, at } = script
+    return [...new Set(held.map(({ file }) => file))].map((file) => ({ session, file: join(worktree, file), at, until: at }))
+  })
 }
 
 /** What Sessions did that can have written a line. Each edit gives its file by its real path, when linked. */

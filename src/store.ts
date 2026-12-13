@@ -228,9 +228,14 @@ function workOf(db: DatabaseSync, sessions: string[]): Work {
       edits.all(session).map((row): TurnEdit => ({ ...writerOf(session, row), ...changeOf(row), added: JSON.parse(String(row.added)) }))
     ),
     scripts: sessions.flatMap((session) =>
-      scripts.all(session).map((row): Script => ({ ...writerOf(session, row), at: String(row.at), text: String(row.text) }))
+      scripts.all(session).map(scriptOf)
     ),
   }
+}
+
+/** The Script that a row of the index holds. */
+function scriptOf(row: Record<string, unknown>): Script {
+  return { ...writerOf(String(row.session), row), at: String(row.at), text: String(row.text), cwd: String(row.cwd) }
 }
 
 /** The tool call that a row of a Session in the index is about. */
@@ -247,6 +252,11 @@ function changeOf({ file, at, until }: Record<string, unknown>): Omit<Edit, "ses
 export function storedEdits(home: string, repo: Repo): Edit[] {
   const rows = withIndex(home, repo, (db) => db.prepare("SELECT session, file, at, until FROM edits").all())
   return rows.map((row) => ({ session: String(row.session), ...changeOf(row) }))
+}
+
+/** Every Script of the Sessions in a Repo's store. */
+export function storedScripts(home: string, repo: Repo): Script[] {
+  return withIndex(home, repo, (db) => db.prepare("SELECT * FROM scripts").all()).map(scriptOf)
 }
 
 /** The last move of HEAD that rocky saw in each worktree of a Repo's clones, by folder, kept in `worktrees.json`. */
@@ -562,7 +572,7 @@ function append(file: string, lines: Buffer, copied: Copied = { source: 0, store
 }
 
 /** Bump when the index's tables change: an index of another version is rebuilt from the files. */
-const INDEX_VERSION = 7
+const INDEX_VERSION = 8
 
 const INDEX_TABLES = `
   DROP TABLE IF EXISTS sessions;
@@ -582,7 +592,7 @@ const INDEX_TABLES = `
     PRIMARY KEY (session, run, call, file)
   );
   CREATE TABLE scripts (
-    session TEXT NOT NULL, run TEXT NOT NULL, turn INTEGER NOT NULL, call TEXT NOT NULL, at TEXT NOT NULL, text TEXT NOT NULL,
+    session TEXT NOT NULL, run TEXT NOT NULL, turn INTEGER NOT NULL, call TEXT NOT NULL, at TEXT NOT NULL, text TEXT NOT NULL, cwd TEXT NOT NULL,
     PRIMARY KEY (session, run, call)
   );
   CREATE VIRTUAL TABLE texts USING fts5 (
@@ -659,8 +669,8 @@ function indexSession(db: DatabaseSync, store: string, id: string): void {
   for (const { run, turn: number, call, file, at, until, added } of turnEditsIn(id, session.turns)) {
     edit.run(id, run ?? "", number, call, file, at, until, JSON.stringify(added))
   }
-  const script = db.prepare("INSERT OR REPLACE INTO scripts VALUES (?, ?, ?, ?, ?, ?)")
-  for (const { run, turn: number, call, at, text } of scriptsIn(id, session.turns)) script.run(id, run ?? "", number, call, at, text)
+  const script = db.prepare("INSERT OR REPLACE INTO scripts VALUES (?, ?, ?, ?, ?, ?, ?)")
+  for (const { run, turn: number, call, at, text, cwd } of scriptsIn(id, session.turns)) script.run(id, run ?? "", number, call, at, text, cwd)
   indexTexts(db, id, session, snapshotsOf(store, id))
 }
 

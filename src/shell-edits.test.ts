@@ -1,4 +1,4 @@
-import { mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs"
+import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 
 import { describe, expect, it } from "vitest"
@@ -274,6 +274,101 @@ describe("a commit the owner makes of what a shell command changed", () => {
 
     expect(await show("HEAD~1")).toContain(`Session ${agent.id}`)
     expect(await show("HEAD")).toMatch(/^No session behind commit/)
+  })
+})
+
+describe("a Session that started outside the repo and changed it only with commands that Claude Code kept no record for", () => {
+  const writes = (dir: string, file: string, text: string) => `cd '${dir}'\ncat > ${file} <<'EOF'\n${text}\nEOF`
+
+  async function outside() {
+    const world = await watched()
+    const folder = join(world.box.home, "threads")
+    mkdirSync(folder)
+    const sessions = join(storeOf(world.box, world.dir), "sessions")
+    return {
+      ...world,
+      agent: transcript(world.box.home, folder, undefined, world.clock),
+      stored: () => (existsSync(sessions) ? readdirSync(sessions) : []),
+    }
+  }
+
+  it.each([["a new file", "notes.md"], ["a file of the last commit", "README.md"]])("is stored when %s holds its lines, and the owner's commit links to it and to its Turn", async (_case, file) => {
+    const { box, dir, git, session, agent, stored, wrote, show } = await outside()
+    agent.prompt("What is there?")
+    agent.bash(`cd '${dir}'\ncat README.md`)
+    await hookFor(box, agent)
+    expect(stored()).toEqual([])
+
+    agent.prompt("Write it.")
+    agent.bash(writes(dir, file, "one\ntwo"))
+    await hookFor(box, agent)
+    expect(stored()).toEqual([agent.id])
+
+    git(dir, "add", ".")
+    git(dir, "commit", "-qm", "By the owner")
+    await hookFor(box, session(), "session-start")
+    expect(await show("HEAD")).toContain(`Session ${agent.id}`)
+    expect(await wrote(`${file}:2`)).toMatchObject({ turn: 2, session: agent.id })
+
+    writeFileSync(join(dir, file), "one\ntwo\nthree\none\n")
+    git(dir, "commit", "-qam", "By hand")
+    await hookFor(box, session(), "session-start")
+    expect(await show("HEAD")).toMatch(/^No session behind commit/)
+  })
+
+  it("is stored when the owner committed its lines before the turn ended, and by rocky load", async () => {
+    const { box, dir, git, agent, stored, show } = await outside()
+    agent.prompt("Write the notes.")
+    agent.bash(writes(dir, "notes.md", "one"))
+    git(dir, "add", ".")
+    git(dir, "commit", "-qm", "By the owner")
+
+    const listed = await box.run(["load", dir], { env: { ROCKY_NOW: "2026-12-08T12:00:00.000Z" } })
+    expect(listed.output).toContain(agent.id)
+    expect(stored()).toEqual([])
+    await hookFor(box, agent)
+    expect(stored()).toEqual([agent.id])
+    expect(await show("HEAD")).toContain(`Session ${agent.id}`)
+  })
+
+  it("is not stored when the lines are another's: it only names the file, holds them for a file elsewhere, or ran after the commit", async () => {
+    const { box, dir, git, agent, stored } = await outside()
+    const other = box.repo("other", { date: "2026-12-01T00:00:00Z" })
+    writeFileSync(join(dir, "notes.md"), "one\n")
+    agent.prompt("Look at the notes.")
+    agent.bash(`cd '${dir}'\ncat notes.md\necho done`)
+    agent.bash(writes(other, "notes.md", "one"))
+    await hookFor(box, agent)
+    expect(stored()).toEqual([])
+
+    git(dir, "add", ".")
+    git(dir, "commit", "-qm", "By hand")
+    agent.bash(writes(dir, "notes.md", "one"))
+    await hookFor(box, agent)
+    expect(stored()).toEqual([])
+  })
+
+  it("is not stored for a worktree of its own that is gone, inside the repo", async () => {
+    const { box, dir, agent, stored } = await outside()
+    const tree = join(dir, ".worktrees/a")
+    box.git(dir, "worktree", "add", "-q", "-b", "a", tree)
+    agent.prompt("Write the notes there.")
+    agent.bash(writes(tree, "notes.md", "one"))
+    box.git(dir, "worktree", "remove", "--force", tree)
+    writeFileSync(join(dir, "notes.md"), "one\n")
+    await hookFor(box, agent)
+
+    expect(stored()).toEqual([])
+  })
+
+  it("is not stored in a repo that is not watched, and leaves no store there", async () => {
+    const { box, agent } = await outside()
+    const other = box.repo("other", { date: "2026-12-01T00:00:00Z" })
+    agent.prompt("Write the notes.")
+    agent.bash(writes(other, "notes.md", "one"))
+    await hookFor(box, agent)
+
+    expect(existsSync(storeOf(box, other))).toBe(false)
   })
 })
 

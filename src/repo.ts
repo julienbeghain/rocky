@@ -92,6 +92,24 @@ export function realPath(path: string): string {
   return dirname(path) === path ? path : join(realPath(dirname(path)), basename(path))
 }
 
+/**
+ * Finds the top folder of the clone or worktree that holds a file or a folder, or
+ * null outside any. It asks git only once for each, so it can look at many paths.
+ * One that is gone has none: it may have been in a worktree removed since, inside another clone.
+ */
+export function topFinder(): (path: string) => string | null {
+  const topAt = memo(topFolder)
+  return memo((path) => {
+    if (!existsSync(path)) return null
+    let folder = existingFolder(path)
+    while (!existsSync(join(folder, ".git"))) {
+      if (dirname(folder) === folder) return null
+      folder = dirname(folder)
+    }
+    return topAt(folder)
+  })
+}
+
 function existingFolder(path: string): string {
   while (!statSync(path, { throwIfNoEntry: false })?.isDirectory() && dirname(path) !== path) path = dirname(path)
   return path
