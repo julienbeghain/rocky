@@ -46,7 +46,7 @@ An edit is an Edit or Write call whose result is not an error, in the session or
 
 A script is a Bash command of several lines with no record of a change. It counts as a change when git shows what it wrote: at each turn end, rocky looks in the clones and worktrees the command went to or names, when their repo is watched. One of the lines not committed there yet, or added by a commit made there since, must be in the command's text as it is, and the command must name that line's file. So a `sed -i` with no record still goes unseen, and so does a script in a folder that is gone, or that only a variable names.
 
-A commit counts when a Bash call ran `git commit` and the repo's reflog shows the commit.
+A commit counts when a Bash call ran `git commit` and one of the repo's reflogs shows the commit.
 
 ## Recording on request
 
@@ -78,7 +78,7 @@ rocky load [<repo folder>] [--since <YYYY-MM-DD>] [--all] --yes   # "Amaze! 8 se
 
 It lists each session that edited a file or made a commit in the repo, that its store does not hold, and whose last line is from the `--since` day or later (30 days ago by default). `--all` adds the sessions that only started there. Each session is stored whole and linked to its commits and lines, as if rocky had seen it, with a Snapshot at each commit. You can run it again: it skips what the store holds. The repo need not be watched, and loading does not watch it. If you go on with a loaded session, rocky keeps adding to it.
 
-Three limits. Claude Code deletes transcripts, after 30 days by default, and rocky cannot load those. A commit is linked only while a reflog still shows it, so not one made in a worktree that is gone. And a session you made rocky forget is listed again for as long as Claude Code keeps its transcript.
+Three limits. Claude Code deletes transcripts, after 30 days by default, and rocky cannot load those. A commit is linked only while a reflog still shows it: that of its worktree, or that of its branch once the worktree is gone. git keeps a reflog's lines for 90 days by default. And a session you made rocky forget is listed again for as long as Claude Code keeps its transcript.
 
 ## Snapshots
 
@@ -101,14 +101,16 @@ Each Snapshot ends with the command that prints its session's raw transcript, `R
 
 ## Commits
 
-rocky links each commit to the sessions behind it, with no git hook, trailer, note or ref. At each turn end and session start in a repo (and before compaction, at session end, and when a session is recorded on request), it reads the reflog of `HEAD` in each worktree of each clone it knows, and looks at the commits made since the last time. So a commit you make from a terminal is linked at the next turn end of an open session, or at the next session start. A commit links to:
+rocky links each commit to the sessions behind it, with no git hook, trailer, note or ref. At each turn end and session start in a repo (and before compaction, at session end, and when a session is recorded on request), it reads the reflog of `HEAD` in each worktree of each clone it knows, and the reflog of each branch, and looks at the commits made since the last time. So a commit you make from a terminal is linked at the next turn end of an open session, or at the next session start. A commit links to:
 
 - the session that ran `git commit`, itself or through a subagent run. rocky knows the commit by the SHA git printed. After a quiet commit, or one made in a background call, it goes by the time and the worktree, or by the time alone when the command names its folder with a variable. A background call lasts until Claude Code says it is over, in any of the session's transcripts, or until the agent stops it with TaskStop;
 - each recorded session with uncommitted edits, in that worktree, to the files the commit changed. An edit is uncommitted until the first commit after it that changes its file. It is uncommitted again when `git reset` takes that commit off the branch, and the new commit puts back some of what the reset took out of the file: one of the lines, or the whole content. A commit that the new commit or any branch still holds is not undone, as when another reset put it back. A script counts as an edit of each file it names when its text holds a line that the commit added to that file.
 
+A helper often commits in a worktree of its own, which is removed as soon as its work is merged. The worktree takes the reflog of its `HEAD` with it, and the branch keeps its own. So rocky also looks at each commit that only a branch's reflog shows. It finds the folder the worktree had from the `git commit` runs going on at that moment, in this session and in the others stored, else from the edits that wrote the commit's lines. Such a commit links to the session that ran `git commit` in that folder, and to each session with uncommitted edits there that wrote one of the lines the commit added. When two runs fit and no line tells them apart, it is not linked.
+
 Each session linked gets a Snapshot at the commit. After `git commit --amend` or a rebase, the new commit has the links of the old one, and those sessions get no second Snapshot. The old commit keeps its links too. A fixup or a squash puts the links of both commits on the one they become.
 
-Four cases are not covered. A commit that a script makes is linked only by the edits it holds, when the command the agent ran does not say `git commit`. A quiet commit in another repo that only a variable names is not linked. A worktree takes its reflog with it when it is removed, so a commit made in one that is gone before the next turn end is not linked. And amending or rebasing the repo's first commit makes a new repo for rocky, as a store is named by that commit.
+Four cases are not covered. A commit that a script makes is linked only by the edits it holds, when the command the agent ran does not say `git commit`. A quiet commit in another repo that only a variable names is not linked. A commit made in a worktree that is gone before the next turn end is not linked when its branch is deleted too, when it was made on a detached `HEAD`, or when a rebase there copied it. And amending or rebasing the repo's first commit makes a new repo for rocky, as a store is named by that commit.
 
 ```sh
 rocky show <sha> [<repo folder>]            # the sessions behind a commit, with all their Snapshots and Notes
@@ -247,6 +249,7 @@ The store is part of rocky's interface: you and your agents can open and grep it
     hand-marks.json                  the texts marked by hand: kind, text
     index.sqlite                     a cache of the files below; rocky rebuilds it when it is damaged, and rocky reindex on request
     worktrees.json                   the last move of HEAD rocky saw in each worktree, by folder (sha, at, action, detail)
+    branches.json                    the last move rocky saw of each branch, by clone and name
     commits/<sha>.json               a linked commit: sha, at, worktree, files (those it changed), from (the commits it rewrites), sessions (the ids linked to it), hunks (its lines that a Turn wrote)
     sessions/<session-id>/
       session.json                   id, agent, transcript (the source path), requested (see below), copied (how much of each file is stored)
@@ -265,7 +268,7 @@ Each turn end appends the new lines as one more gzip member, so `gzip -dc transc
 
 In a Snapshot's `anchor`, `head` is null before the first commit, `branch` is null on a detached `HEAD`, and `mergeBase` is null when rocky finds no default branch or no shared commit. Only a Snapshot made by hand has a `note`.
 
-In a commit's file, `at` is when the commit was made, and a commit that a rebase copied keeps the time of the old one. Each of its `hunks` is a run of lines the commit added that one edit wrote: `file` (its path in the repo), `start` and `end` (line numbers in the commit's version of the file, `end` included), `session`, `run` (null for the main transcript, else `agent-<id>`), `turn` and `call` (the edit's tool call id). Deleting `worktrees.json` is safe: rocky then looks at every commit the reflogs still hold, and links none twice.
+In a commit's file, `at` is when the commit was made, and a commit that a rebase copied keeps the time of the old one. Each of its `hunks` is a run of lines the commit added that one edit wrote: `file` (its path in the repo), `start` and `end` (line numbers in the commit's version of the file, `end` included), `session`, `run` (null for the main transcript, else `agent-<id>`), `turn` and `call` (the edit's tool call id). Deleting `worktrees.json` and `branches.json` is safe: rocky then looks at every commit the reflogs still hold, and links none twice.
 
 `marks.json` holds, for each transcript file, how many lines were scanned as they came in (`scanned`) and its `marks`, and the `marks` of each Snapshot that has one. A mark has `line` (from 1), `start` and `end` (bytes in that line, `end` not included), `kind` (secret, personal or client) and `by` (the detector, or `hand`). It does not repeat the sensitive text. `hand-marks.json` does hold the texts you marked, because rocky looks for them in later sessions.
 
