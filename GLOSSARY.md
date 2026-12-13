@@ -41,7 +41,7 @@ One prompt in a **Session** and the agent's work until it stops to wait. A chang
 _Avoid_: Step, exchange
 
 **Transcript**:
-The complete, unredacted record of a **Session**, as the agent wrote it.
+The unredacted record of a **Session**, as the agent wrote it. rocky's copy leaves out only the pictures the agent took or opened.
 _Avoid_: Log, history
 
 **Sensitive mark**:

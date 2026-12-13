@@ -233,8 +233,8 @@ The store is part of rocky's interface: you and your agents can open and grep it
     commits/<sha>.json               a linked commit: sha, at, worktree, files (those it changed), from (the commits it rewrites), sessions (the ids linked to it), hunks (its lines that a Turn wrote)
     sessions/<session-id>/
       session.json                   id, agent, transcript (the source path), requested (see below), copied (how much of each file is stored)
-      transcript.jsonl.gz            the session's transcript, byte for byte
-      subagents/agent-<id>.jsonl.gz  each subagent run's transcript, byte for byte
+      transcript.jsonl.gz            the session's transcript, without the pictures the agent took or opened
+      subagents/agent-<id>.jsonl.gz  each subagent run's transcript, in the same way
       snapshots/<snapshot-id>.json   id, at, kind (by-hand, commit, pre-compact or session-end), anchor (head, branch, mergeBase), note
       marks.json                     the sensitive marks of these transcripts and Snapshots
     pending/<session-id>.json        an unrecorded session: id, folder, started, prompt (the first one), transcript (the source path)
@@ -242,7 +242,9 @@ The store is part of rocky's interface: you and your agents can open and grep it
 
 Each store is named by the repo's root commit (the oldest, if it has several), so a re-clone, a worktree or a renamed remote finds the same store. `repo.json` holds the display name (the remote URL's last part, or the folder name), the remote URL and your watch answer. A repo with no commits is stored under `folder-<hash>/`, with its folder in `repo.json`; the next time rocky looks at the repo after its first commit, it moves the store to `<root-sha>/`.
 
-A transcript is stored whole and unredacted, as Claude Code wrote it. Each turn end appends the new lines as one more gzip member, so `gzip -dc transcript.jsonl.gz` prints the exact source lines; a last line Claude Code is still writing waits for the next turn end. `session.json` counts, for each stored file, the source bytes copied (`source`) and the stored file's size after them (`stored`). `requested` is there only when the session was recorded on request: it is the clone or worktree the request named. A session's `pending/` file goes when the session is recorded.
+A transcript is stored unredacted, as Claude Code wrote it, but for one thing: the pictures the agent took or opened. These are the PNG, JPEG, GIF and WebP pictures in a tool's result, such as a screenshot or an image file it read. A note takes the place of each, such as `[picture not kept by rocky: 120 KB]`. No command of rocky shows them, they take about a third of a store, and the scan for sensitive text cannot read them. The pictures you paste in a prompt are kept, and so is a PDF. A picture you only name by its path is one the agent opens, so it is not kept. Once Claude Code deletes its own transcript, a picture rocky did not keep is gone. Transcript lines that rocky stored before it left pictures out keep theirs.
+
+Each turn end appends the new lines as one more gzip member, so `gzip -dc transcript.jsonl.gz` prints every source line, in order; a last line Claude Code is still writing waits for the next turn end. `session.json` counts, for each stored file, the source bytes copied (`source`) and the stored file's size after them (`stored`). `requested` is there only when the session was recorded on request: it is the clone or worktree the request named. A session's `pending/` file goes when the session is recorded.
 
 In a Snapshot's `anchor`, `head` is null before the first commit, `branch` is null on a detached `HEAD`, and `mergeBase` is null when rocky finds no default branch or no shared commit. Only a Snapshot made by hand has a `note`.
 
