@@ -102,7 +102,7 @@ describe("rocky why, on a committed line", () => {
     const BLOCK = "export function greetTheWholeCrew(names: string[]) {\n  return names.map((name) => `hello ${name}`)\n}\n"
 
     /** An agent's commit of `src/all.ts`, which ends with BLOCK, and then one that moved BLOCK to another file. */
-    async function moved(target: string, move: "in a terminal" | "by an agent that typed it again") {
+    async function moved(target: string, move: "in a terminal" | "by an agent that typed it again" | "by an agent that copied it") {
       const world = await watched()
       const { box, dir, session, git, short } = world
       const [from, to] = [join(dir, "src/all.ts"), join(dir, target)]
@@ -117,7 +117,7 @@ describe("rocky why, on a committed line", () => {
 
       const mover = session()
       mover.prompt("Split the file.")
-      writeFileSync(from, "const first = 1\n")
+      writeFileSync(from, move === "by an agent that copied it" ? `const first = 2\n${BLOCK}` : "const first = 1\n")
       writeFileSync(to, `// Greetings.\n${BLOCK}`)
       if (move === "in a terminal") {
         git(dir, "add", "src")
@@ -142,8 +142,16 @@ describe("rocky why, on a committed line", () => {
       expect(await why("src/greet.ts:1")).toEqual({ output: `No session behind commit ${split} of app. rocky did not see why.`, code: 0 })
     })
 
-    it("keeps the Turn that typed it again to move it", async () => {
-      const { why, mover, split } = await moved("src/greet.ts", "by an agent that typed it again")
+    it("finds the Turn that first wrote it when another Turn typed it again to move it", async () => {
+      const { why, author, mover, original, split } = await moved("src/greet.ts", "by an agent that typed it again")
+      for (const line of [2, 3, 4]) {
+        expect((await why(`src/greet.ts:${line}`)).output).toContain(`in commit ${original} of app, came from turn 1 of session ${author.id}.\n`)
+      }
+      expect((await why("src/greet.ts:1")).output).toContain(`in commit ${split} of app, came from turn 1 of session ${mover.id}.\n`)
+    })
+
+    it("keeps the Turn that wrote a line that reads like an older one, which stays where it was", async () => {
+      const { why, mover, split } = await moved("src/greet.ts", "by an agent that copied it")
       expect((await why("src/greet.ts:2")).output).toContain(`in commit ${split} of app, came from turn 1 of session ${mover.id}.\n`)
     })
   })

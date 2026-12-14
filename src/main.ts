@@ -27,7 +27,7 @@ import { hunksOf, scriptsIn, turnEditsIn, writersOf } from "./linker.ts"
 import { KINDS } from "./marks.ts"
 import { copiedFrom } from "./rebase.ts"
 import { handle, type LoadableSession, loadableSessions, markByHand, relink, rescan } from "./recorder.ts"
-import { blame, type Blamed, commitNamed, findRepo, memo, realPath, type Repo } from "./repo.ts"
+import { blame, type Blamed, commitNamed, findRepo, memo, realPath, removesLine, type Repo } from "./repo.ts"
 import {
   type Answer,
   answerFor,
@@ -403,7 +403,7 @@ function why(args: string[], io: Io): Result {
   if ("code" in found) return found
   const place = { file: relative(found.repo.folder, file), line: asked.line }
   const blamed = blame(file, asked.line)
-  return isCommitted(blamed) ? committed(found, file, blamed, place, io.github) : uncommitted(found.home, file, lines, place, io)
+  return isCommitted(blamed) ? committed(found, file, lines, blamed, place, io.github) : uncommitted(found.home, file, lines, place, io)
 }
 
 /** The file and the line that `rocky why` takes, as `<file>:<line>`, or null when it is given no such one. */
@@ -418,12 +418,17 @@ function isCommitted(blamed: Blamed | null): blamed is Committed {
   return blamed !== null && blamed.sha !== null
 }
 
-/** Explains a committed line from its commit, or, when that has no Turn for it and only moved it, from the commit that first added it. */
-function committed(found: Found, file: string, blamed: Committed, place: FileLine, github: GitHub): Result {
+/**
+ * Explains a committed line, of a file and its `lines`, from its commit, or from the one that first added it when its
+ * commit only moved it. A Turn that moved a line can have typed it again, so its edit holds the line too: but the line
+ * was moved if the same commit removed it elsewhere. If not, the Turn wrote a line that only reads like an older one.
+ */
+function committed(found: Found, file: string, lines: string[], blamed: Committed, place: FileLine, github: GitHub): Result {
   const here = explainedBy(found, blamed, place, github)
-  if (here.turn) return here.result
-  const moved = blame(file, place.line, { followMoved: true })
-  return isCommitted(moved) && moved.sha !== blamed.sha ? explainedBy(found, moved, place, github).result : here.result
+  const first = blame(file, place.line, { followMoved: true })
+  if (!isCommitted(first) || first.sha === blamed.sha) return here.result
+  if (here.turn && !removesLine(found.repo.folder, blamed.sha, lines[place.line - 1]!)) return here.result
+  return explainedBy(found, first, place, github).result
 }
 
 /** What a commit says of a line it added: the `turn` it links the line to, when there is one, else the Sessions behind it. */
