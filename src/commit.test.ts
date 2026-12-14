@@ -5,7 +5,7 @@ import { gunzipSync } from "node:zlib"
 import { describe, expect, it } from "vitest"
 
 import { tick } from "./testing/clock.ts"
-import { DAMAGES, everythingIn, hookFor, logged, REBUILT_APP, sandbox, shell, storeOf } from "./testing/harness.ts"
+import { DAMAGES, everythingIn, hookFor, IGNORES_CASE, logged, REBUILT_APP, sandbox, shell, storeOf } from "./testing/harness.ts"
 import { type Background, transcript } from "./testing/transcript.ts"
 import { watched } from "./testing/watched.ts"
 
@@ -27,6 +27,8 @@ describe("a commit the agent makes", () => {
     ["after cd, from elsewhere", "..", "cd app && git add . && git commit -qm 'Say goodbye'"],
     ["with git -C, from elsewhere", "..", "git -C 'app' add . && git -c core.abbrev=12 -C 'app' commit -m 'Say goodbye' | tail -1"],
     ["after cd ~, from elsewhere", "..", "cd ~/app && git add . && git commit -qm 'Say goodbye'"],
+    ["after cd to a symlink to a folder in the repo", "..", "mkdir app/src && ln -s app/src linked && cd linked && git add .. && git commit -qm 'Say goodbye'"],
+    ["with git -C to a symlink to a folder in the repo", "..", "mkdir app/src && ln -s app/src linked && git -C linked add .. && git -C linked commit -qm 'Say goodbye'"],
     ["after cd to a folder only the shell knows", ".", 'DIR=$PWD; cd "$DIR" && git add . && git commit -m "Say goodbye"'],
     ["quietly, with git -C and a variable", ".", 'W="$PWD"; git add . && git -C "$W" commit -qm "Say goodbye"'],
     ["quietly, after cd to a variable", ".", 'W="$PWD"; cd "$W" && git add . && git commit -qm "Say goodbye"'],
@@ -61,6 +63,19 @@ describe("a commit the agent makes", () => {
     const agent = session()
     agent.prompt("Make it say goodbye on feat.")
     agent.bash(`W='${side}'; echo goodbye > "$W/README.md"; git -C "$W" commit -qam 'Say goodbye'`)
+
+    await hookFor(box, agent)
+
+    expect(await show(head(side))).toContain(`Session ${agent.id}`)
+  })
+
+  it.runIf(IGNORES_CASE)("links to the Session that made it in another worktree, named in another letter case", async () => {
+    const { box, dir, git, session, show, head } = await watched()
+    const side = join(box.home, "Side")
+    git(dir, "worktree", "add", "-b", "feat", side)
+    const agent = session()
+    agent.prompt("Make it say goodbye on feat.")
+    agent.bash(`cd '${join(box.home, "side")}' && echo goodbye > README.md && git commit -qam 'Say goodbye'`)
 
     await hookFor(box, agent)
 

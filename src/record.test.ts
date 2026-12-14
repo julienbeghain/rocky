@@ -1,4 +1,4 @@
-import { existsSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs"
+import { existsSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 import { DatabaseSync } from "node:sqlite"
 import { gunzipSync } from "node:zlib"
@@ -133,6 +133,24 @@ describe("a Session that changes a Watched repo", () => {
       expect(unzipped(join(storeOf(box, dir), "sessions", session.id, "transcript.jsonl.gz"))).toBe(readFileSync(session.path, "utf8"))
     }
     expect(sessionsOf(box, read!)).toEqual([])
+  })
+
+  it.each(["outside any repo", "inside another Watched repo"])("is stored where it edits a file through a symlink to a folder in the Repo, from %s", async (place) => {
+    const box = sandbox()
+    const dir = box.repo("app")
+    box.write("app/src/a.ts", "one\n")
+    const other = box.repo("dotfiles", { date: "2001-01-01T00:00:00Z" })
+    for (const each of [dir, other]) await box.run(["watch", each])
+    const link = join(place === "outside any repo" ? box.home : other, "linked")
+    symlinkSync(join(dir, "src"), link)
+    const session = transcript(box.home, box.home)
+
+    session.prompt("Make it two.")
+    session.edit(join(link, "a.ts"), "one", "two")
+    await hookFor(box, session)
+
+    expect(sessionsOf(box, dir)).toEqual([session.id])
+    expect(sessionsOf(box, other)).toEqual([])
   })
 
   it("is stored as the exact source bytes, holding back a last line Claude Code has not finished writing", async () => {
