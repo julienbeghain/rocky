@@ -145,6 +145,8 @@ For a line that no edit holds, rocky looks at the Bash commands that Claude Code
 
 A line that nothing wrote as it is, because someone changed it after the agent, gets the commit's sessions instead, with their Snapshots and Notes and the command that prints each transcript. So do the lines of a merge.
 
+When a commit moved lines from one place to another, in the same file or between files it changed, `git blame` names that commit and not the one that wrote them. So for a line that no Turn wrote in the commit `git blame` names, rocky follows the move, with `git blame -C`, and answers from the commit that first added the line. Git follows a block of lines only when it holds enough text, 40 letters and digits between files, so a short line moved alone is not followed. A line that a Turn typed again while it moved it keeps that Turn.
+
 A commit keeps the line links of the day it was linked. To link its lines again, after you update rocky:
 
 ```sh

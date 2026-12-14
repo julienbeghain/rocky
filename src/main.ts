@@ -27,7 +27,7 @@ import { hunksOf, scriptsIn, turnEditsIn, writersOf } from "./linker.ts"
 import { KINDS } from "./marks.ts"
 import { copiedFrom } from "./rebase.ts"
 import { handle, type LoadableSession, loadableSessions, markByHand, relink, rescan } from "./recorder.ts"
-import { blame, type Blamed, commitNamed, findRepo, memo, realPath, type Repo } from "./repo.ts"
+import { blame, type Blamed, blameMoved, commitNamed, findRepo, memo, realPath, type Repo } from "./repo.ts"
 import {
   type Answer,
   answerFor,
@@ -403,7 +403,7 @@ function why(args: string[], io: Io): Result {
   if ("code" in found) return found
   const place = { file: relative(found.repo.folder, file), line: asked.line }
   const blamed = blame(file, asked.line)
-  return blamed?.sha ? committed(found, { ...blamed, sha: blamed.sha }, place, io.github) : uncommitted(found.home, file, lines, place, io)
+  return isCommitted(blamed) ? committed(found, file, blamed, place, io.github) : uncommitted(found.home, file, lines, place, io)
 }
 
 /** The file and the line that `rocky why` takes, as `<file>:<line>`, or null when it is given no such one. */
@@ -412,10 +412,24 @@ function lineArgument(args: string[]): { path: string; line: number } | null {
   return path && line ? { path, line: Number(line) } : null
 }
 
-/** Explains a committed line: the Turn its commit links it to, else the Sessions behind that commit. */
-function committed(found: Found, blamed: Blamed & { sha: string }, place: FileLine, github: GitHub): Result {
+type Committed = Blamed & { sha: string }
+
+function isCommitted(blamed: Blamed | null): blamed is Committed {
+  return blamed !== null && blamed.sha !== null
+}
+
+/** Explains a committed line from its commit, or, when that has no Turn for it and only moved it, from the commit that first added it. */
+function committed(found: Found, file: string, blamed: Committed, place: FileLine, github: GitHub): Result {
+  const here = explainedBy(found, blamed, place, github)
+  if (here.turn) return here.result
+  const moved = blameMoved(file, place.line)
+  return isCommitted(moved) && moved.sha !== blamed.sha ? explainedBy(found, moved, place, github).result : here.result
+}
+
+/** What a commit says of a line it added: the `turn` it links the line to, when there is one, else the Sessions behind it. */
+function explainedBy(found: Found, blamed: Committed, place: FileLine, github: GitHub): { turn: boolean; result: Result } {
   const links = linksOf(found, blamed.sha, github, blamed.file)
-  if ("code" in links) return links
+  if ("code" in links) return { turn: false, result: links }
   const { home, repo } = found
   const { commit, of: from } = links
   const hunk = commit.hunks?.find(({ file, start, end }) => file === blamed.file && start <= blamed.line && blamed.line <= end)
@@ -423,9 +437,10 @@ function committed(found: Found, blamed: Blamed & { sha: string }, place: FileLi
   const turn = hunk && turns?.find((each) => each.turn === hunk.turn)
   if (hunk && turns && turn) {
     const raw = { file: storedTranscript(home, repo, hunk.session, hunk.run), zipped: true }
-    return { output: voice.turnFound({ ...place, commit: from, session: hunk.session, ...spoken(turn, turns), wrote: hunk.call, raw }), code: 0 }
+    const output = voice.turnFound({ ...place, commit: from, session: hunk.session, ...spoken(turn, turns), wrote: hunk.call, raw })
+    return { turn: true, result: { output, code: 0 } }
   }
-  return { output: voice.noTurnFound(place, from, sessionsBehind(found, commit)), code: 0 }
+  return { turn: false, result: { output: voice.noTurnFound(place, from, sessionsBehind(found, commit)), code: 0 } }
 }
 
 /** The Sessions behind a commit, each with its Snapshots and its main Transcript file in the store. */

@@ -440,6 +440,21 @@ export function blame(file: string, line: number): Blamed | null {
   return { sha: /^0+$/.test(sha) ? null : sha, file: unquoted(path), line: Number(number) }
 }
 
+/**
+ * Where line `line` of a file comes from when the commit that added it there moved or copied it, from the same file or
+ * another one it changed: as `blame`, but for the commit that first added it. Git follows only a block with enough
+ * text, so it reads the whole file here: one line alone is mostly too short.
+ */
+export function blameMoved(file: string, line: number): Blamed | null {
+  const entries = git(dirname(file), "-c", "core.quotePath=true", "blame", "-C", "--incremental", "--", basename(file)) ?? ""
+  for (const [, sha, from, to, count, path] of entries.matchAll(/^([0-9a-f]{40,64}) (\d+) (\d+) (\d+)\n(?:.*\n)*?filename (.*)$/gm)) {
+    const below = line - Number(to)
+    if (below < 0 || below >= Number(count)) continue
+    return { sha: /^0+$/.test(sha!) ? null : sha!, file: unquoted(path!), line: Number(from) + below }
+  }
+  return null
+}
+
 /** A path as git shows it: in double quotes, with C escapes, when it holds a quote, a backslash, a control character or a byte above ASCII. */
 function unquoted(path: string): string {
   if (!path.startsWith('"')) return path
