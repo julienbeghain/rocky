@@ -304,7 +304,7 @@ function completeLines(file: string): Buffer {
 const MAY_HOLD_PICTURE = /iVBORw0KGgo|\/9j\/|R0lGOD|UklGR/
 
 /** True when `lines` may contain a base64 PNG, JPEG, GIF or WebP picture. */
-export function hasPotentialPicture(lines: Buffer): boolean {
+function hasPotentialPicture(lines: Buffer): boolean {
   return (
     lines.includes("iVBORw0KGgo") ||
     lines.includes("/9j/") ||

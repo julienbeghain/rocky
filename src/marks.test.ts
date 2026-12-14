@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, readFileSync, rmSync } from "node:fs"
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 import { gunzipSync } from "node:zlib"
 
@@ -86,6 +86,26 @@ describe("a recorded Session", () => {
     await box.run(["rescan", dir])
 
     expect(marked(box, dir, session.id, file)).toEqual(["personal: grace@hailmary.org", "client: Blip-A"])
+  })
+
+  it.each<[string, (lines: string[]) => string[]]>([
+    ["lost a line", (lines) => lines.toSpliced(1, 1)],
+    ["got a line shorter", (lines) => lines.with(1, lines[1]!.replace("goodbye", "bye"))],
+    ["got a line longer", (lines) => lines.with(1, lines[1]!.replace("goodbye", "goodbye to all of you"))],
+  ])("keeps each mark on its text after its Transcript %s that was stored before", async (_case, rewrite) => {
+    const { box, dir, session } = await watched()
+    await hookFor(box, session)
+    writeFileSync(session.path, rewrite(readFileSync(session.path, "utf8").split("\n")).join("\n"))
+    session.prompt(`${"The new lines begin with a long one. ".repeat(50)}Call the API with ${API_KEY}.`)
+    session.say("Done.")
+
+    await hookFor(box, session)
+    expect(marked(box, dir, session.id)).toEqual([`secret: ${API_KEY}`])
+
+    // The stored file stays different from the Transcript, so later turns need the same care.
+    session.prompt("Mail grace@hailmary.org.")
+    await hookFor(box, session)
+    expect(marked(box, dir, session.id)).toEqual([`secret: ${API_KEY}`, "personal: grace@hailmary.org"])
   })
 
   it("is stored even when the scan fails, and the next turn end marks what was missed", async () => {

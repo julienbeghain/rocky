@@ -23,7 +23,6 @@ import { isDeepStrictEqual } from "node:util"
 import { gunzipSync, gzipSync } from "node:zlib"
 
 import {
-  hasPotentialPicture,
   type Opening,
   readSession,
   secretTexts,
@@ -66,8 +65,12 @@ function writeRepoFile(store: string, repo: Repo, answer: { answer?: Answer }): 
   })
 }
 
-/** How much of one Transcript file a store holds: the source bytes copied, and the stored file's size after them. */
-type Copied = { source: number; stored: number }
+/**
+ * How much of one Transcript file a store holds: the source bytes copied, and the stored file's size after them.
+ * `hash` is that of the text the stored file holds. It is there only if the source held that same text at the last copy:
+ * not once a picture was left out or lines were added to a rewritten source, and not in what an older rocky stored.
+ */
+type Copied = { source: number; stored: number; hash?: string }
 
 /** `requested` is the clone or worktree a request to record the Session named: it is then recorded there whatever it edits. */
 type SessionFile = { id: string; agent: "claude-code"; transcript: string; requested?: string; copied: Record<string, Copied> }
@@ -96,6 +99,7 @@ export type StoredSessionInfo = {
   endedBefore: string | null
   earliestStart: string | null
   grew: boolean
+  /** The lines that the hook read, when the stored files read the same. */
   inMemoryFiles: (TranscriptFile & { name: string })[] | null
 }
 
@@ -119,21 +123,21 @@ export function storeSession(
   const store = storeOf(home, repo)
   const folder = join(store, "sessions", session.id)
   if (!existsSync(join(store, "repo.json"))) writeRepoFile(store, repo, {})
+  // A Subagent run that just started may not have written a whole line yet.
   const nonEmpty = files.filter(({ lines }) => lines.length > 0)
-  const noPictures = !nonEmpty.some(({ lines }) => hasPotentialPicture(lines))
   // The index's write lock also keeps two hooks, such as a Stop and the SessionEnd after it, from appending at once.
   return withIndex(home, repo, (db) => {
     const before = sessionFile(store, session.id)
     const { hasRow, endedBefore } = existingSessionRow(db, session.id)
-    const copied = appendAll(folder, files, before?.copied)
+    const copied = appendAll(folder, nonEmpty, before?.copied)
     const { id, transcript, requested = before?.requested } = session
     const { changed, grew } = updateSession(folder, before, { id, agent: "claude-code", transcript, requested, copied })
     if (snapshot) writeSnapshot(store, session.id, snapshot)
-    const canReuseParsed = noPictures && Object.keys(copied).length === nonEmpty.length
-    reindexIfNeeded(db, store, session.id, changed || snapshot?.note !== undefined, before === null && !hasRow, canReuseParsed ? parsed : undefined)
+    const canReuse = readsAs(copied, nonEmpty)
+    reindexIfNeeded(db, store, session.id, changed || snapshot?.note !== undefined, before === null && !hasRow, canReuse ? parsed : undefined)
     rmSync(pendingFile(store, session.id), { force: true })
     const earliestStart = queryString(db, "SELECT MIN(started) AS earliest FROM sessions WHERE started IS NOT NULL", [], "earliest")
-    return { endedBefore, earliestStart, grew, inMemoryFiles: cachedTranscriptFiles(canReuseParsed, nonEmpty) }
+    return { endedBefore, earliestStart, grew, inMemoryFiles: cachedTranscriptFiles(canReuse, nonEmpty) }
   })
 }
 
@@ -763,24 +767,43 @@ const MAIN_TRANSCRIPT = "transcript.jsonl.gz"
 function appendAll(folder: string, files: TranscriptFile[], before: SessionFile["copied"] = {}): SessionFile["copied"] {
   const copied = { ...before }
   for (const { run, lines } of files) {
-    // A Subagent run that just started may not have written a whole line yet.
-    if (lines.length === 0) continue
     const name = storedName(run)
     copied[name] = append(join(folder, name), lines, copied[name])
   }
   return copied
 }
 
+function hashOf(text: Buffer): string {
+  return createHash("sha256").update(text).digest("hex")
+}
+
+/** What a store holds of a Transcript file that it does not have yet. */
+const NOTHING: Copied = { source: 0, stored: 0, hash: hashOf(Buffer.alloc(0)) }
+
 /** Appends the source `lines` a stored file lacks, without the agent's pictures, and returns what it then holds. */
-function append(file: string, lines: Buffer, copied: Copied = { source: 0, stored: 0 }): Copied {
-  if (lines.length <= copied.source) return copied
+function append(file: string, lines: Buffer, recorded: Copied = NOTHING): Copied {
+  if (lines.length <= recorded.source) return recorded
   mkdirSync(dirname(file), { recursive: true, mode: 0o700 })
+  const size = statSync(file, { throwIfNoEntry: false })?.size ?? 0
+  // A stored file that was deleted or cut short is stored again from its start.
+  const copied = size < recorded.stored ? NOTHING : recorded
   // Cut whatever a write that stopped half-way left after the last recorded one.
-  const st = statSync(file, { throwIfNoEntry: false })
-  if (st && st.size !== copied.stored) truncateSync(file, copied.stored)
-  const compressed = gzipSync(withoutAgentPictures(lines.subarray(copied.source), voice.pictureLeftOut))
+  if (size > copied.stored) truncateSync(file, copied.stored)
+  const added = lines.subarray(copied.source)
+  const kept = withoutAgentPictures(added, voice.pictureLeftOut)
+  const compressed = gzipSync(kept)
   appendFileSync(file, compressed, { mode: 0o600 })
-  return { source: lines.length, stored: copied.stored + compressed.length }
+  const same = kept === added && copied.hash === hashOf(lines.subarray(0, copied.source))
+  return { source: lines.length, stored: copied.stored + compressed.length, ...(same ? { hash: hashOf(lines) } : {}) }
+}
+
+/**
+ * True when a Session's stored Transcript files hold the same text as the `files` that a hook read, so that a mark or a
+ * Turn has the same place in both. They differ once a picture was left out or a source was rewritten, and when another
+ * hook stored more of the Session in the meantime.
+ */
+function readsAs(copied: SessionFile["copied"], files: TranscriptFile[]): boolean {
+  return Object.keys(copied).length === files.length && files.every(({ run, lines }) => copied[storedName(run)]?.hash === hashOf(lines))
 }
 
 /** Bump when the index's tables change: an index of another version is rebuilt from the files. */
