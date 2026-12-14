@@ -33,13 +33,18 @@ function hasCustomGitEnv(): boolean {
   return Boolean(GIT_DIR || GIT_WORK_TREE || GIT_COMMON_DIR || GIT_CEILING_DIRECTORIES)
 }
 
-/** Resolves a folder's git top, gitdir, and commondir directly from `.git` when safe, falling back to `git rev-parse`. */
+/** The layout of the clone or worktree that holds a file or a folder, or null outside any. One that is gone counts by the nearest folder above it. */
 export function gitLayout(folder: string): GitLayout | null {
+  return layoutFrom(existingFolder(folder))
+}
+
+/** Resolves the git top, gitdir, and commondir of an `existingFolder` directly from `.git` when safe, falling back to `git rev-parse`. */
+function layoutFrom(folder: string): GitLayout | null {
   if (hasCustomGitEnv()) return gitLayoutViaCli(folder)
-  let dir = existingFolder(folder)
+  let dir = folder
   while (true) {
-    if (basename(dir) === ".git") return gitLayoutViaCli(folder)
-    const found = layoutAtDir(dir, folder)
+    if (basename(dir) === ".git") return gitLayoutViaCli(dir)
+    const found = layoutAtDir(dir)
     if (found !== undefined) return found
     const parent = dirname(dir)
     if (parent === dir) return null
@@ -47,32 +52,28 @@ export function gitLayout(folder: string): GitLayout | null {
   }
 }
 
-function layoutAtDir(dir: string, originalFolder: string): GitLayout | null | undefined {
-  const dotGit = join(dir, ".git")
+/** The layout of the worktree whose top folder is `top`, a path on disk, or undefined when `top` is not one. */
+function layoutAtDir(top: string): GitLayout | null | undefined {
+  const dotGit = join(top, ".git")
   const st = statSync(dotGit, { throwIfNoEntry: false })
-  if (st?.isDirectory() && existsSync(join(dotGit, "HEAD"))) {
-    const top = realpathSync(dir)
-    const gitDir = join(top, ".git")
-    return { top, gitDir, commonDir: gitDir }
-  }
-  return st?.isFile() ? layoutFromGitFile(dir, dotGit, originalFolder) : undefined
+  if (st?.isDirectory() && existsSync(join(dotGit, "HEAD"))) return { top, gitDir: dotGit, commonDir: dotGit }
+  return st?.isFile() ? layoutFromGitFile(top, dotGit) : undefined
 }
 
-function layoutFromGitFile(dir: string, dotGit: string, originalFolder: string): GitLayout | null | undefined {
+function layoutFromGitFile(top: string, dotGit: string): GitLayout | null | undefined {
   try {
     const match = /^gitdir:\s*(.+)$/m.exec(readFileSync(dotGit, "utf8"))
     if (!match) return undefined
-    const top = realpathSync(dir)
     const rawGitDir = resolve(top, match[1]!.trim())
-    if (!existsSync(rawGitDir)) return gitLayoutViaCli(originalFolder)
-    const gitDir = realpathSync(rawGitDir)
+    if (!existsSync(rawGitDir)) return gitLayoutViaCli(top)
+    const gitDir = onDisk(rawGitDir)
     const commonFile = join(gitDir, "commondir")
     const commonDir = existsSync(commonFile)
-      ? realpathSync(resolve(gitDir, readFileSync(commonFile, "utf8").trim()))
+      ? onDisk(resolve(gitDir, readFileSync(commonFile, "utf8").trim()))
       : gitDir
     return { top, gitDir, commonDir }
   } catch {
-    return gitLayoutViaCli(originalFolder)
+    return gitLayoutViaCli(top)
   }
 }
 
@@ -81,7 +82,7 @@ function gitLayoutViaCli(folder: string): GitLayout | null {
   if (!out) return null
   const [rawTop, rawGitDir, rawCommonDir] = out.split("\n")
   if (!rawTop || !rawGitDir || !rawCommonDir) return null
-  return { top: realpathSync(rawTop), gitDir: realpathSync(rawGitDir), commonDir: realpathSync(rawCommonDir) }
+  return { top: onDisk(rawTop), gitDir: onDisk(rawGitDir), commonDir: onDisk(rawCommonDir) }
 }
 
 /** True when a repo uses git's reftable ref storage backend instead of files/packed-refs. */
@@ -110,10 +111,10 @@ export type FoundRepo = Repo & { tops: Map<string, string> }
 /**
  * The Repos that hold `folders`, once each, even when the folders sit in several
  * clones or worktrees of one Repo: the first one's clone or worktree is kept. A
- * folder that no longer exists counts by the nearest one above it that does.
+ * folder that is gone, or that cannot be entered, counts by the nearest one above it.
  */
 export function findRepos(folders: string[]): FoundRepo[] {
-  const layoutOf = memo((dir: string) => gitLayout(dir))
+  const layoutOf = memo(layoutFrom)
   const repoByTop = new Map<string, Repo>()
   const found = new Map<string, FoundRepo>()
   for (const folder of folders) {
@@ -157,7 +158,7 @@ function worktreesOf(folder: string): string[] {
   const linked = linkedWorktrees(layout.commonDir)
   if (linked === null) return worktreesViaCli(folder)
   const mainTop = dirname(layout.commonDir)
-  const result = new Set<string>(existsSync(mainTop) ? [realpathSync(mainTop)] : [])
+  const result = new Set<string>(existsSync(mainTop) ? [onDisk(mainTop)] : [])
   for (const wt of linked) result.add(wt)
   return result.size > 0 ? [...result] : worktreesViaCli(folder)
 }
@@ -172,7 +173,7 @@ function linkedWorktrees(commonDir: string): string[] | null {
       const gitdirFile = join(wtMetaDir, "gitdir")
       if (!existsSync(gitdirFile)) continue
       const wtPath = dirname(resolve(wtMetaDir, readFileSync(gitdirFile, "utf8").trim()))
-      if (existsSync(wtPath)) out.push(realpathSync(wtPath))
+      if (existsSync(wtPath)) out.push(onDisk(wtPath))
     }
     return out
   } catch {
@@ -193,12 +194,17 @@ function worktreesViaCli(folder: string): string[] {
   const lines = git(folder, "worktree", "list", "--porcelain")?.split("\n") ?? []
   const listed = lines.flatMap((line) => (line.startsWith("worktree ") ? line.slice("worktree ".length) : []))
   // A worktree whose folder was deleted stays listed until git prunes it.
-  return [...new Set(listed.filter((path) => existsSync(path)).map((path) => realpathSync(path)))]
+  return [...new Set(listed.filter((path) => existsSync(path)).map(onDisk))]
 }
 
-/** A path without symlinks, as git gives it, even when the file or its folders no longer exist. */
+/** The one path of a file or folder that exists, as git gives it: without symlinks, and in the letter case that the disk has. */
+function onDisk(path: string): string {
+  return realpathSync.native(path)
+}
+
+/** A path on disk, as far as the file and its folders still exist. */
 export function realPath(path: string): string {
-  if (existsSync(path)) return realpathSync(path)
+  if (existsSync(path)) return onDisk(path)
   return dirname(path) === path ? path : join(realPath(dirname(path)), basename(path))
 }
 
@@ -214,9 +220,19 @@ export function topFinder(): (path: string) => string | null {
   })
 }
 
+/**
+ * The nearest folder at or above a path that can be entered, as git cannot start in any other. It is the path on disk:
+ * the folders above a symlink are not those above the folder it leads to, where git looks.
+ */
 function existingFolder(path: string): string {
-  while (!statSync(path, { throwIfNoEntry: false })?.isDirectory() && dirname(path) !== path) path = dirname(path)
-  return path
+  while (!canEnter(path) && dirname(path) !== path) path = dirname(path)
+  return onDisk(path)
+}
+
+/** True for a folder that can be entered. A path that the disk refuses, such as one too long, is no error: that would cost the Session. */
+function canEnter(path: string): boolean {
+  // Only a folder that can be entered has a "." in it.
+  return path !== "" && existsSync(`${path}/.`)
 }
 
 /** Immutable cache: a commit SHA in a repo uniquely determines its oldest root commit. */

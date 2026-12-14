@@ -1,14 +1,19 @@
-import { existsSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs"
+import { existsSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, truncateSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 import { DatabaseSync } from "node:sqlite"
 import { gunzipSync } from "node:zlib"
 
-import { describe, expect, it } from "vitest"
+import { afterEach, describe, expect, it, vi } from "vitest"
 
+import { readSession, transcriptFiles } from "./claude-code.ts"
+import { findRepo } from "./repo.ts"
+import { storeSession } from "./store.ts"
 import { DAMAGES, hookFor, logged, REBUILT_APP, type Sandbox, sandbox, storeOf, unzipped } from "./testing/harness.ts"
 import { fixtureSession, picture, transcript } from "./testing/transcript.ts"
 
 const LOG = ".local/share/rocky/rocky.log"
+
+afterEach(() => void vi.unstubAllEnvs())
 
 /** The ids of the Sessions stored for a Repo. */
 function sessionsOf(box: Sandbox, dir: string): string[] {
@@ -133,6 +138,55 @@ describe("a Session that changes a Watched repo", () => {
       expect(unzipped(join(storeOf(box, dir), "sessions", session.id, "transcript.jsonl.gz"))).toBe(readFileSync(session.path, "utf8"))
     }
     expect(sessionsOf(box, read!)).toEqual([])
+  })
+
+  it.each(["outside any repo", "inside another Watched repo"])("is stored where it edits a file through a symlink to a folder in the Repo, from %s", async (place) => {
+    const box = sandbox()
+    const dir = box.repo("app")
+    box.write("app/src/a.ts", "one\n")
+    const other = box.repo("dotfiles", { date: "2001-01-01T00:00:00Z" })
+    for (const each of [dir, other]) await box.run(["watch", each])
+    const link = join(place === "outside any repo" ? box.home : other, "linked")
+    symlinkSync(join(dir, "src"), link)
+    const session = transcript(box.home, box.home)
+
+    session.prompt("Make it two.")
+    session.edit(join(link, "a.ts"), "one", "two")
+    await hookFor(box, session)
+
+    expect(sessionsOf(box, dir)).toEqual([session.id])
+    expect(sessionsOf(box, other)).toEqual([])
+  })
+
+  it.each([
+    ["with a name too long for the disk", "long".repeat(100)],
+    ["under a symlink that leads to itself", "circle"],
+  ])("is stored although it also names a file %s", async (_case, folder) => {
+    const box = sandbox()
+    const dir = box.repo("app")
+    await box.run(["watch", dir])
+    symlinkSync("circle", join(box.home, "circle"))
+    const session = transcript(box.home, dir)
+
+    session.write(join(box.home, folder, "a.ts"), "one\n")
+    session.write(join(dir, "a.ts"), "one\n")
+    await hookFor(box, session)
+
+    expect(sessionsOf(box, dir)).toEqual([session.id])
+  })
+
+  it("is stored when only a script that names a file there changes it, from outside any repo and with a ceiling set for git", async () => {
+    const box = sandbox()
+    const dir = box.repo("app")
+    await box.run(["watch", dir])
+    const session = transcript(box.home, box.home)
+    box.write("app/a.ts", "one\n")
+    vi.stubEnv("GIT_CEILING_DIRECTORIES", "/nowhere")
+
+    session.bash(`cat > ~/app/a.ts <<'END'\none\nEND`)
+    await hookFor(box, session)
+
+    expect(sessionsOf(box, dir)).toEqual([session.id])
   })
 
   it("is stored as the exact source bytes, holding back a last line Claude Code has not finished writing", async () => {
@@ -560,6 +614,72 @@ describe("rocky doctor, on the stores", () => {
 
     rmSync(folder, { recursive: true })
     await box.run(["reindex", dir])
+    expect(await box.run(["doctor"])).toEqual(WHOLE)
+  })
+
+  it("passes after a later turn when a Session's Transcript was rewritten", async () => {
+    const { box, sessions } = await recorded()
+    const [session] = sessions
+    writeFileSync(session.path, readFileSync(session.path, "utf8").replace("Make it say goodbye.", "Make it say so."))
+    session.prompt("Thanks.")
+
+    await hookFor(box, session)
+
+    expect(await box.run(["doctor"])).toEqual(WHOLE)
+  })
+
+  it("passes when a Snapshot of a Session is over after the turn end that came later", async () => {
+    const { box, dir, sessions } = await recorded()
+    const [session] = sessions
+    const read = transcriptFiles({ session: session.id, transcript: session.path })
+    session.prompt("Thanks.")
+    await hookFor(box, session)
+
+    const snapshot = { id: "0123456789ab", at: "2026-12-07T12:30:00.000Z", kind: "by-hand" as const, anchor: { head: null, branch: null, mergeBase: null }, note: "Decided: goodbye." }
+    storeSession(box.home, findRepo(dir)!, { id: session.id, transcript: session.path }, read, snapshot, readSession(read))
+
+    expect(await box.run(["doctor"])).toEqual(WHOLE)
+  })
+
+  const LOSSES: [string, (file: string) => void][] = [
+    ["deleted", (file) => rmSync(file)],
+    ["cut short", (file) => truncateSync(file, 100)],
+  ]
+
+  it.each(LOSSES)("passes after later turns when a stored Transcript was %s, which is then stored again from its start", async (_case, damage) => {
+    const { box, store, sessions } = await recorded()
+    const [session] = sessions
+    const stored = join(store, "sessions", session.id, "transcript.jsonl.gz")
+    damage(stored)
+
+    for (const prompt of ["Thanks.", "Thanks again."]) {
+      session.prompt(prompt)
+      await hookFor(box, session)
+    }
+
+    expect(unzipped(stored)).toBe(readFileSync(session.path, "utf8"))
+    expect(await box.run(["doctor"])).toEqual(WHOLE)
+  })
+
+  it.each(LOSSES)("passes after a later turn when a stored Transcript was %s, and the hook that stored it again stopped half-way", async (_case, damage) => {
+    const { box, store, sessions } = await recorded()
+    const [session] = sessions
+    const folder = join(store, "sessions", session.id)
+    const stored = join(folder, "transcript.jsonl.gz")
+    damage(stored)
+    // The new file is longer than the one before. The hook then fails on the Subagent run, whose folder it cannot make.
+    session.prompt(Array.from({ length: 500 }, (_, n) => Math.sin(n)).join(" "))
+    session.agent("a1").say("Done.")
+    writeFileSync(join(folder, "subagents"), "")
+    await box.run(["hook", "stop"], { stdin: JSON.stringify({ session_id: session.id, transcript_path: session.path, cwd: session.cwd }) })
+    expect(logged(box)).toEqual([expect.stringContaining("rocky hook stop: ")])
+    rmSync(join(folder, "subagents"))
+    rmSync(join(box.home, LOG))
+
+    session.prompt("Thanks.")
+    await hookFor(box, session)
+
+    expect(unzipped(stored)).toBe(readFileSync(session.path, "utf8"))
     expect(await box.run(["doctor"])).toEqual(WHOLE)
   })
 

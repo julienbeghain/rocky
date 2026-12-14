@@ -23,7 +23,6 @@ import { isDeepStrictEqual } from "node:util"
 import { gunzipSync, gzipSync } from "node:zlib"
 
 import {
-  hasPotentialPicture,
   type Opening,
   readSession,
   secretTexts,
@@ -66,8 +65,12 @@ function writeRepoFile(store: string, repo: Repo, answer: { answer?: Answer }): 
   })
 }
 
-/** How much of one Transcript file a store holds: the source bytes copied, and the stored file's size after them. */
-type Copied = { source: number; stored: number }
+/**
+ * How much of one Transcript file a store holds: the source bytes copied, and the stored file's size after them.
+ * `hash` is that of the text the stored file holds. It is there only if the source held that same text at the last copy:
+ * not once a picture was left out or lines were added to a rewritten source, and not in what an older rocky stored.
+ */
+type Copied = { source: number; stored: number; hash?: string }
 
 /** `requested` is the clone or worktree a request to record the Session named: it is then recorded there whatever it edits. */
 type SessionFile = { id: string; agent: "claude-code"; transcript: string; requested?: string; copied: Record<string, Copied> }
@@ -96,6 +99,7 @@ export type StoredSessionInfo = {
   endedBefore: string | null
   earliestStart: string | null
   grew: boolean
+  /** The lines that the hook read, when the stored files read the same. */
   inMemoryFiles: (TranscriptFile & { name: string })[] | null
 }
 
@@ -119,21 +123,20 @@ export function storeSession(
   const store = storeOf(home, repo)
   const folder = join(store, "sessions", session.id)
   if (!existsSync(join(store, "repo.json"))) writeRepoFile(store, repo, {})
+  // A Subagent run that just started may not have written a whole line yet.
   const nonEmpty = files.filter(({ lines }) => lines.length > 0)
-  const noPictures = !nonEmpty.some(({ lines }) => hasPotentialPicture(lines))
   // The index's write lock also keeps two hooks, such as a Stop and the SessionEnd after it, from appending at once.
   return withIndex(home, repo, (db) => {
-    const before = sessionFile(store, session.id)
+    const before = withoutLost(folder, sessionFile(store, session.id), nonEmpty)
     const { hasRow, endedBefore } = existingSessionRow(db, session.id)
-    const copied = appendAll(folder, files, before?.copied)
+    const { copied, same: canReuse } = appendAll(folder, nonEmpty, before?.copied)
     const { id, transcript, requested = before?.requested } = session
     const { changed, grew } = updateSession(folder, before, { id, agent: "claude-code", transcript, requested, copied })
     if (snapshot) writeSnapshot(store, session.id, snapshot)
-    const canReuseParsed = noPictures && Object.keys(copied).length === nonEmpty.length
-    reindexIfNeeded(db, store, session.id, changed || snapshot?.note !== undefined, before === null && !hasRow, canReuseParsed ? parsed : undefined)
+    reindexIfNeeded(db, store, session.id, changed || snapshot?.note !== undefined, before === null && !hasRow, canReuse ? parsed : undefined)
     rmSync(pendingFile(store, session.id), { force: true })
     const earliestStart = queryString(db, "SELECT MIN(started) AS earliest FROM sessions WHERE started IS NOT NULL", [], "earliest")
-    return { endedBefore, earliestStart, grew, inMemoryFiles: cachedTranscriptFiles(canReuseParsed, nonEmpty) }
+    return { endedBefore, earliestStart, grew, inMemoryFiles: cachedTranscriptFiles(canReuse, nonEmpty) }
   })
 }
 
@@ -759,28 +762,74 @@ function contentOf(db: DatabaseSync): unknown {
 
 const MAIN_TRANSCRIPT = "transcript.jsonl.gz"
 
-/** Appends the lines a Session's stored Transcript files lack, and returns what each one then holds. */
-function appendAll(folder: string, files: TranscriptFile[], before: SessionFile["copied"] = {}): SessionFile["copied"] {
+/**
+ * Appends the lines a Session's stored Transcript files lack, and returns what each one then holds. They hold the `same`
+ * text as the `files` that a hook read, so that a mark or a Turn has the same place in both, unless a picture was left
+ * out, a source was rewritten, or another hook stored more of the Session in the meantime.
+ */
+function appendAll(folder: string, files: TranscriptFile[], before: SessionFile["copied"] = {}): { copied: SessionFile["copied"]; same: boolean } {
   const copied = { ...before }
+  let allSame = true
   for (const { run, lines } of files) {
-    // A Subagent run that just started may not have written a whole line yet.
-    if (lines.length === 0) continue
     const name = storedName(run)
-    copied[name] = append(join(folder, name), lines, copied[name])
+    const after = append(join(folder, name), lines, copied[name])
+    copied[name] = after.copied
+    allSame &&= after.same
   }
-  return copied
+  return { copied, same: allSame && Object.keys(copied).length === files.length }
 }
 
-/** Appends the source `lines` a stored file lacks, without the agent's pictures, and returns what it then holds. */
-function append(file: string, lines: Buffer, copied: Copied = { source: 0, stored: 0 }): Copied {
-  if (lines.length <= copied.source) return copied
+/**
+ * A Session's record without the stored files that were deleted or cut short and that `files` can store again from
+ * their start. It is written first: if the hook is killed, the old size would cut the new file at the wrong place.
+ */
+function withoutLost(folder: string, before: SessionFile | null, files: TranscriptFile[]): SessionFile | null {
+  if (!before) return null
+  const copied = { ...before.copied }
+  for (const { run, lines } of files) {
+    const name = storedName(run)
+    const recorded = copied[name]
+    if (recorded && lines.length > recorded.source && sizeOf(join(folder, name)) < recorded.stored) delete copied[name]
+  }
+  if (Object.keys(copied).length === Object.keys(before.copied).length) return before
+  const after = { ...before, copied }
+  writeJson(join(folder, "session.json"), after)
+  return after
+}
+
+function sizeOf(file: string): number {
+  return statSync(file, { throwIfNoEntry: false })?.size ?? 0
+}
+
+/** Appends the source `lines` a stored file lacks, without the agent's pictures. Returns what it then holds, and if that is the `same` text as `lines`. */
+function append(file: string, lines: Buffer, recorded: Copied = { source: 0, stored: 0 }): { copied: Copied; same: boolean } {
+  if (lines.length <= recorded.source) {
+    const same = lines.length === recorded.source && recorded.hash !== undefined && recorded.hash === hashOf(lines)
+    return { copied: recorded, same }
+  }
   mkdirSync(dirname(file), { recursive: true, mode: 0o700 })
   // Cut whatever a write that stopped half-way left after the last recorded one.
-  const st = statSync(file, { throwIfNoEntry: false })
-  if (st && st.size !== copied.stored) truncateSync(file, copied.stored)
-  const compressed = gzipSync(withoutAgentPictures(lines.subarray(copied.source), voice.pictureLeftOut))
+  if (sizeOf(file) > recorded.stored) truncateSync(file, recorded.stored)
+  const added = lines.subarray(recorded.source)
+  const kept = withoutAgentPictures(added, voice.pictureLeftOut)
+  const compressed = gzipSync(kept)
   appendFileSync(file, compressed, { mode: 0o600 })
-  return { source: lines.length, stored: copied.stored + compressed.length }
+  const hash = kept === added ? hashAfter(recorded, lines) : undefined
+  const copied = { source: lines.length, stored: recorded.stored + compressed.length, ...(hash ? { hash } : {}) }
+  return { copied, same: hash !== undefined }
+}
+
+/** The hash of `lines`, or undefined when a stored file does not hold the text they start with. It reads them only once, as they can be long. */
+function hashAfter({ source, hash }: Copied, lines: Buffer): string | undefined {
+  if (source === 0) return hashOf(lines)
+  if (hash === undefined) return undefined
+  const hasher = createHash("sha256").update(lines.subarray(0, source))
+  if (hasher.copy().digest("hex") !== hash) return undefined
+  return hasher.update(lines.subarray(source)).digest("hex")
+}
+
+function hashOf(text: Buffer): string {
+  return createHash("sha256").update(text).digest("hex")
 }
 
 /** Bump when the index's tables change: an index of another version is rebuilt from the files. */

@@ -11,6 +11,9 @@ import type { GitHub, PullRequest } from "../github.ts"
 import { main } from "../main.ts"
 import { type Clock, gitEnv } from "./clock.ts"
 
+/** True where one folder answers to its name in any letter case, as on a Mac's disk by default. */
+export const IGNORES_CASE = existsSync(tmpdir().toUpperCase())
+
 /** GitHub as a test fakes it at its port: it merged no PR as any commit. */
 const NO_PULL_REQUESTS: GitHub = { mergedAs: () => null }
 

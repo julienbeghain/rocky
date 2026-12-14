@@ -3,7 +3,7 @@ import { join } from "node:path"
 
 import { describe, expect, it } from "vitest"
 
-import { hookFor, sandbox } from "./testing/harness.ts"
+import { hookFor, IGNORES_CASE, sandbox } from "./testing/harness.ts"
 import { transcript } from "./testing/transcript.ts"
 
 const STORES = ".local/share/rocky/blip-a"
@@ -183,6 +183,16 @@ describe("a Repo", () => {
     const root = git(dir, "rev-parse", "HEAD")
     expect(readdirSync(join(home, STORES))).toEqual([root])
     expect(JSON.parse(read(`${STORES}/${root}/repo.json`)).answer).toBe("watch")
+  })
+
+  it.runIf(IGNORES_CASE)("keeps its answer before its first commit when its folder is named in another letter case", async () => {
+    const { home, run, repo } = sandbox()
+    const dir = repo("fresh", { empty: true })
+
+    await run(["watch", join(home, "FRESH")])
+
+    expect(await sessionStart(run, dir)).toBe("")
+    expect(readdirSync(join(home, STORES))).toHaveLength(1)
   })
 
   it("names a Repo with no origin after its first remote in sorted order", async () => {
