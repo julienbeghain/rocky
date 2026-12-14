@@ -33,14 +33,18 @@ function hasCustomGitEnv(): boolean {
   return Boolean(GIT_DIR || GIT_WORK_TREE || GIT_COMMON_DIR || GIT_CEILING_DIRECTORIES)
 }
 
-/** Resolves a folder's git top, gitdir, and commondir directly from `.git` when safe, falling back to `git rev-parse`. */
+/** The layout of the clone or worktree that holds a file or a folder, or null outside any. One that is gone counts by the nearest folder above it. */
 export function gitLayout(folder: string): GitLayout | null {
+  return layoutFrom(existingFolder(folder))
+}
+
+/** Resolves the git top, gitdir, and commondir of an `existingFolder` directly from `.git` when safe, falling back to `git rev-parse`. */
+function layoutFrom(folder: string): GitLayout | null {
   if (hasCustomGitEnv()) return gitLayoutViaCli(folder)
-  // The folders above a symlink are not those above the folder it leads to, where git looks.
-  let dir = onDisk(existingFolder(folder))
+  let dir = folder
   while (true) {
-    if (basename(dir) === ".git") return gitLayoutViaCli(folder)
-    const found = layoutAtDir(dir, folder)
+    if (basename(dir) === ".git") return gitLayoutViaCli(dir)
+    const found = layoutAtDir(dir)
     if (found !== undefined) return found
     const parent = dirname(dir)
     if (parent === dir) return null
@@ -49,19 +53,19 @@ export function gitLayout(folder: string): GitLayout | null {
 }
 
 /** The layout of the worktree whose top folder is `top`, a path on disk, or undefined when `top` is not one. */
-function layoutAtDir(top: string, originalFolder: string): GitLayout | null | undefined {
+function layoutAtDir(top: string): GitLayout | null | undefined {
   const dotGit = join(top, ".git")
   const st = statSync(dotGit, { throwIfNoEntry: false })
   if (st?.isDirectory() && existsSync(join(dotGit, "HEAD"))) return { top, gitDir: dotGit, commonDir: dotGit }
-  return st?.isFile() ? layoutFromGitFile(top, dotGit, originalFolder) : undefined
+  return st?.isFile() ? layoutFromGitFile(top, dotGit) : undefined
 }
 
-function layoutFromGitFile(top: string, dotGit: string, originalFolder: string): GitLayout | null | undefined {
+function layoutFromGitFile(top: string, dotGit: string): GitLayout | null | undefined {
   try {
     const match = /^gitdir:\s*(.+)$/m.exec(readFileSync(dotGit, "utf8"))
     if (!match) return undefined
     const rawGitDir = resolve(top, match[1]!.trim())
-    if (!existsSync(rawGitDir)) return gitLayoutViaCli(originalFolder)
+    if (!existsSync(rawGitDir)) return gitLayoutViaCli(top)
     const gitDir = onDisk(rawGitDir)
     const commonFile = join(gitDir, "commondir")
     const commonDir = existsSync(commonFile)
@@ -69,7 +73,7 @@ function layoutFromGitFile(top: string, dotGit: string, originalFolder: string):
       : gitDir
     return { top, gitDir, commonDir }
   } catch {
-    return gitLayoutViaCli(originalFolder)
+    return gitLayoutViaCli(top)
   }
 }
 
@@ -110,7 +114,7 @@ export type FoundRepo = Repo & { tops: Map<string, string> }
  * folder that is gone, or that cannot be entered, counts by the nearest one above it.
  */
 export function findRepos(folders: string[]): FoundRepo[] {
-  const layoutOf = memo((dir: string) => gitLayout(dir))
+  const layoutOf = memo(layoutFrom)
   const repoByTop = new Map<string, Repo>()
   const found = new Map<string, FoundRepo>()
   for (const folder of folders) {
@@ -216,10 +220,13 @@ export function topFinder(): (path: string) => string | null {
   })
 }
 
-/** The nearest folder at or above a path that can be entered. */
+/**
+ * The nearest folder at or above a path that can be entered, as git cannot start in any other. It is the path on disk:
+ * the folders above a symlink are not those above the folder it leads to, where git looks.
+ */
 function existingFolder(path: string): string {
   while (!canEnter(path) && dirname(path) !== path) path = dirname(path)
-  return path
+  return onDisk(path)
 }
 
 /** True for a folder that can be entered. A path that the disk refuses, such as one too long, is no error: that would cost the Session. */

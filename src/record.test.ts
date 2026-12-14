@@ -3,7 +3,7 @@ import { join } from "node:path"
 import { DatabaseSync } from "node:sqlite"
 import { gunzipSync } from "node:zlib"
 
-import { describe, expect, it } from "vitest"
+import { afterEach, describe, expect, it, vi } from "vitest"
 
 import { readSession, transcriptFiles } from "./claude-code.ts"
 import { findRepo } from "./repo.ts"
@@ -12,6 +12,8 @@ import { DAMAGES, hookFor, logged, REBUILT_APP, type Sandbox, sandbox, storeOf, 
 import { fixtureSession, picture, transcript } from "./testing/transcript.ts"
 
 const LOG = ".local/share/rocky/rocky.log"
+
+afterEach(() => void vi.unstubAllEnvs())
 
 /** The ids of the Sessions stored for a Repo. */
 function sessionsOf(box: Sandbox, dir: string): string[] {
@@ -168,6 +170,20 @@ describe("a Session that changes a Watched repo", () => {
 
     session.write(join(box.home, folder, "a.ts"), "one\n")
     session.write(join(dir, "a.ts"), "one\n")
+    await hookFor(box, session)
+
+    expect(sessionsOf(box, dir)).toEqual([session.id])
+  })
+
+  it("is stored when only a script that names a file there changes it, from outside any repo and with a ceiling set for git", async () => {
+    const box = sandbox()
+    const dir = box.repo("app")
+    await box.run(["watch", dir])
+    const session = transcript(box.home, box.home)
+    box.write("app/a.ts", "one\n")
+    vi.stubEnv("GIT_CEILING_DIRECTORIES", "/nowhere")
+
+    session.bash(`cat > ~/app/a.ts <<'END'\none\nEND`)
     await hookFor(box, session)
 
     expect(sessionsOf(box, dir)).toEqual([session.id])
