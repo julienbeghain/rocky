@@ -27,7 +27,7 @@ import { hunksOf, scriptsIn, turnEditsIn, writersOf } from "./linker.ts"
 import { KINDS } from "./marks.ts"
 import { copiedFrom } from "./rebase.ts"
 import { handle, type LoadableSession, loadableSessions, markByHand, relink, rescan } from "./recorder.ts"
-import { blame, type Blamed, blameMoved, commitNamed, findRepo, memo, realPath, type Repo } from "./repo.ts"
+import { blame, type Blamed, commitNamed, findRepo, memo, realPath, type Repo } from "./repo.ts"
 import {
   type Answer,
   answerFor,
@@ -422,7 +422,7 @@ function isCommitted(blamed: Blamed | null): blamed is Committed {
 function committed(found: Found, file: string, blamed: Committed, place: FileLine, github: GitHub): Result {
   const here = explainedBy(found, blamed, place, github)
   if (here.turn) return here.result
-  const moved = blameMoved(file, place.line)
+  const moved = blame(file, place.line, { followMoved: true })
   return isCommitted(moved) && moved.sha !== blamed.sha ? explainedBy(found, moved, place, github).result : here.result
 }
 
