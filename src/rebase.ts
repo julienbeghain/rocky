@@ -1,8 +1,10 @@
 // What a rebase rewrote. The reflog gives the new commits, one step at a time,
-// and not the old commit each one comes from, so this pairs them.
+// and not the old commit each one comes from, so this pairs them. It also finds the
+// old commit behind one that GitHub's "Rebase and merge" made, which no reflog shows.
 import { existsSync, readFileSync } from "node:fs"
 import { join } from "node:path"
 
+import type { GitHubCommit } from "./github.ts"
 import { git, gitLayout, isReftable } from "./repo.ts"
 import type { Move } from "./watcher.ts"
 
@@ -47,6 +49,27 @@ export function rewritesOf(worktree: string, rebase: { before?: Move; start: Mov
     return { sha, at, from: [...replaced, ...(sources.get(sha) ?? [])] }
   })
 }
+
+/**
+ * The commits of a PR that `sha`, on its base branch, can be a copy of: one after a
+ * merge by rebase, several when nothing tells them apart, and none after a squash
+ * merge. GitHub gives each copy the author, date and subject of its original. What the
+ * copy changes can differ, as the base branch may have moved, so that only tells apart
+ * originals that share all three, while the clone still has them.
+ */
+export function copiedFrom(folder: string, sha: string, commits: GitHubCommit[]): string[] {
+  const [copy] = infoOf(folder, "--no-walk", sha)
+  const isOriginal = ({ author, message }: GitHubCommit) =>
+    copy?.author === `${author.name} <${author.email}> ${Date.parse(author.date) / 1000}` && subjectOf(copy.subject) === subjectOf(message)
+  const alike = commits.filter(isOriginal).map((commit) => commit.sha)
+  if (alike.length < 2) return alike
+  const { lines } = changesOf(folder, sha)
+  const same = alike.filter((original) => lines !== "" && changesOf(folder, original).lines === lines)
+  return same.length === 1 ? same : alike
+}
+
+/** The subject of a commit message, as git has it: its first paragraph, on one line. */
+const subjectOf = (message: string) => message.trim().split(/\n\s*\n/)[0]!.trim().replaceAll(/\s+/g, " ")
 
 /** Where a branch was before the rebase that `finish` ends, from the branch's own reflog: HEAD may have been elsewhere. */
 function oldTip(worktree: string, finish: Move | undefined): string | undefined {

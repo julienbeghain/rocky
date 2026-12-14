@@ -69,7 +69,7 @@ A shell command of several lines for which the agent kept no record of the files
 _Avoid_: Bash edit, heredoc
 
 **Link**:
-The tie between a commit and a **Session** behind it: the one that made the commit, or one whose uncommitted edits the commit holds. Each line the commit added also links to the **Turn** that wrote it, by an edit or a **Script**, when one did. A rewritten commit keeps the **Links** of the old one. A commit that GitHub made when it merged a PR, as a squash merge does, has the **Links** of the PR's original commits.
+The tie between a commit and a **Session** behind it: the one that made the commit, or one whose uncommitted edits the commit holds. Each line the commit added also links to the **Turn** that wrote it, by an edit or a **Script**, when one did. A rewritten commit keeps the **Links** of the old one. A commit that GitHub made when it merged a PR has the **Links** of the PR's original commits: of its own original after a merge by rebase, of all of them after any other.
 _Avoid_: Attribution, association
 
 **Config folder**:

@@ -4,7 +4,7 @@ import { join } from "node:path"
 import { describe, expect, it } from "vitest"
 
 import type { GitHub } from "./github.ts"
-import { DAMAGES, gitOn, hookFor, logged, REBUILT_APP, sandbox, shell, storeOf } from "./testing/harness.ts"
+import { DAMAGES, gitOn, hookFor, logged, pullRequest, REBUILT_APP, sandbox, shell, storeOf } from "./testing/harness.ts"
 import { transcript } from "./testing/transcript.ts"
 
 /**
@@ -42,7 +42,7 @@ async function squashed() {
   git(dir, "commit", "-qm", "Notes (#7)")
   git(dir, "branch", "-qD", "feat")
   const squash = box.git(dir, "rev-parse", "HEAD")
-  const github: GitHub = { mergedAs: (_folder, sha) => (sha === squash ? { number: 7, commits: originals } : null) }
+  const github: GitHub = { mergedAs: (_folder, sha) => (sha === squash ? pullRequest(box, dir, 7, squash, originals) : null) }
   return {
     box,
     dir,
@@ -142,7 +142,7 @@ describe("rocky show and rocky why, when GitHub has no answer", () => {
 
   it("say plainly that no session is behind any of the PR's commits, and exit 0", async () => {
     const { box, dir, squash, originals } = await squashed()
-    const github: GitHub = { mergedAs: () => ({ number: 7, commits: originals.slice(2) }) }
+    const github: GitHub = { mergedAs: () => pullRequest(box, dir, 7, squash, originals.slice(2)) }
     const plain = { output: `No session behind commit ${squash.slice(0, 10)} of app (merged from PR #7 on GitHub). rocky did not see why.`, code: 0 }
 
     expect(await box.run(["show", squash, dir], { github })).toEqual(plain)
@@ -152,7 +152,7 @@ describe("rocky show and rocky why, when GitHub has no answer", () => {
   it("give one of the PR's own commits none of the others' sessions, as when GitHub merged the PR by rebase", async () => {
     const { box, dir, originals } = await squashed()
     const [, , byHand] = originals as [string, string, string]
-    const github: GitHub = { mergedAs: (_folder, sha) => (sha === byHand ? { number: 7, commits: originals } : null) }
+    const github: GitHub = { mergedAs: (_folder, sha) => (sha === byHand ? pullRequest(box, dir, 7, byHand, originals) : null) }
     const plain = { output: `No session behind commit ${byHand.slice(0, 10)} of app. rocky did not see why.`, code: 0 }
 
     expect(await box.run(["show", byHand, dir], { github })).toEqual(plain)

@@ -25,6 +25,7 @@ import type { GitHub, PullRequest } from "./github.ts"
 import { hook } from "./hook.ts"
 import { hunksOf, scriptsIn, turnEditsIn, writersOf } from "./linker.ts"
 import { KINDS } from "./marks.ts"
+import { copiedFrom } from "./rebase.ts"
 import { handle, type LoadableSession, loadableSessions, markByHand, relink, rescan } from "./recorder.ts"
 import { blame, type Blamed, commitNamed, findRepo, memo, realPath, type Repo } from "./repo.ts"
 import {
@@ -315,13 +316,16 @@ function showTurn({ home, repo }: Found, name: string): Result {
   return { output: voice.turnShown({ session: id, ...spoken(turn, turns), notes, raw }), code: 0 }
 }
 
+/** The links of a commit, with the commit as rocky names it. */
+type Links = { commit: LinkedCommit; of: Of }
+
 /**
- * The links of a commit, with the commit as rocky names it: those in the store,
- * else those of the original commits of the PR that GitHub merged as it, as a
- * squash merge does, with the lines it added to `file` linked again. Or what
- * rocky says when there are none.
+ * The links of a commit: those in the store, else those of the PR that GitHub
+ * merged as it, with the lines it added to `file` linked again. Or what rocky
+ * says when there are none.
  */
-function linksOf({ home, repo }: Found, sha: string, github: GitHub, file?: string): { commit: LinkedCommit; of: Of } | Result {
+function linksOf(found: Found, sha: string, github: GitHub, file?: string): Links | Result {
+  const { home, repo } = found
   const of = { sha, name: repo.name }
   const stored = linkedCommit(home, repo, sha)
   if (stored) return { commit: stored, of }
@@ -332,16 +336,31 @@ function linksOf({ home, repo }: Found, sha: string, github: GitHub, file?: stri
   } catch (error) {
     return { output: voice.gitHubFailed(of, error instanceof Error ? error.message : String(error)), code: 0 }
   }
-  // A PR merged by rebase can keep its last commit as it was: that one holds only its own work.
-  if (pr?.commits.includes(sha)) pr = null
-  const originals = pr?.commits.flatMap((original) => linkedCommit(home, repo, original) ?? []) ?? []
-  const merged = { ...of, ...(pr ? { pr: pr.number } : {}) }
+  return (pr && linksFrom(found, sha, pr, file)) ?? { output: voice.noSessionBehind(of), code: 0 }
+}
+
+/**
+ * The links of a commit that GitHub made when it merged a PR: those of its own
+ * original after a rebase, else those of all the PR's commits, as after a squash
+ * merge. Or what rocky says when they have none, or when it cannot tell the original.
+ * Null for one of the PR's own commits, which GitHub did not make: it holds only its own work.
+ */
+function linksFrom({ home, repo }: Found, sha: string, { number: pr, mergeCommit, commits }: PullRequest, file?: string): Links | Result | null {
+  const own = commits.map((commit) => commit.sha)
+  if (own.includes(sha)) return null
+  const alike = copiedFrom(repo.folder, sha, commits)
+  // GitHub lists 250 of the PR's own commits at most, so this can be another one.
+  if (alike.length === 0 && sha !== mergeCommit) return null
+  const of = { sha, name: repo.name, pr }
+  if (alike.length > 1) return { output: voice.unsureOriginal(of, alike), code: 0 }
+  const merged = { ...of, original: alike[0] }
+  const originals = (alike.length === 1 ? alike : own).flatMap((original) => linkedCommit(home, repo, original) ?? [])
   if (originals.length === 0) return { output: voice.noSessionBehind(merged), code: 0 }
   return { commit: mergedFrom({ home, repo }, sha, originals, file), of: merged }
 }
 
 /**
- * A commit that holds the work of `originals`, as a squash merge does: their
+ * A commit that holds the work of `originals`, as GitHub merged them: their
  * Sessions, and each line it added to `file` linked to the Turn that wrote it,
  * among the edits and Scripts that the originals link their own lines to. A line
  * is found by its text, as it may have moved since.

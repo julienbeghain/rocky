@@ -65,11 +65,17 @@ function oneLine(prompt: string): string {
 /** A line of a file, by its path in the repo. */
 export type FileLine = { file: string; line: number }
 
-/** A commit of a Repo, by the Repo's name, with the PR that GitHub merged as it, when rocky found one. */
-export type Of = { sha: string; name: string; pr?: number }
+/** A commit of a Repo, by the Repo's name, with the PR that GitHub merged as it, when rocky found one, and the `original` commit of the PR that GitHub rebased as it, if it did. */
+export type Of = { sha: string; name: string; pr?: number; original?: string }
+
+const short = (sha: string) => sha.slice(0, 10)
 
 /** A commit in a few words, after the word "commit". */
-const named = ({ sha, name, pr }: Of) => `${sha.slice(0, 10)} of ${name}${pr === undefined ? "" : ` (merged from PR #${pr} on GitHub)`}`
+function named({ sha, name, pr, original }: Of): string {
+  const commit = `${short(sha)} of ${name}`
+  if (pr === undefined) return commit
+  return `${commit} (${original === undefined ? "merged from" : `rebased from ${short(original)} in`} PR #${pr} on GitHub)`
+}
 
 /**
  * The Turn that wrote a line: the commit that holds the line (null before one),
@@ -205,6 +211,9 @@ export const voice = {
   gitHubFailed: (commit: Of, reason: string) =>
     `No session behind commit ${named(commit)} in rocky's store, and rocky could not ask GitHub for a PR merged as it: ${reason}`,
   noGh: () => "gh is not installed",
+  unsureOriginal: (commit: Of, originals: string[]) =>
+    `No sure session behind commit ${named(commit)}: ${originals.length} commits of the PR have its author, date and subject, ` +
+    `and rocky cannot tell which one it was. Look at each, question? Run: ${originals.map((sha) => `rocky show ${short(sha)}`).join(", ")}.`,
   behindCommit: (commit: Of, sessions: Behind[]) =>
     [`Amaze! Commit ${named(commit)} has ${counted(sessions.length, "session")} behind it.`, ...behind(sessions)].join("\n"),
   whyUsage: () => "Why which line, question? Run: rocky why <file>:<line>.",
