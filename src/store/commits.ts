@@ -8,7 +8,7 @@ import type { Edit, Hunk, Script, TurnEdit, Work } from "../linker.ts"
 import type { Repo } from "../repo.ts"
 import type { Commit, Move } from "../watcher.ts"
 import { commitFile, type LinkedCommit, readJson, sessionFile, type Snapshot, storedCommits, storeOf, writeJson, writeSnapshot } from "./files.ts"
-import { allWorkOf, indexCommit, workOf } from "./index-rows.ts"
+import { allLinksOf, allWorkOf, commitsOf, indexCommit, workOf } from "./index-rows.ts"
 import { readIndex, withIndex } from "./sqlite-index.ts"
 
 /**
@@ -113,19 +113,17 @@ export function linkedSha(home: string, repo: Repo, short: string): string | nul
 /** The commits linked to a Session. */
 export function commitsLinkedTo(home: string, repo: Repo, session: string): LinkedCommit[] {
   const store = storeOf(home, repo)
-  const rows = readIndex(home, repo, (db) => db.prepare("SELECT sha FROM commits WHERE session = ?").all(session))
-  return rows.flatMap(({ sha }) => commitFile(store, String(sha)) ?? [])
+  const shas = readIndex(home, repo, (db) => commitsOf(db, session))
+  return shas.flatMap((sha) => commitFile(store, sha) ?? [])
 }
 
 /** Every linked commit grouped by Session id, loaded in one index read with each commit file read once. */
 export function allCommitsBySession(home: string, repo: Repo): Map<string, LinkedCommit[]> {
   const store = storeOf(home, repo)
-  const rows = readIndex(home, repo, (db) => db.prepare("SELECT session, sha FROM commits").all())
+  const links = readIndex(home, repo, allLinksOf)
   const bySha = new Map<string, LinkedCommit | null>()
   const bySession = new Map<string, LinkedCommit[]>()
-  for (const row of rows) {
-    const session = String(row.session)
-    const sha = String(row.sha)
+  for (const { session, sha } of links) {
     let commit = bySha.get(sha)
     if (commit === undefined) {
       commit = commitFile(store, sha)

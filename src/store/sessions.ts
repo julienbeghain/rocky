@@ -22,7 +22,7 @@ import {
   writeRepoFile,
   writeSnapshot,
 } from "./files.ts"
-import { indexCommit, indexSession } from "./index-rows.ts"
+import { earliestStart, indexCommit, indexedSession, indexSession, timesOf } from "./index-rows.ts"
 import { readIndex, withIndex } from "./sqlite-index.ts"
 import { appendAll, storedFiles, storedName, withoutLost } from "./transcripts.ts"
 
@@ -72,21 +72,15 @@ export function storeSession(
   // The index's write lock also keeps two hooks, such as a Stop and the SessionEnd after it, from appending at once.
   return withIndex(home, repo, (db) => {
     const before = withoutLost(folder, sessionFile(store, session.id), nonEmpty)
-    const { hasRow, endedBefore } = existingSessionRow(db, session.id)
+    const { hasRow, endedBefore } = indexedSession(db, session.id)
     const { copied, same: canReuse } = appendAll(folder, nonEmpty, before?.copied)
     const { id, transcript, requested = before?.requested } = session
     const { changed, grew } = updateSession(folder, before, { id, agent: "claude-code", transcript, requested, copied })
     if (snapshot) writeSnapshot(store, session.id, snapshot)
     reindexIfNeeded(db, store, session.id, changed || snapshot?.note !== undefined, before === null && !hasRow, canReuse ? parsed : undefined)
     rmSync(pendingFile(store, session.id), { force: true })
-    const earliestStart = queryString(db, "SELECT MIN(started) AS earliest FROM sessions WHERE started IS NOT NULL", [], "earliest")
-    return { endedBefore, earliestStart, grew, inMemoryFiles: cachedTranscriptFiles(canReuse, nonEmpty) }
+    return { endedBefore, earliestStart: earliestStart(db), grew, inMemoryFiles: cachedTranscriptFiles(canReuse, nonEmpty) }
   })
-}
-
-function existingSessionRow(db: DatabaseSync, id: string): { hasRow: boolean; endedBefore: string | null } {
-  const row = db.prepare("SELECT ended FROM sessions WHERE id = ?").get(id)
-  return { hasRow: row !== undefined, endedBefore: typeof row?.ended === "string" ? row.ended : null }
 }
 
 function cachedTranscriptFiles(canReuse: boolean, files: TranscriptFile[]): (TranscriptFile & { name: string })[] | null {
@@ -102,11 +96,6 @@ function reindexIfNeeded(
   parsed: Session | undefined
 ): void {
   if (needed) indexSession(db, store, id, { fresh, session: parsed })
-}
-
-function queryString(db: DatabaseSync, sql: string, params: string[], col: string): string | null {
-  const row = db.prepare(sql).get(...params)
-  return typeof row?.[col] === "string" ? (row[col] as string) : null
 }
 
 /** Writes a Session's `session.json` when a Transcript file grew or the request changed, and says whether it did. */
@@ -176,8 +165,7 @@ export function shortId(session: string, ids: string[]): string {
 export function sessionTimes(home: string, repo: Repo): Map<string, { started: string; ended: string }> {
   const store = storeOf(home, repo)
   if (storedSessions(store).length === 0) return new Map()
-  const rows = readIndex(home, repo, (db) => db.prepare("SELECT id, started, ended FROM sessions WHERE started IS NOT NULL").all())
-  return new Map(rows.map(({ id, started, ended }) => [String(id), { started: String(started), ended: String(ended) }]))
+  return readIndex(home, repo, timesOf)
 }
 
 /** A stored Session, with the Turns of its Subagent runs. */

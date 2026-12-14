@@ -1,5 +1,5 @@
 // The tables of a store's SQLite index: what each row holds, how the rows are made
-// from the store's files, and how the work in them is read back.
+// from the store's files, and every query that reads them back.
 import type { DatabaseSync } from "node:sqlite"
 import { join } from "node:path"
 
@@ -125,6 +125,48 @@ export function indexCommit(db: DatabaseSync, store: string, sha: string, fresh 
   if (!fresh) db.prepare("DELETE FROM commits WHERE sha = ?").run(sha)
   const row = db.prepare("INSERT INTO commits VALUES (?, ?)")
   for (const session of commitFile(store, sha)?.sessions ?? []) row.run(session, sha)
+}
+
+/** Whether the index holds a Session, and when that one was last added to. */
+export function indexedSession(db: DatabaseSync, id: string): { hasRow: boolean; endedBefore: string | null } {
+  const row = db.prepare("SELECT ended FROM sessions WHERE id = ?").get(id)
+  return { hasRow: row !== undefined, endedBefore: typeof row?.ended === "string" ? row.ended : null }
+}
+
+/** When the first Session in an index began, or null when none has a time. */
+export function earliestStart(db: DatabaseSync): string | null {
+  const row = db.prepare("SELECT MIN(started) AS earliest FROM sessions WHERE started IS NOT NULL").get()
+  return typeof row?.earliest === "string" ? row.earliest : null
+}
+
+/** When each Session in an index began and was last added to, by id. */
+export function timesOf(db: DatabaseSync): Map<string, { started: string; ended: string }> {
+  const rows = db.prepare("SELECT id, started, ended FROM sessions WHERE started IS NOT NULL").all()
+  return new Map(rows.map(({ id, started, ended }) => [String(id), { started: String(started), ended: String(ended) }]))
+}
+
+/** The SHAs of the commits linked to a Session. */
+export function commitsOf(db: DatabaseSync, session: string): string[] {
+  return db.prepare("SELECT sha FROM commits WHERE session = ?").all(session).map(({ sha }) => String(sha))
+}
+
+/** Every Session and commit that are linked. */
+export function allLinksOf(db: DatabaseSync): { session: string; sha: string }[] {
+  return db.prepare("SELECT session, sha FROM commits").all().map(({ session, sha }) => ({ session: String(session), sha: String(sha) }))
+}
+
+/** The texts that hold any word of `query`, each with the words around the match, the best match first and `limit` at most. */
+export function matchingTexts(db: DatabaseSync, query: string, limit: number): (TextRow & { excerpt: string })[] {
+  // Each word is quoted, so that FTS5 reads none as an operator.
+  const match = query.split(/\s+/).map((word) => `"${word.replaceAll('"', '""')}"`).join(" OR ")
+  // Equal matches are put in an order that does not depend on when each one was indexed.
+  const rows = db
+    .prepare(
+      `SELECT *, snippet(texts, 0, '', '', '…', 24) AS excerpt FROM texts WHERE texts MATCH ?
+      ORDER BY rank, at DESC, session, run, turn, snapshot LIMIT ?`
+    )
+    .all(match, limit) as (Omit<TextRow, "calls"> & { calls: string | null; excerpt: string })[]
+  return rows.map((row) => ({ ...row, calls: row.calls === null ? null : JSON.parse(row.calls) }))
 }
 
 /** The work of Sessions, with each edited file's path as the Transcript gives it. */
