@@ -98,6 +98,56 @@ describe("rocky why, on a committed line", () => {
     }
   )
 
+  describe("that a later commit moved", () => {
+    const BLOCK = "export function greetTheWholeCrew(names: string[]) {\n  return names.map((name) => `hello ${name}`)\n}\n"
+
+    /** An agent's commit of `src/all.ts`, which ends with BLOCK, and then one that moved BLOCK to another file. */
+    async function moved(target: string, move: "in a terminal" | "by an agent that typed it again") {
+      const world = await watched()
+      const { box, dir, session, git, short } = world
+      const [from, to] = [join(dir, "src/all.ts"), join(dir, target)]
+      const author = session()
+      author.prompt("Greet the crew.")
+      mkdirSync(join(dir, "src"))
+      writeFileSync(from, `const first = 1\n${BLOCK}`)
+      author.write(from, `const first = 1\n${BLOCK}`)
+      author.bash("git add src && git commit -qm 'Greet'")
+      await hookFor(box, author)
+      const original = short()
+
+      const mover = session()
+      mover.prompt("Split the file.")
+      writeFileSync(from, "const first = 1\n")
+      writeFileSync(to, `// Greetings.\n${BLOCK}`)
+      if (move === "in a terminal") {
+        git(dir, "add", "src")
+        git(dir, "commit", "-qm", "Split")
+      } else {
+        mover.write(to, `// Greetings.\n${BLOCK}`)
+        mover.bash("git add src && git commit -qm 'Split'")
+        await hookFor(box, mover)
+      }
+      return { ...world, author, mover, original, split: short() }
+    }
+
+    it.each(["src/greet.ts", "src/gr\u00fc\u00df dich.ts"])("finds the Turn that first wrote it, also for a short line of the block, in %s", async (target) => {
+      const { why, author, original } = await moved(target, "in a terminal")
+      for (const line of [2, 3, 4]) {
+        expect((await why(`${target}:${line}`)).output).toContain(`Turn found: line ${line} of ${target}, in commit ${original} of app, came from turn 1 of session ${author.id}.\n`)
+      }
+    })
+
+    it("names the commit that moved the block for a line that is new in it", async () => {
+      const { why, split } = await moved("src/greet.ts", "in a terminal")
+      expect(await why("src/greet.ts:1")).toEqual({ output: `No session behind commit ${split} of app. rocky did not see why.`, code: 0 })
+    })
+
+    it("keeps the Turn that typed it again to move it", async () => {
+      const { why, mover, split } = await moved("src/greet.ts", "by an agent that typed it again")
+      expect((await why("src/greet.ts:2")).output).toContain(`in commit ${split} of app, came from turn 1 of session ${mover.id}.\n`)
+    })
+  })
+
   it("falls back to the commit's Sessions and Snapshots for a line a human changed after the agent wrote it", async () => {
     const { box, dir, git, session, why, short } = await watched()
     const agent = session()

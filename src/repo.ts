@@ -431,13 +431,21 @@ export function existingCommits(folder: string, shas: string[]): Set<string> {
 /** A line of a file as `git blame` gives it: the commit that added it, or null when it is not committed yet, with its path and its number there. */
 export type Blamed = { sha: string | null; file: string; line: number }
 
-/** Where line `line` of a file in a clone or worktree comes from, or null when git cannot say, as for a file it does not track. */
-export function blame(file: string, line: number): Blamed | null {
-  const porcelain = git(dirname(file), "-c", "core.quotePath=true", "blame", "--porcelain", "-L", `${line},${line}`, "--", basename(file))
-  const [, sha, number] = /^([0-9a-f]{40,64}) (\d+) /.exec(porcelain ?? "") ?? []
-  const [, path] = /^filename (.*)$/m.exec(porcelain ?? "") ?? []
-  if (!sha || !path) return null
-  return { sha: /^0+$/.test(sha) ? null : sha, file: unquoted(path), line: Number(number) }
+/**
+ * Where line `line` of a file in a clone or worktree comes from, or null when git cannot say, as for a file it does not
+ * track. With `followMoved`, a line that a commit moved or copied, from the same file or another one it changed, comes
+ * from the commit that first added it. Git follows only a block with enough text, so it then reads the whole file: one
+ * line alone is mostly too short.
+ */
+export function blame(file: string, line: number, { followMoved = false } = {}): Blamed | null {
+  const scope = followMoved ? ["-C"] : ["-L", `${line},${line}`]
+  const entries = git(dirname(file), "-c", "core.quotePath=true", "blame", "--incremental", ...scope, "--", basename(file)) ?? ""
+  for (const [, sha, from, to, count, path] of entries.matchAll(/^([0-9a-f]{40,64}) (\d+) (\d+) (\d+)\n(?:.*\n)*?filename (.*)$/gm)) {
+    const below = line - Number(to)
+    if (below < 0 || below >= Number(count)) continue
+    return { sha: /^0+$/.test(sha!) ? null : sha!, file: unquoted(path!), line: Number(from) + below }
+  }
+  return null
 }
 
 /** A path as git shows it: in double quotes, with C escapes, when it holds a quote, a backslash, a control character or a byte above ASCII. */
