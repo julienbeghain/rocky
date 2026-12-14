@@ -3,7 +3,7 @@ import { join } from "node:path"
 
 import { describe, expect, it } from "vitest"
 
-import { gitOn, hookFor, sandbox, storeOf } from "./testing/harness.ts"
+import { gitOn, hookFor, pullRequest, sandbox, storeOf } from "./testing/harness.ts"
 import { transcript } from "./testing/transcript.ts"
 
 /** A Watched repo on `main`, with Sessions and git commands that share one clock. */
@@ -152,7 +152,7 @@ describe("rocky why, on a line that a shell command wrote", () => {
     git(dir, "branch", "-qD", "feat")
 
     for (const place of ["a.txt:1", "src/a.txt:1"]) {
-      const { output } = await box.run(["why", place], { cwd: dir, github: { mergedAs: () => ({ number: 7, commits }) } })
+      const { output } = await box.run(["why", place], { cwd: dir, github: { mergedAs: (_folder, sha) => pullRequest(box, dir, 7, sha, commits) } })
       expect(output).toContain(`came from turn 1 of session ${agent.id}.`)
     }
   })
@@ -254,7 +254,7 @@ describe("rocky why, on a line of a command that Claude Code kept no record for"
     git(dir, "merge", "--squash", "feat")
     git(dir, "commit", "-qm", "Notes (#7)")
     git(dir, "branch", "-qD", "feat")
-    const { output } = await box.run(["why", "notes.md:1"], { cwd: dir, github: { mergedAs: () => ({ number: 7, commits: originals }) } })
+    const { output } = await box.run(["why", "notes.md:1"], { cwd: dir, github: { mergedAs: (_folder, sha) => pullRequest(box, dir, 7, sha, originals) } })
     expect(output).toContain(`came from turn 1 of session ${agent.id}.`)
   })
 })

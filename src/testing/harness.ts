@@ -7,7 +7,7 @@ import { gunzipSync } from "node:zlib"
 
 import { expect } from "vitest"
 
-import type { GitHub } from "../github.ts"
+import type { GitHub, PullRequest } from "../github.ts"
 import { main } from "../main.ts"
 import { type Clock, gitEnv } from "./clock.ts"
 
@@ -122,6 +122,18 @@ export const DAMAGES: [string, (index: string) => void][] = [
 
 /** The line rocky logs when it rebuilt the damaged index of the Repo `app`. */
 export const REBUILT_APP = "rocky rebuilt the Index of app: it was damaged."
+
+/** PR `number` as GitHub gives it once it merged the PR's `commits` as `mergeCommit`, read in a clone that has those commits. */
+export function pullRequest({ git }: Sandbox, dir: string, number: number, mergeCommit: string, commits: string[]): PullRequest {
+  return {
+    number,
+    mergeCommit,
+    commits: commits.map((sha) => {
+      const [name = "", email = "", date = "", ...message] = git(dir, "log", "-1", "--format=%an%n%ae%n%aI%n%B", sha).split("\n")
+      return { sha, author: { name, email, date }, message: message.join("\n") }
+    }),
+  }
+}
 
 /** Every path in a repo, `.git` included, with each file's content. */
 export function everythingIn(dir: string): [string, string][] {
