@@ -448,6 +448,12 @@ export function blame(file: string, line: number, { followMoved = false } = {}):
   return null
 }
 
+/** True when a commit removed a line that reads `text` from some file, as one that moved the line does. A merge removes none. */
+export function removesLine(folder: string, sha: string, text: string): boolean {
+  const diff = git(folder, "diff-tree", "--root", "-p", "-U0", "--no-renames", "--no-ext-diff", "--no-textconv", "--no-color", sha)
+  return diff?.split("\n").includes(`-${text}`) ?? false
+}
+
 /** A path as git shows it: in double quotes, with C escapes, when it holds a quote, a backslash, a control character or a byte above ASCII. */
 function unquoted(path: string): string {
   if (!path.startsWith('"')) return path
