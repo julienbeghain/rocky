@@ -641,10 +641,12 @@ describe("rocky doctor, on the stores", () => {
     expect(await box.run(["doctor"])).toEqual(WHOLE)
   })
 
-  it.each<[string, (file: string) => void]>([
+  const LOSSES: [string, (file: string) => void][] = [
     ["deleted", (file) => rmSync(file)],
     ["cut short", (file) => truncateSync(file, 100)],
-  ])("passes after later turns when a stored Transcript was %s, which is then stored again from its start", async (_case, damage) => {
+  ]
+
+  it.each(LOSSES)("passes after later turns when a stored Transcript was %s, which is then stored again from its start", async (_case, damage) => {
     const { box, store, sessions } = await recorded()
     const [session] = sessions
     const stored = join(store, "sessions", session.id, "transcript.jsonl.gz")
@@ -654,6 +656,28 @@ describe("rocky doctor, on the stores", () => {
       session.prompt(prompt)
       await hookFor(box, session)
     }
+
+    expect(unzipped(stored)).toBe(readFileSync(session.path, "utf8"))
+    expect(await box.run(["doctor"])).toEqual(WHOLE)
+  })
+
+  it.each(LOSSES)("passes after a later turn when a stored Transcript was %s, and the hook that stored it again stopped half-way", async (_case, damage) => {
+    const { box, store, sessions } = await recorded()
+    const [session] = sessions
+    const folder = join(store, "sessions", session.id)
+    const stored = join(folder, "transcript.jsonl.gz")
+    damage(stored)
+    // The new file is longer than the one before. The hook then fails on the Subagent run, whose folder it cannot make.
+    session.prompt(Array.from({ length: 500 }, (_, n) => Math.sin(n)).join(" "))
+    session.agent("a1").say("Done.")
+    writeFileSync(join(folder, "subagents"), "")
+    await box.run(["hook", "stop"], { stdin: JSON.stringify({ session_id: session.id, transcript_path: session.path, cwd: session.cwd }) })
+    expect(logged(box)).toEqual([expect.stringContaining("rocky hook stop: ")])
+    rmSync(join(folder, "subagents"))
+    rmSync(join(box.home, LOG))
+
+    session.prompt("Thanks.")
+    await hookFor(box, session)
 
     expect(unzipped(stored)).toBe(readFileSync(session.path, "utf8"))
     expect(await box.run(["doctor"])).toEqual(WHOLE)

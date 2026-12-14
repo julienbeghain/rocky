@@ -127,7 +127,7 @@ export function storeSession(
   const nonEmpty = files.filter(({ lines }) => lines.length > 0)
   // The index's write lock also keeps two hooks, such as a Stop and the SessionEnd after it, from appending at once.
   return withIndex(home, repo, (db) => {
-    const before = sessionFile(store, session.id)
+    const before = withoutLost(folder, sessionFile(store, session.id), nonEmpty)
     const { hasRow, endedBefore } = existingSessionRow(db, session.id)
     const copied = appendAll(folder, nonEmpty, before?.copied)
     const { id, transcript, requested = before?.requested } = session
@@ -773,6 +773,28 @@ function appendAll(folder: string, files: TranscriptFile[], before: SessionFile[
   return copied
 }
 
+/**
+ * A Session's record without the stored files that were deleted or cut short and that `files` can store again from
+ * their start. It is written first: if the hook is killed, the old size would cut the new file at the wrong place.
+ */
+function withoutLost(folder: string, before: SessionFile | null, files: TranscriptFile[]): SessionFile | null {
+  if (!before) return null
+  const copied = { ...before.copied }
+  for (const { run, lines } of files) {
+    const name = storedName(run)
+    const recorded = copied[name]
+    if (recorded && lines.length > recorded.source && sizeOf(join(folder, name)) < recorded.stored) delete copied[name]
+  }
+  if (Object.keys(copied).length === Object.keys(before.copied).length) return before
+  const after = { ...before, copied }
+  writeJson(join(folder, "session.json"), after)
+  return after
+}
+
+function sizeOf(file: string): number {
+  return statSync(file, { throwIfNoEntry: false })?.size ?? 0
+}
+
 function hashOf(text: Buffer): string {
   return createHash("sha256").update(text).digest("hex")
 }
@@ -784,17 +806,14 @@ const NOTHING: Copied = { source: 0, stored: 0, hash: hashOf(Buffer.alloc(0)) }
 function append(file: string, lines: Buffer, recorded: Copied = NOTHING): Copied {
   if (lines.length <= recorded.source) return recorded
   mkdirSync(dirname(file), { recursive: true, mode: 0o700 })
-  const size = statSync(file, { throwIfNoEntry: false })?.size ?? 0
-  // A stored file that was deleted or cut short is stored again from its start.
-  const copied = size < recorded.stored ? NOTHING : recorded
   // Cut whatever a write that stopped half-way left after the last recorded one.
-  if (size > copied.stored) truncateSync(file, copied.stored)
-  const added = lines.subarray(copied.source)
+  if (sizeOf(file) > recorded.stored) truncateSync(file, recorded.stored)
+  const added = lines.subarray(recorded.source)
   const kept = withoutAgentPictures(added, voice.pictureLeftOut)
   const compressed = gzipSync(kept)
   appendFileSync(file, compressed, { mode: 0o600 })
-  const same = kept === added && copied.hash === hashOf(lines.subarray(0, copied.source))
-  return { source: lines.length, stored: copied.stored + compressed.length, ...(same ? { hash: hashOf(lines) } : {}) }
+  const same = kept === added && recorded.hash === hashOf(lines.subarray(0, recorded.source))
+  return { source: lines.length, stored: recorded.stored + compressed.length, ...(same ? { hash: hashOf(lines) } : {}) }
 }
 
 /**
