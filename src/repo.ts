@@ -107,7 +107,7 @@ export type FoundRepo = Repo & { tops: Map<string, string> }
 /**
  * The Repos that hold `folders`, once each, even when the folders sit in several
  * clones or worktrees of one Repo: the first one's clone or worktree is kept. A
- * folder that no longer exists counts by the nearest one above it that does.
+ * folder that is gone, or that cannot be entered, counts by the nearest one above it.
  */
 export function findRepos(folders: string[]): FoundRepo[] {
   const layoutOf = memo((dir: string) => gitLayout(dir))
@@ -216,9 +216,16 @@ export function topFinder(): (path: string) => string | null {
   })
 }
 
+/** The nearest folder at or above a path that can be entered. */
 function existingFolder(path: string): string {
-  while (!statSync(path, { throwIfNoEntry: false })?.isDirectory() && dirname(path) !== path) path = dirname(path)
+  while (!canEnter(path) && dirname(path) !== path) path = dirname(path)
   return path
+}
+
+/** True for a folder that can be entered. A path that the disk refuses, such as one too long, is no error: that would cost the Session. */
+function canEnter(path: string): boolean {
+  // Only a folder that can be entered has a "." in it.
+  return path !== "" && existsSync(`${path}/.`)
 }
 
 /** Immutable cache: a commit SHA in a repo uniquely determines its oldest root commit. */

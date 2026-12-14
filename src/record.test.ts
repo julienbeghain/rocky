@@ -153,6 +153,23 @@ describe("a Session that changes a Watched repo", () => {
     expect(sessionsOf(box, other)).toEqual([])
   })
 
+  it.each([
+    ["with a name too long for the disk", "long".repeat(100)],
+    ["under a symlink that leads to itself", "circle"],
+  ])("is stored although it also names a file %s", async (_case, folder) => {
+    const box = sandbox()
+    const dir = box.repo("app")
+    await box.run(["watch", dir])
+    symlinkSync("circle", join(box.home, "circle"))
+    const session = transcript(box.home, dir)
+
+    session.write(join(box.home, folder, "a.ts"), "one\n")
+    session.write(join(dir, "a.ts"), "one\n")
+    await hookFor(box, session)
+
+    expect(sessionsOf(box, dir)).toEqual([session.id])
+  })
+
   it("is stored as the exact source bytes, holding back a last line Claude Code has not finished writing", async () => {
     const box = sandbox()
     const dir = box.repo("app")
