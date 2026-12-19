@@ -1,6 +1,6 @@
 // The plain files of a Repo's store that hold JSON: where each one is, its shape,
 // and how it is read and written. They are the source of truth.
-import { createHash } from "node:crypto"
+import { createHash, randomUUID } from "node:crypto"
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, writeFileSync } from "node:fs"
 import { basename, dirname, join } from "node:path"
 
@@ -39,6 +39,21 @@ export function writeJson(file: string, value: unknown): void {
   const temp = `${file}.rocky-${process.pid}`
   writeFileSync(temp, `${JSON.stringify(value, null, 2)}\n`, { mode: 0o600 })
   renameSync(temp, file)
+}
+
+/** The Sessions and commits whose files a write is about to change, kept in `unindexed/` until the index holds the change. */
+export type Unindexed = { sessions?: string[]; commits?: string[] }
+
+/** Notes what a write is about to change, so that a hook killed before the index is saved does not leave it behind the files. */
+export function noteUnindexed(store: string, changing: Unindexed): void {
+  writeJson(join(store, "unindexed", `${randomUUID()}.json`), changing)
+}
+
+/** The files that note a write the index may not hold: one under way, or one that was stopped. */
+export function unindexedNotes(store: string): string[] {
+  const folder = join(store, "unindexed")
+  if (!existsSync(folder)) return []
+  return readdirSync(folder).flatMap((name) => (name.endsWith(".json") ? join(folder, name) : []))
 }
 
 /** The owner's answer to the watch question. */

@@ -137,6 +137,7 @@ export const voice = {
     "rocky mark <secret|personal|client> <text> [<repo folder>], rocky rescan [<repo folder>], rocky hook <event>.",
 
   hooksAdded: (file: string) => `Hooks added to ${file}.`,
+  hooksUpdated: (file: string) => `Hooks updated in ${file}.`,
   hooksAlreadyThere: (file: string) => `Hooks already in ${file}. Nothing to change.`,
   handledThroughTarget: (link: string, file: string) => `${link} links to ${file}: handled there.`,
 
@@ -157,6 +158,8 @@ export const voice = {
 
   noConfigFolder: () => `${BAD} No Claude Code config folder found. Fix: start Claude Code once, then run rocky install.`,
   missingHook: (file: string, event: string) => `${BAD} ${file} lacks the ${event} hook. Fix: run rocky install.`,
+  untimedHook: (file: string) =>
+    `${BAD} ${file} gives rocky's SessionEnd hook no time limit, so Claude Code stops it after 1.5 seconds. Fix: run rocky install.`,
   unreadableSettings: (file: string) =>
     `${BAD} ${file} is not settings rocky can read. Fix: make it valid JSON with a hooks object of lists, then run rocky install.`,
   brokenLink: (link: string, target: string) =>

@@ -15,13 +15,13 @@ rocky install
 rocky doctor
 ```
 
-`rocky install` adds four hooks (SessionStart, Stop, PreCompact, SessionEnd) to the user-level settings of each Claude Code config folder in use, and to no repo's settings. Each hook runs `rocky hook <event>`. Running it again changes nothing. It keeps every hook and setting already there.
+`rocky install` adds four hooks (SessionStart, Stop, PreCompact, SessionEnd) to the user-level settings of each Claude Code config folder in use, and to no repo's settings. Each hook runs `rocky hook <event>`. The SessionEnd hook gets a time limit of 60 seconds: without one, Claude Code stops it after 1.5 seconds, and a long session takes more to store. Running it again changes nothing. It keeps every hook and setting already there.
 
 It also writes two skills in each config folder: the `/rocky record` command to `skills/rocky/SKILL.md`, and the recall skill to `skills/rocky-recall/SKILL.md` (see **Recall skill**). Those files are rocky's: each install replaces any other version of them.
 
 A config folder is in use when it is `~/.claude`, the folder `CLAUDE_CONFIG_DIR` names, or a `~/.claude-*` folder that holds a `settings.json`. A `settings.json` or `skills` folder that is a symlink to another is handled once, through its target.
 
-`rocky doctor` says "Fist my bump." when every hook, the `/rocky record` command and the recall skill are in place and every repo's index matches its store files. Otherwise it names each problem with its fix, and exits 1: a missing hook, a missing or outdated command or recall skill, a broken symlink, an unreadable settings file, a stored session or a commit's file it cannot read, or an index that has drifted from the files (or is missing), which `rocky reindex` rebuilds. It reads every stored transcript to compare, and changes nothing.
+`rocky doctor` says "Fist my bump." when every hook, the `/rocky record` command and the recall skill are in place and every repo's index matches its store files. Otherwise it names each problem with its fix, and exits 1: a missing hook, a SessionEnd hook with no time limit, a missing or outdated command or recall skill, a broken symlink, an unreadable settings file, a stored session or a commit's file it cannot read, or an index that has drifted from the files (or is missing), which `rocky reindex` rebuilds. It reads every stored transcript to compare, and changes nothing.
 
 ## Watching
 
@@ -257,6 +257,7 @@ The store is part of rocky's interface: you and your agents can open and grep it
     index.sqlite                     a cache of the files below; rocky rebuilds it when it is damaged, and rocky reindex on request
     worktrees.json                   the last move of HEAD rocky saw in each worktree, by folder (sha, at, action, detail)
     branches.json                    the last move rocky saw of each branch, by clone and name
+    unindexed/<id>.json              the sessions and commits a write is changing; it goes once index.sqlite holds the change
     commits/<sha>.json               a linked commit: sha, at, worktree, files (those it changed), from (the commits it rewrites), sessions (the ids linked to it), hunks (its lines that a Turn wrote)
     sessions/<session-id>/
       session.json                   id, agent, transcript (the source path), requested (see below), copied (how much of each file is stored)
@@ -287,7 +288,7 @@ Every folder in the store is readable only by you (700), and every file too (600
 rocky reindex [<repo folder>]   # "Amaze! Index rebuilt for human-hum: 12 sessions."
 ```
 
-The first command or hook that finds the index damaged rebuilds it from the files, then goes on. It prints nothing more, and writes one line to `rocky.log`: `rocky rebuilt the Index of human-hum: it was damaged.` A rebuild reads every stored transcript, so on a large store that command or hook takes longer. When a store file cannot be read, the rebuild cannot finish: each command and hook that needs the index tries again and fails (a hook logs the error), until you fix the file that `rocky doctor` names.
+The first command or hook that finds the index damaged rebuilds it from the files, then goes on. It prints nothing more, and writes one line to `rocky.log`: `rocky rebuilt the Index of human-hum: it was damaged.` A rebuild reads every stored transcript, so on a large store that command or hook takes longer. A hook that is killed can leave the files ahead of the index. Its note in `unindexed/` then stays, and the next command or hook that uses the index adds what is missing. When a store file cannot be read, the rebuild cannot finish: each command and hook that needs the index tries again and fails (a hook logs the error), until you fix the file that `rocky doctor` names.
 
 Sessions are kept until you delete one:
 

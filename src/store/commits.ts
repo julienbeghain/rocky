@@ -7,7 +7,7 @@ import { isDeepStrictEqual } from "node:util"
 import type { Edit, Hunk, Script, TurnEdit, Work } from "../linker.ts"
 import type { Repo } from "../repo.ts"
 import type { Commit, Move } from "../watcher.ts"
-import { commitFile, type LinkedCommit, readJson, sessionFile, type Snapshot, storedCommits, storeOf, writeJson, writeSnapshot } from "./files.ts"
+import { commitFile, type LinkedCommit, noteUnindexed, readJson, sessionFile, type Snapshot, storedCommits, storeOf, writeJson, writeSnapshot } from "./files.ts"
 import { allLinksOf, allWorkOf, commitsOf, indexCommit, workOf } from "./index-rows.ts"
 import { readIndex, withIndex } from "./sqlite-index.ts"
 
@@ -50,6 +50,7 @@ export function linkCommit(
     if (all.length === 0) return null
     const after: LinkedCommit = { ...linked, from, sessions: all, hunks: hunks(workOf(db, all)) }
     if (isDeepStrictEqual(after, linked)) return linked
+    noteUnindexed(store, { commits: [sha] })
     for (const id of snapshot ? added : []) writeSnapshot(store, id, snapshot!())
     writeJson(join(store, "commits", `${sha}.json`), after)
     indexCommit(db, store, sha)

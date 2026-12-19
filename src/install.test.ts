@@ -23,6 +23,30 @@ describe("rocky install", () => {
     expect(hookCommands(read(".claude/settings.json"))).toEqual(ROCKY_HOOKS)
   })
 
+  it("gives the SessionEnd hook a time limit of its own, also one added without it, and keeps a limit the owner set", async () => {
+    const { run, write, read } = sandbox()
+    const sessionEnd = () => JSON.parse(read(".claude/settings.json")).hooks.SessionEnd
+    write(".claude/settings.json", "{}")
+    await run(["install"])
+    expect(sessionEnd()).toEqual([{ hooks: [{ type: "command", command: "rocky hook session-end", timeout: 60 }] }])
+
+    const settings = JSON.parse(read(".claude/settings.json"))
+    const other = { type: "command", command: "notify-me" }
+    settings.hooks.SessionEnd = [{ hooks: [other, { type: "command", command: "rocky hook session-end" }] }]
+    write(".claude/settings.json", JSON.stringify(settings))
+    expect(await run(["doctor"])).toEqual({
+      output: "Bad bad bad. ~/.claude/settings.json gives rocky's SessionEnd hook no time limit, so Claude Code stops it after 1.5 seconds. Fix: run rocky install.",
+      code: 1,
+    })
+    expect((await run(["install"])).output).toContain("Hooks updated in ~/.claude/settings.json.")
+    expect(sessionEnd()).toEqual([{ hooks: [other, { type: "command", command: "rocky hook session-end", timeout: 60 }] }])
+    expect(await run(["doctor"])).toMatchObject({ code: 0 })
+
+    write(".claude/settings.json", read(".claude/settings.json").replace('"timeout": 60', '"timeout": 20'))
+    expect((await run(["install"])).output).toContain("Hooks already in ~/.claude/settings.json.")
+    expect(await run(["doctor"])).toMatchObject({ code: 0 })
+  })
+
   it("keeps every existing hook and setting", async () => {
     const { run, write, read } = sandbox()
     const existing = {

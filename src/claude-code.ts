@@ -106,7 +106,14 @@ export function sessionStartContext(context: string): string {
 
 const hookCommand = (event: HookEvent) => `rocky hook ${ROCKY_HOOKS[event]}`
 
-type HookGroup = { matcher?: string; hooks: { type: string; command: string }[] }
+/**
+ * The time limit of the SessionEnd hook, in seconds: the most Claude Code allows. Without
+ * one, Claude Code kills it after 1.5 seconds, and a long Session takes more to store.
+ */
+const SESSION_END_LIMIT = 60
+
+type Hook = { type: string; command: string; timeout?: number }
+type HookGroup = { matcher?: string; hooks: Hook[] }
 type Settings = { hooks?: Record<string, HookGroup[]> } & Record<string, unknown>
 
 /**
@@ -214,10 +221,16 @@ export function isObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value)
 }
 
-/** The hook events a settings file lacks rocky's command for, or null when rocky cannot read the file. */
-export function missingHooks(file: string): HookEvent[] | null {
+/** The hook events a settings file lacks rocky's command for, and whether its SessionEnd hook is `untimed`, or null when rocky cannot read the file. */
+export function hookGaps(file: string): { missing: HookEvent[]; untimed: boolean } | null {
   const settings = readSettings(file)
-  return settings && lacking(settings)
+  return settings && { missing: lacking(settings), untimed: untimedHooks(settings).length > 0 }
+}
+
+/** rocky's SessionEnd hooks that have no time limit. One that the owner set stays. */
+function untimedHooks(settings: Settings): Hook[] {
+  const hooks = settings.hooks?.SessionEnd?.flatMap((group) => group.hooks) ?? []
+  return hooks.filter((hook) => hook?.command === hookCommand("SessionEnd") && hook.timeout === undefined)
 }
 
 function lacking(settings: Settings): HookEvent[] {
@@ -226,18 +239,20 @@ function lacking(settings: Settings): HookEvent[] {
   return (Object.keys(ROCKY_HOOKS) as HookEvent[]).filter((event) => !has(event))
 }
 
-/** Adds the hooks rocky lacks to a real settings file, keeping everything else in it. */
-export function addHooks(file: string): "added" | "unchanged" | "unreadable" {
+/** Adds the hooks rocky lacks to a real settings file, and the time limit its SessionEnd hook lacks, keeping everything else in it. */
+export function addHooks(file: string): "added" | "updated" | "unchanged" | "unreadable" {
   const settings = readSettings(file)
   if (settings === null) return "unreadable"
   const missing = lacking(settings)
-  if (missing.length === 0) return "unchanged"
+  const untimed = untimedHooks(settings)
+  if (missing.length === 0 && untimed.length === 0) return "unchanged"
+  for (const hook of untimed) hook.timeout = SESSION_END_LIMIT
   const hooks = (settings.hooks ??= {})
   for (const event of missing) {
-    ;(hooks[event] ??= []).push({ hooks: [{ type: "command", command: hookCommand(event) }] })
+    ;(hooks[event] ??= []).push({ hooks: [{ type: "command", command: hookCommand(event), ...(event === "SessionEnd" ? { timeout: SESSION_END_LIMIT } : {}) }] })
   }
   replaceFile(file, `${JSON.stringify(settings, null, 2)}\n`)
-  return "added"
+  return missing.length > 0 ? "added" : "updated"
 }
 
 /** Writes beside a file and renames, so Claude Code never reads half a file. */

@@ -9,6 +9,7 @@ import type { Repo } from "../repo.ts"
 import {
   commitFile,
   type LinkedCommit,
+  noteUnindexed,
   readJson,
   sessionFile,
   type SessionFile,
@@ -22,7 +23,7 @@ import {
   writeRepoFile,
   writeSnapshot,
 } from "./files.ts"
-import { earliestStart, indexCommit, indexedSession, indexSession, timesOf } from "./index-rows.ts"
+import { commitsOf, earliestStart, indexCommit, indexedSession, indexSession, timesOf } from "./index-rows.ts"
 import { readIndex, withIndex } from "./sqlite-index.ts"
 import { appendAll, storedFiles, storedName, withoutLost } from "./transcripts.ts"
 
@@ -71,6 +72,7 @@ export function storeSession(
   const nonEmpty = files.filter(({ lines }) => lines.length > 0)
   // The index's write lock also keeps two hooks, such as a Stop and the SessionEnd after it, from appending at once.
   return withIndex(home, repo, (db) => {
+    noteUnindexed(store, { sessions: [session.id] })
     const before = withoutLost(folder, sessionFile(store, session.id), nonEmpty)
     const { hasRow, endedBefore } = indexedSession(db, session.id)
     const { copied, same: canReuse } = appendAll(folder, nonEmpty, before?.copied)
@@ -195,6 +197,7 @@ export function storedSnapshots(home: string, repo: Repo): (Snapshot & { session
 export function forget(home: string, repo: Repo, session: string): void {
   const store = storeOf(home, repo)
   withIndex(home, repo, (db) => {
+    noteUnindexed(store, { sessions: [session], commits: commitsOf(db, session) })
     for (const sha of deleteSession(store, session)) indexCommit(db, store, sha)
     indexSession(db, store, session)
   })

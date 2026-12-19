@@ -1,9 +1,71 @@
+import { spawnSync } from "node:child_process"
 import { mkdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 
 import { describe, expect, it } from "vitest"
 
-import { sandbox } from "./testing/harness.ts"
+import { hookFor, sandbox, storeOf } from "./testing/harness.ts"
+import { watched } from "./testing/watched.ts"
+
+describe("rocky doctor, after a hook was killed", () => {
+  /** A Watched repo with a Session whose SessionEnd hook was killed after it wrote the Session's files and before it saved the index. */
+  async function killed() {
+    const repo = await watched()
+    const { box, dir, session } = repo
+    box.write(".claude/settings.json", "{}")
+    await box.run(["install"])
+    const agent = session()
+    agent.prompt("Make it say goodbye.")
+    agent.write(join(dir, "README.md"), "goodbye\n")
+    await hookFor(box, agent)
+    agent.prompt("Now say farewell.")
+    agent.say("Farewell it is.")
+    const payload = { session_id: agent.id, transcript_path: agent.path, cwd: dir, hook_event_name: "SessionEnd", reason: "other" }
+    const killAtCommit = `import { DatabaseSync } from "node:sqlite"
+      const exec = DatabaseSync.prototype.exec
+      DatabaseSync.prototype.exec = function (sql) { return sql === "COMMIT" ? process.kill(process.pid, "SIGKILL") : exec.call(this, sql) }`
+    const { signal } = spawnSync(
+      process.execPath,
+      ["--import", `data:text/javascript,${encodeURIComponent(killAtCommit)}`, join(import.meta.dirname, "../bin/rocky.ts"), "hook", "session-end"],
+      { input: JSON.stringify(payload), env: { ...process.env, HOME: box.home } }
+    )
+    expect(signal).toBe("SIGKILL")
+    expect((await box.run(["doctor"])).output).toMatch(/^Bad bad bad\. The index of app \(.+\) does not match its files\./)
+    return { ...repo, agent }
+  }
+
+  it("passes again once another session's turn ends", async () => {
+    const { box, dir, session } = await killed()
+    const other = session()
+    other.prompt("Make it say hello.")
+    other.write(join(dir, "README.md"), "hello\n")
+
+    await hookFor(box, other)
+
+    expect(await box.run(["doctor"])).toMatchObject({ code: 0 })
+  })
+
+  it("passes again after a search, which finds what the killed hook stored", async () => {
+    const { box, dir } = await killed()
+
+    expect((await box.run(["search", "farewell"], { cwd: dir })).output).toContain("Farewell it is.")
+
+    expect(await box.run(["doctor"])).toMatchObject({ code: 0 })
+  })
+
+  it("still records other sessions when the one the killed hook stored cannot be read", async () => {
+    const { box, dir, session, agent } = await killed()
+    writeFileSync(join(storeOf(box, dir), "sessions", agent.id, "transcript.jsonl.gz"), "not gzip")
+    const other = session()
+    other.prompt("Make it say hello.")
+    other.write(join(dir, "README.md"), "hello\n")
+
+    await hookFor(box, other)
+
+    expect((await box.run(["search", "hello"], { cwd: dir })).output).toContain("Make it say hello.")
+    expect((await box.run(["doctor"])).output).toContain(agent.id)
+  })
+})
 
 describe("rocky doctor", () => {
   it("passes on a whole install, symlinked config folder included", async () => {
