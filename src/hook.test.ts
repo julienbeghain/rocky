@@ -1,10 +1,11 @@
-import { existsSync, statSync } from "node:fs"
+import { existsSync, statSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 
 import { describe, expect, it } from "vitest"
 
-import { sandbox } from "./testing/harness.ts"
+import { hookFor, sandbox, storeOf } from "./testing/harness.ts"
 import { transcript } from "./testing/transcript.ts"
+import { watched } from "./testing/watched.ts"
 
 const LOG = ".local/share/rocky/rocky.log"
 const PAYLOAD = JSON.stringify({ session_id: "abc", hook_event_name: "Stop", cwd: "/tmp" })
@@ -33,6 +34,38 @@ describe("rocky hook <event>", () => {
     expect(log).toMatch(/^\S+ rocky hook stop: the payload is not valid JSON \(31 bytes\)\.\n$/)
     expect(log).not.toContain("hunter2")
     expect(statSync(join(home, LOG)).mode & 0o777).toBe(0o600)
+  })
+
+  it("logs nothing at the end of a session with no Transcript: one closed before its first prompt", async () => {
+    const { home, run } = sandbox()
+    const payload = JSON.stringify({ session_id: "abc", transcript_path: join(home, "abc.jsonl"), cwd: home, hook_event_name: "SessionEnd" })
+
+    expect(await run(["hook", "session-end"], { stdin: payload })).toEqual({ output: "", code: 0 })
+
+    expect(existsSync(join(home, LOG))).toBe(false)
+  })
+
+  it("logs what failed, where and for which session, without the path that failed", async () => {
+    const { home, run, read } = sandbox()
+    const payload = JSON.stringify({ session_id: "abc", transcript_path: join(home, "abc.jsonl"), cwd: home, hook_event_name: "Stop" })
+
+    expect(await run(["hook", "stop"], { stdin: payload })).toEqual({ output: "", code: 0 })
+
+    expect(read(LOG)).toMatch(/^\S+ rocky hook stop: Error ENOENT open at src\/claude-code\.ts:\d+, session abc\.\n$/)
+  })
+
+  it("logs an error without its message, which can repeat what a file holds", async () => {
+    const { box, dir, session } = await watched()
+    const agent = session()
+    agent.prompt("Make it say goodbye.")
+    agent.write(join(dir, "README.md"), "goodbye\n")
+    await hookFor(box, agent)
+    writeFileSync(join(storeOf(box, dir), "sessions", agent.id, "session.json"), "hunter2")
+    const payload = JSON.stringify({ session_id: agent.id, transcript_path: agent.path, cwd: dir, hook_event_name: "Stop" })
+
+    expect(await box.run(["hook", "stop"], { stdin: payload })).toEqual({ output: "", code: 0 })
+
+    expect(box.read(LOG)).toMatch(new RegExp(`^\\S+ rocky hook stop: SyntaxError at src/store/files\\.ts:\\d+, session ${agent.id}\\.\\n$`))
   })
 
   it.each([

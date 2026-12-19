@@ -309,6 +309,6 @@ export const voice = {
   hookNotObject: (event: string) => `rocky hook ${event}: the payload is not a JSON object.`,
   hookNoSession: (event: string) => `rocky hook ${event}: the payload names no session id with its transcript path.`,
   hookUnknownEvent: (event: string | undefined) => `rocky hook${event === undefined ? "" : ` ${event}`}: unknown event.`,
-  hookFailed: (event: string | undefined, error: unknown) =>
-    `rocky hook ${event}: ${error instanceof Error ? error.name : "error"}.`,
+  hookFailed: (event: string | undefined, cause: string, session: string | null) =>
+    `rocky hook ${event}: ${cause}${session ? `, session ${session}` : ""}.`,
 }

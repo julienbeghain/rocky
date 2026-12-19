@@ -302,7 +302,7 @@ One real session, measured: 3.4 MB of transcript (with one subagent run) takes 0
 
 ## Hooks
 
-`rocky hook <event>` reads the hook payload from stdin. At SessionStart in a repo with no answer, it prints context that tells the agent to ask the watch question. At Stop, PreCompact and SessionEnd, it records the session as **Recording** describes, or lists it as unrecorded; the last two also take a Snapshot of a recorded one. At all four, it links new commits as **Commits** describes. Last, it marks what is sensitive in a recorded session, as **Sensitive marks** describes. It always exits 0, so it never blocks the agent. Errors go to `~/.local/share/rocky/rocky.log`, without the payload, which can hold secrets.
+`rocky hook <event>` reads the hook payload from stdin. At SessionStart in a repo with no answer, it prints context that tells the agent to ask the watch question. At Stop, PreCompact and SessionEnd, it records the session as **Recording** describes, or lists it as unrecorded; the last two also take a Snapshot of a recorded one. At all four, it links new commits as **Commits** describes. Last, it marks what is sensitive in a recorded session, as **Sensitive marks** describes. A session closed before its first prompt has no transcript, so its SessionEnd stores nothing. It always exits 0, so it never blocks the agent. Errors go to `~/.local/share/rocky/rocky.log`: the kind of error, where in rocky it happened and the session's id, without the error's message or the payload, which can hold secrets.
 
 ## Develop
 
