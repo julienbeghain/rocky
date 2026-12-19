@@ -12,7 +12,7 @@
   "scripts": {
     "check": "pnpm typecheck && pnpm test && pnpm fallow",
     "typecheck": "tsc -p .",
-    "test": "vitest run",
+    "test": "vitest run --dir src",
     "fallow": "fallow"
   },
   "devDependencies": {
