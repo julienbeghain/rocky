@@ -8,20 +8,20 @@ import { isDeepStrictEqual } from "node:util"
 
 import type { Repo } from "../repo.ts"
 import { voice } from "../voice.ts"
-import { readJson, type RepoFile, storedCommits, storedSessions, storeOf, storesOf } from "./files.ts"
+import { readJson, type RepoFile, storedCommits, storedSessions, storeOf, storesOf, type Unindexed, unindexedNotes } from "./files.ts"
 import { contentOf, INDEX_TABLES, INDEX_VERSION, indexCommit, indexSession } from "./index-rows.ts"
 import { log } from "./log.ts"
 
 /**
  * Runs a read-only `use` on a Repo's index without acquiring a write lock or
  * creating a rollback journal when the index already exists, has no hot journal
- * to roll back, and matches `INDEX_VERSION`. Falls back to `withIndex` when
- * missing, outdated, damaged, or needing hot-journal recovery.
+ * to roll back, matches `INDEX_VERSION`, and is not behind the files. Falls back
+ * to `withIndex` when missing, outdated, damaged, behind, or needing hot-journal recovery.
  */
 export function readIndex<T>(home: string, repo: Repo, use: (db: DatabaseSync) => T): T {
   const store = storeOf(home, repo)
   const file = join(store, "index.sqlite")
-  if (existsSync(file) && !existsSync(`${file}-journal`)) {
+  if (existsSync(file) && !existsSync(`${file}-journal`) && unindexedNotes(store).length === 0) {
     let db: DatabaseSync | null = null
     try {
       db = new DatabaseSync(file, { readOnly: true, timeout: 5000 })
@@ -40,6 +40,8 @@ export function readIndex<T>(home: string, repo: Repo, use: (db: DatabaseSync) =
 /**
  * Runs `use` on a Repo's index in one transaction, after building the index
  * from the files when it is new or of another version, and returns its result.
+ * It first adds what a killed write left out of the index. A `use` that changes
+ * files the index holds calls `noteUnindexed` before it does.
  * A damaged index is deleted, built again from the files and logged, once; `use`
  * then runs again. So each `use` must give the same result when the damage
  * stopped it after it changed files: it then runs on an index built from them.
@@ -63,6 +65,8 @@ function inIndex<T>(store: string, use: (db: DatabaseSync) => T): T {
   // Create the file first, so that it and SQLite's journal beside it are readable only by the owner.
   if (!existsSync(file)) writeFileSync(file, "", { flag: "a", mode: 0o600 })
   const db = new DatabaseSync(file, { timeout: 5000 })
+  let indexed: string[]
+  let result: T
   try {
     // Overwrite deleted rows, so that a forgotten Session's prompts do not stay readable in the file. INDEX_TABLES sets the same for FTS5's words.
     db.exec("PRAGMA secure_delete = ON")
@@ -73,15 +77,39 @@ function inIndex<T>(store: string, use: (db: DatabaseSync) => T): T {
         for (const id of storedSessions(store)) indexSession(db, store, id, { fresh: true })
         for (const sha of storedCommits(store)) indexCommit(db, store, sha, true)
       }
-      const result = use(db)
+      const left = unindexedNotes(store).filter((note) => !indexNoted(db, store, note))
+      result = use(db)
+      indexed = unindexedNotes(store).filter((note) => !left.includes(note))
       db.exec("COMMIT")
-      return result
     } catch (error) {
       db.exec("ROLLBACK")
       throw error
     }
   } finally {
     db.close()
+  }
+  // Only now: a note that goes before the index is saved could not tell that the index is behind.
+  for (const note of indexed) rmSync(note, { force: true })
+  return result
+}
+
+/**
+ * Indexes again the Sessions and commits that a note names, and says whether it
+ * could: one with a file it cannot read must not stop the others from being stored.
+ */
+function indexNoted(db: DatabaseSync, store: string, note: string): boolean {
+  db.exec("SAVEPOINT noted")
+  try {
+    const { sessions = [], commits = [] } = readJson<Unindexed>(note) ?? {}
+    for (const id of sessions) indexSession(db, store, id)
+    for (const sha of commits) indexCommit(db, store, sha)
+    db.exec("RELEASE noted")
+    return true
+  } catch (error) {
+    if (isDamagedIndex(error)) throw error
+    db.exec("ROLLBACK TO noted")
+    db.exec("RELEASE noted")
+    return false
   }
 }
 

@@ -58,11 +58,11 @@ type RecordRequest = Omit<SessionEvent, "kind" | "cwd"> & { repo: Repo } & ({ ki
  * started in or edited lists it as unrecorded, so that the owner can still pick it.
  * Every event, a session start included, then links the commits made since the last one.
  * What is sensitive in the new lines is marked last, so that a failed scan costs
- * nothing else.
+ * nothing else. A Session closed before its first prompt has no Transcript, so at its end there is nothing to store.
  */
 export function handle(event: SessionStart | SessionEvent | RecordRequest, home: string, now: string): Snapshot[] {
-  if (event.kind === "session-start") {
-    for (const repo of findRepos([event.cwd])) linkCommits(home, repo, null)
+  if (event.kind === "session-start" || (event.kind === "session-end" && !existsSync(event.transcript))) {
+    for (const repo of findRepos(event.cwd === null ? [] : [event.cwd])) linkCommits(home, repo, null)
     return []
   }
   const files = transcriptFiles(event)

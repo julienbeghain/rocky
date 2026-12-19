@@ -22,6 +22,7 @@ export async function hook(
   home: string | undefined,
   now: string
 ): Promise<string> {
+  let id: string | null = null
   try {
     if (!isRockyHookEvent(event)) return fail(home, voice.hookUnknownEvent(event))
     const input = await text(stdin)
@@ -38,16 +39,17 @@ export async function hook(
         if (cwd && home) handle({ kind: "session-start", cwd }, home, now)
       } catch (error) {
         // Neither the watch question nor the reminder needs the index that linking does.
-        log(home, voice.hookFailed(event, error))
+        log(home, voice.hookFailed(event, causeOf(error), null))
       }
       return startContext(cwd, home, payload.source === "resume")
     }
     const session = sessionEvent(event, payload)
     if (!session) return fail(home, voice.hookNoSession(event))
+    id = session.session
     if (home) handle(session, home, now)
     return ""
   } catch (error) {
-    return fail(home, voice.hookFailed(event, error))
+    return fail(home, voice.hookFailed(event, causeOf(error), id))
   }
 }
 
@@ -63,6 +65,26 @@ function startContext(cwd: string | null, home: string | undefined, resumed: boo
   if (answer === null) return sessionStartContext(voice.watchQuestion(repo.name, repo.folder))
   if (answer !== "watch" || resumed || sessionIds(home, repo).length === 0) return ""
   return sessionStartContext(voice.recordsReminder())
+}
+
+/** rocky's own source folder, as a frame of a stack gives it: a URL, or a path under vitest. */
+const SOURCES = [new URL(".", import.meta.url).href, `${import.meta.dirname}/`]
+
+/**
+ * What failed and where in rocky, such as `Error ENOENT open at src/claude-code.ts:299`.
+ * It leaves out the error's message, which can hold a path, or what a file holds.
+ */
+function causeOf(error: unknown): string {
+  if (!(error instanceof Error)) return "error"
+  // `errstr` is SQLite's own text for its error code.
+  const { code, syscall, errstr } = error as { code?: unknown; syscall?: unknown; errstr?: unknown }
+  const known = [error.name, code, syscall, errstr].filter((part) => typeof part === "string").join(" ")
+  // The stack repeats the message before its frames.
+  const stack = error.stack ?? ""
+  const frames = stack.slice(stack.indexOf(error.message) + error.message.length)
+  const own = SOURCES.find((folder) => frames.includes(folder))
+  const place = own && /^[\w./-]+:\d+/.exec(frames.split(own)[1]!)?.[0]
+  return place ? `${known} at src/${place}` : known
 }
 
 /** Logs a hook error, and returns the empty output the hook then prints. */

@@ -836,7 +836,8 @@ describe("a Repo whose index is damaged", () => {
     expect(await hook("stop")).toEqual({ output: "", code: 0 })
     await expect(box.run(["search", "goodbye", "--repo", dir])).rejects.toThrow(SyntaxError)
 
-    expect(logged(box)).toEqual(["rocky hook stop: SyntaxError.", "rocky hook stop: SyntaxError."])
+    const failed = expect.stringMatching(new RegExp(`^rocky hook stop: SyntaxError at src/store/files\\.ts:\\d+, session ${agent.id}\\.$`))
+    expect(logged(box)).toEqual([failed, failed])
     expect(await show(head(other), other)).toContain(`Session ${agent.id}`)
     expect(await box.run(["doctor"])).toEqual({
       output:

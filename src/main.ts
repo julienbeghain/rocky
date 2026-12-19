@@ -11,8 +11,8 @@ import {
   configEntries,
   currentSession,
   hasSkill,
+  hookGaps,
   keptSessions,
-  missingHooks,
   ownersWords,
   readSession,
   RECALL,
@@ -147,6 +147,8 @@ function installHooks(file: string, shown: Shown): Result {
   switch (addHooks(file)) {
     case "added":
       return { output: voice.hooksAdded(shown(file)), code: 0 }
+    case "updated":
+      return { output: voice.hooksUpdated(shown(file)), code: 0 }
     case "unchanged":
       return { output: voice.hooksAlreadyThere(shown(file)), code: 0 }
     case "unreadable":
@@ -616,9 +618,9 @@ function problemsIn(entry: ConfigEntry, shown: Shown, check: (file: string, show
 }
 
 function hookProblems(file: string, shown: Shown): string[] {
-  const missing = missingHooks(file)
-  if (missing === null) return [voice.unreadableSettings(shown(file))]
-  return missing.map((event) => voice.missingHook(shown(file), event))
+  const gaps = hookGaps(file)
+  if (gaps === null) return [voice.unreadableSettings(shown(file))]
+  return [...gaps.missing.map((event) => voice.missingHook(shown(file), event)), ...(gaps.untimed ? [voice.untimedHook(shown(file))] : [])]
 }
 
 /** A file that lacks this version of rocky's skill at `path`, in that skill's words. */
