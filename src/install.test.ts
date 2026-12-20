@@ -7,13 +7,25 @@ import { hookCommands, sandbox } from "./testing/harness.ts"
 
 const ROCKY_HOOKS = {
   SessionStart: ["rocky hook session-start"],
+  PreToolUse: ["rocky hook pre-tool-use"],
   Stop: ["rocky hook stop"],
   PreCompact: ["rocky hook pre-compact"],
   SessionEnd: ["rocky hook session-end"],
 }
 
 describe("rocky install", () => {
-  it("adds the SessionStart, Stop, PreCompact and SessionEnd hooks to ~/.claude/settings.json", async () => {
+  it("runs the PreToolUse hook only for the tools that open or change a file, and for 5 seconds at most", async () => {
+    const { run, write, read } = sandbox()
+    write(".claude/settings.json", "{}")
+
+    await run(["install"])
+
+    expect(JSON.parse(read(".claude/settings.json")).hooks.PreToolUse).toEqual([
+      { matcher: "Read|Edit|Write|Bash", hooks: [{ type: "command", command: "rocky hook pre-tool-use", timeout: 5 }] },
+    ])
+  })
+
+  it("adds the SessionStart, PreToolUse, Stop, PreCompact and SessionEnd hooks to ~/.claude/settings.json", async () => {
     const { home, run, read } = sandbox()
     mkdirSync(join(home, ".claude"))
 
@@ -67,7 +79,7 @@ describe("rocky install", () => {
     expect(hookCommands(read(".claude/settings.json"))).toEqual({
       ...ROCKY_HOOKS,
       Stop: ["notify-me", "rocky hook stop"],
-      PreToolUse: ["guard-bash"],
+      PreToolUse: ["guard-bash", "rocky hook pre-tool-use"],
     })
   })
 

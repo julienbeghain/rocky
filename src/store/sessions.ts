@@ -213,6 +213,7 @@ function deleteSession(store: string, session: string): string[] {
     if (sessions.length > 0) writeJson(file, { ...commit, sessions, hunks } satisfies LinkedCommit)
     else rmSync(file)
   }
+  rmSync(join(store, "reminded", session), { recursive: true, force: true })
   rmSync(join(store, "sessions", session), { recursive: true, force: true })
   return commits.map(({ sha }) => sha)
 }

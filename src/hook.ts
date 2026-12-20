@@ -2,16 +2,18 @@
 // or fail the agent, so every error goes to rocky's log and the hook exits 0.
 import { text } from "node:stream/consumers"
 
-import { isObject, isRockyHookEvent, payloadCwd, sessionEvent, sessionStartContext } from "./claude-code.ts"
+import { addedContext, isObject, isRockyHookEvent, payloadCwd, sessionEvent, toolStart } from "./claude-code.ts"
 import { handle } from "./recorder.ts"
+import { filesReminder } from "./reminder.ts"
 import { findRepo } from "./repo.ts"
-import { answerFor, log, sessionIds } from "./store.ts"
+import { answerFor, dropReminded, log, sessionIds } from "./store.ts"
 import { voice } from "./voice.ts"
 
 /**
  * Reads the hook payload from `stdin`, and returns what the hook prints: at
  * SessionStart, context that asks the watch question in a Repo with no answer, or
- * that reminds the agent of the records of a Watched repo.
+ * that reminds the agent of the records of a Watched repo; before a tool call (PreToolUse),
+ * context that names the files of the call with records the agent was not told of yet.
  * At a turn end (Stop), before compaction (PreCompact) and at SessionEnd, the
  * Recorder stores the Session; `now` dates the Snapshot it may take. At each of
  * them, the Recorder also links the commits made since the last one.
@@ -33,24 +35,36 @@ export async function hook(
       return fail(home, voice.hookNotJson(event, Buffer.byteLength(input)))
     }
     if (!isObject(payload)) return fail(home, voice.hookNotObject(event))
-    if (event === "session-start") {
-      const cwd = payloadCwd(payload)
-      try {
-        if (cwd && home) handle({ kind: "session-start", cwd }, home, now)
-      } catch (error) {
-        // Neither the watch question nor the reminder needs the index that linking does.
-        log(home, voice.hookFailed(event, causeOf(error), null))
-      }
-      return startContext(cwd, home, payload.source === "resume")
-    }
+    if (event === "session-start") return sessionStart(payload, home, now)
+    if (event === "pre-tool-use") return beforeTool(payload, home)
     const session = sessionEvent(event, payload)
     if (!session) return fail(home, voice.hookNoSession(event))
     id = session.session
+    if (home && session.kind === "session-end") dropReminded(home, session.session)
     if (home) handle(session, home, now)
     return ""
   } catch (error) {
     return fail(home, voice.hookFailed(event, causeOf(error), id))
   }
+}
+
+/** Links the commits made since the last hook, and returns the context a Session starts with. */
+function sessionStart(payload: Record<string, unknown>, home: string | undefined, now: string): string {
+  const cwd = payloadCwd(payload)
+  try {
+    if (cwd && home) handle({ kind: "session-start", cwd }, home, now)
+  } catch (error) {
+    // Neither the watch question nor the reminder needs the index that linking does.
+    log(home, voice.hookFailed("session-start", causeOf(error), null))
+  }
+  return startContext(cwd, home, payload.source === "resume")
+}
+
+/** The context that a tool call brings: the reminder of the files it names that have records, if any. */
+function beforeTool(payload: Record<string, unknown>, home: string | undefined): string {
+  const call = toolStart(payload)
+  const reminder = call && home ? filesReminder(call, home) : null
+  return reminder === null ? "" : addedContext("PreToolUse", reminder)
 }
 
 /**
@@ -62,9 +76,9 @@ function startContext(cwd: string | null, home: string | undefined, resumed: boo
   const repo = cwd && home ? findRepo(cwd) : null
   if (!repo || !home) return ""
   const answer = answerFor(home, repo)
-  if (answer === null) return sessionStartContext(voice.watchQuestion(repo.name, repo.folder))
+  if (answer === null) return addedContext("SessionStart", voice.watchQuestion(repo.name, repo.folder))
   if (answer !== "watch" || resumed || sessionIds(home, repo).length === 0) return ""
-  return sessionStartContext(voice.recordsReminder())
+  return addedContext("SessionStart", voice.recordsReminder())
 }
 
 /** rocky's own source folder, as a frame of a stack gives it: a URL, or a path under vitest. */

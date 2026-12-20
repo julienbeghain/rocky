@@ -39,7 +39,7 @@ function commitFolders(command: string, cwd: string, home: string): (string | nu
 }
 
 /** The folder a shell word leads to from `folder`, or null when only the shell knows, as with a variable. */
-function goTo(folder: string | null, word: string, home: string): string | null {
+export function goTo(folder: string | null, word: string, home: string): string | null {
   const path = /^["']/.test(word) ? word.slice(1, -1) : word.replace(/^~(?=\/|$)/, home).replaceAll(/\\(.)/g, "$1")
   if (path === "-" || (!word.startsWith("'") && /[$`]/.test(word))) return null
   return folder === null && !path.startsWith("/") ? null : resolve(folder ?? "/", path)
@@ -174,14 +174,19 @@ export function scriptsIn(session: string, turns: Turn[]): Script[] {
 
 const CD = new RegExp(String.raw`(?:^|[\s;&|(])cd\s+(${WORD})`, "g")
 
+/** The folders that a shell command begun in `cwd` goes to with `cd`, in order, as far as its text says. */
+export function foldersVisited(command: string, cwd: string, home: string): string[] {
+  let folder: string | null = cwd
+  return [...command.matchAll(CD)].flatMap((match) => (folder = goTo(folder, match[1]!, home)) ?? [])
+}
+
 /**
  * The places a Script may have worked in: the folders it went to, else the one it
  * began in, and each path its text gives in full. `home` is what `~` stands for.
  */
 export function placesNamed({ text, cwd }: Script, home: string): string[] {
   const known = text.replaceAll(/\$(?:HOME\b|\{HOME\})/g, home)
-  let folder: string | null = cwd
-  const visited = [...known.matchAll(CD)].flatMap((match) => (folder = goTo(folder, match[1]!, home)) ?? [])
+  const visited = foldersVisited(known, cwd, home)
   const paths = known.match(/(?<![\w.~:/-])~?\/[^\s"'`$;&|()<>,:*?=\\]+/g) ?? []
   return [...new Set([...(visited.length > 0 ? visited : [cwd]), ...paths.map((path) => path.replace(/^~/, home))])]
 }
