@@ -179,6 +179,10 @@ export const voice = {
   /** Every Session of a Watched repo starts with this, so each word costs context each time. */
   recordsReminder: () => "rocky has records of past sessions on this repo. Before you design or change code, use the rocky-recall skill.",
 
+  /** Comes beside a tool's result, so it is as short as the one above. */
+  filesReminder: (files: string[]) =>
+    `rocky recorded why lines of ${files.join(", ")} were written. Before you change some, run \`rocky why <file>:<line>\` on them.`,
+
   watching: (name: string) => `You sleep. I watch. (${name})`,
   ignoring: (name: string) => `Understand. No watch, and no question again. (${name})`,
   notARepo: (command: string, path: string) =>

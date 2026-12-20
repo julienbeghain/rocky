@@ -26,6 +26,7 @@ export { type Answer, answerFor, type LinkedCommit, setAnswer, type Snapshot } f
 export { type CallCounts, turnAt } from "./store/index-rows.ts"
 export { log } from "./store/log.ts"
 export { addHandMark, addMarks, clientRules, handMarks } from "./store/marks.ts"
+export { dropReminded, noteReminded } from "./store/reminders.ts"
 export { type Hit, search } from "./store/search.ts"
 export {
   forget,

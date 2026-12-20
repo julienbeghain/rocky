@@ -127,6 +127,7 @@ describe("rocky doctor", () => {
     expect(result).toEqual({
       output: [
         "Bad bad bad. ~/.claude/settings.json lacks the SessionStart hook. Fix: run rocky install.",
+        "Bad bad bad. ~/.claude/settings.json lacks the PreToolUse hook. Fix: run rocky install.",
         "Bad bad bad. ~/.claude/settings.json lacks the PreCompact hook. Fix: run rocky install.",
         "Bad bad bad. ~/.claude/settings.json lacks the SessionEnd hook. Fix: run rocky install.",
       ].join("\n"),

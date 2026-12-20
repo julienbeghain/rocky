@@ -15,7 +15,7 @@ rocky install
 rocky doctor
 ```
 
-`rocky install` adds four hooks (SessionStart, Stop, PreCompact, SessionEnd) to the user-level settings of each Claude Code config folder in use, and to no repo's settings. Each hook runs `rocky hook <event>`. The SessionEnd hook gets a time limit of 60 seconds: without one, Claude Code stops it after 1.5 seconds, and a long session takes more to store. Running it again changes nothing. It keeps every hook and setting already there.
+`rocky install` adds five hooks (SessionStart, PreToolUse, Stop, PreCompact, SessionEnd) to the user-level settings of each Claude Code config folder in use, and to no repo's settings. Each hook runs `rocky hook <event>`. The SessionEnd hook gets a time limit of 60 seconds: without one, Claude Code stops it after 1.5 seconds, and a long session takes more to store. The PreToolUse hook runs only for Read, Edit, Write and Bash, and stops after 5 seconds. Running it again changes nothing. It keeps every hook and setting already there.
 
 It also writes two skills in each config folder: the `/rocky record` command to `skills/rocky/SKILL.md`, and the recall skill to `skills/rocky-recall/SKILL.md` (see **Recall skill**). Those files are rocky's: each install replaces any other version of them.
 
@@ -237,6 +237,14 @@ rocky has records of past sessions on this repo. Before you design or change cod
 
 It comes when a session starts, and again after `/clear` or a compaction, which drop it; a resumed session still has it.
 
+A session can go on for hours before it changes code. So when an agent first opens or changes a file with lines that a turn of another session wrote, the PreToolUse hook names that file:
+
+```
+rocky recorded why lines of src/recorder.ts were written. Before you change some, run `rocky why <file>:<line>` on them.
+```
+
+An agent reads this beside the result of the tool call, so on an edit it would come too late: most files are opened first. It comes once for each file in a session, and once in each subagent run. It names 3 files at most, and the others at the next call that names them. A Bash command counts when its text names the file; one that only a variable or a pattern such as `*.ts` leads to is missed. The hook never blocks the call.
+
 For code that exists it starts from `rocky why`: the link from a line to its turn is exact and costs little context, and a search is for what no line holds.
 
 It also tells the agent how far to trust a record: to check a claim about the code in the code, and to call a claim about production, an outside service or a person unverified, with its date and session, until someone checks it.
@@ -257,6 +265,7 @@ The store is part of rocky's interface: you and your agents can open and grep it
     index.sqlite                     a cache of the files below; rocky rebuilds it when it is damaged, and rocky reindex on request
     worktrees.json                   the last move of HEAD rocky saw in each worktree, by folder (sha, at, action, detail)
     branches.json                    the last move rocky saw of each branch, by clone and name
+    reminded/<session-id>/           an empty file for each file the session was reminded of, until it ends
     unindexed/<id>.json              the sessions and commits a write is changing; it goes once index.sqlite holds the change
     commits/<sha>.json               a linked commit: sha, at, worktree, files (those it changed), from (the commits it rewrites), sessions (the ids linked to it), hunks (its lines that a Turn wrote)
     sessions/<session-id>/
@@ -303,7 +312,7 @@ One real session, measured: 3.4 MB of transcript (with one subagent run) takes 0
 
 ## Hooks
 
-`rocky hook <event>` reads the hook payload from stdin. At SessionStart in a repo with no answer, it prints context that tells the agent to ask the watch question. At Stop, PreCompact and SessionEnd, it records the session as **Recording** describes, or lists it as unrecorded; the last two also take a Snapshot of a recorded one. At all four, it links new commits as **Commits** describes. Last, it marks what is sensitive in a recorded session, as **Sensitive marks** describes. A session closed before its first prompt has no transcript, so its SessionEnd stores nothing. It always exits 0, so it never blocks the agent. Errors go to `~/.local/share/rocky/rocky.log`: the kind of error, where in rocky it happened and the session's id, without the error's message or the payload, which can hold secrets.
+`rocky hook <event>` reads the hook payload from stdin. At SessionStart in a repo with no answer, it prints context that tells the agent to ask the watch question. At PreToolUse, it names the files with records, as **Recall skill** describes, and stores only which ones it named. At Stop, PreCompact and SessionEnd, it records the session as **Recording** describes, or lists it as unrecorded; the last two also take a Snapshot of a recorded one. At all but PreToolUse, it links new commits as **Commits** describes. Last, it marks what is sensitive in a recorded session, as **Sensitive marks** describes. A session closed before its first prompt has no transcript, so its SessionEnd stores nothing. It always exits 0, so it never blocks the agent. Errors go to `~/.local/share/rocky/rocky.log`: the kind of error, where in rocky it happened and the session's id, without the error's message or the payload, which can hold secrets.
 
 ## Develop
 
