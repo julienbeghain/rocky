@@ -160,6 +160,8 @@ export const voice = {
   missingHook: (file: string, event: string) => `${BAD} ${file} lacks the ${event} hook. Fix: run rocky install.`,
   untimedHook: (file: string) =>
     `${BAD} ${file} gives rocky's SessionEnd hook no time limit, so Claude Code stops it after 1.5 seconds. Fix: run rocky install.`,
+  retiredHook: (file: string) =>
+    `${BAD} ${file} still runs the PreToolUse hook of rocky's file reminder, which rocky no longer has. Fix: run rocky install.`,
   unreadableSettings: (file: string) =>
     `${BAD} ${file} is not settings rocky can read. Fix: make it valid JSON with a hooks object of lists, then run rocky install.`,
   brokenLink: (link: string, target: string) =>
@@ -178,10 +180,6 @@ export const voice = {
 
   /** Every Session of a Watched repo starts with this, so each word costs context each time. */
   recordsReminder: () => "rocky has records of past sessions on this repo. Before you design or change code, use the rocky-recall skill.",
-
-  /** Comes beside a tool's result, so it is as short as the one above. */
-  filesReminder: (files: string[]) =>
-    `rocky recorded why lines of ${files.join(", ")} were written. Before you change some, run \`rocky why <file>:<line>\` on them.`,
 
   watching: (name: string) => `You sleep. I watch. (${name})`,
   ignoring: (name: string) => `Understand. No watch, and no question again. (${name})`,

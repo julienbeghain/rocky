@@ -3,7 +3,7 @@ import { join } from "node:path"
 
 import { describe, expect, it } from "vitest"
 
-import { hookFor, sandbox, storeOf } from "./testing/harness.ts"
+import { hookFor, logged, sandbox, storeOf } from "./testing/harness.ts"
 import { transcript } from "./testing/transcript.ts"
 import { watched } from "./testing/watched.ts"
 
@@ -80,6 +80,15 @@ describe("rocky hook <event>", () => {
 
     expect(result).toEqual({ output: "", code: 0 })
     expect(read(LOG)).toContain(line)
+  })
+
+  it("does nothing at the retired PreToolUse event, which a Session started before rocky install still sends", async () => {
+    const box = sandbox()
+
+    const result = await box.run(["hook", "pre-tool-use"], { stdin: PAYLOAD })
+
+    expect(result).toEqual({ output: "", code: 0 })
+    expect(logged(box)).toEqual([])
   })
 
   it("appends to the log, one line per error", async () => {

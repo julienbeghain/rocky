@@ -21,9 +21,9 @@ rocky doctor
 
 **`rocky install`** (idempotent; preserves existing hooks and settings):
 
-- Adds five hooks (`SessionStart`, `PreToolUse`, `Stop`, `PreCompact`, `SessionEnd`) to user-level `settings.json` in every active Config folder, never in a repo's settings. Each runs `rocky hook <event>`.
+- Adds four hooks (`SessionStart`, `Stop`, `PreCompact`, `SessionEnd`) to user-level `settings.json` in every active Config folder, never in a repo's settings. Each runs `rocky hook <event>`.
   - `SessionEnd` gets a 60s timeout (Claude Code's 1.5s default cuts off long sessions).
-  - `PreToolUse` runs only for `Read`, `Edit`, `Write`, and `Bash`, with a 5s timeout.
+  - Removes the `PreToolUse` hook that earlier versions added for the file reminder.
 - Writes two rocky-owned skills into each Config folder, replacing any earlier version: `skills/rocky/SKILL.md` (`/rocky record`) and `skills/rocky-recall/SKILL.md` ([Recall skill](#recall-skill)).
 - Treats a Config folder as active when it is `~/.claude`, `CLAUDE_CONFIG_DIR`, or a `~/.claude-*` folder containing a `settings.json`. Symlinked `settings.json` or `skills` folders are handled once via their target.
 
@@ -244,17 +244,13 @@ Results stay compact for agent context:
 - **`rocky show`**: on each commit in a PR/commit review, and to inspect a `rocky search` match.
 - **`rocky search`**: before adding new code (no lines yet) and when asked what was decided about a topic.
 
-To ensure agents notice available records, two hooks inject lightweight nudges:
+To ensure agents notice available records, the `SessionStart` hook injects one lightweight nudge (in watched repos with recorded sessions, and again after `/clear` or compaction; preserved on resume):
 
-- **`SessionStart`** (in watched repos with recorded sessions, and again after `/clear` or compaction; preserved on resume):
-  ```
-  rocky has records of past sessions on this repo. Before you design or change code, use the rocky-recall skill.
-  ```
-- **`PreToolUse`** (first time a session or subagent run opens, edits, or names a file with recorded line links; never blocks; up to 3 files per call, rest on the next):
-  ```
-  rocky recorded why lines of src/recorder.ts were written. Before you change some, run `rocky why <file>:<line>` on them.
-  ```
-  Because agents see this alongside the tool result, it arrives too late on an `Edit` (most files are read first). Bash commands match literal filenames and miss variables or globs like `*.ts`.
+```
+rocky has records of past sessions on this repo. Before you design or change code, use the rocky-recall skill.
+```
+
+A second nudge, naming each file with records the first time an agent opened it, was tried and removed: in a week of real sessions, no agent ran `rocky why` on a file it named, and agents that used rocky did so before it came.
 
 The skill also sets trust rules: verify claims about code in the code itself, and mark claims about production, external services, or people as unverified (with date and session) until checked.
 
@@ -294,7 +290,6 @@ The store is part of rocky's public interface—you and your agents can inspect 
     index.sqlite                     searchable, rebuildable Index of the files below
     worktrees.json                   last seen HEAD move per worktree (sha, at, action, detail)
     branches.json                    last seen move per branch, by clone and name
-    reminded/<session-id>/           empty marker file per file reminded of, cleared at session end
     unindexed/<id>.json              in-flight write marker; removed once index.sqlite catches up
     commits/<sha>.json               sha, at, worktree, files, from (rewritten commits), sessions, hunks
     sessions/<session-id>/
@@ -354,7 +349,6 @@ Removes the session folder (with Snapshots and Notes), its commit/line links, an
 | Event | What it does |
 | --- | --- |
 | `SessionStart` | Prompts watch question (unanswered repo) or injects recall context (watched repo with records); links new commits |
-| `PreToolUse` | Reminds agent of files with recorded line links (`Read`/`Edit`/`Write`/`Bash`); records only which files were reminded |
 | `Stop` | Records session (or updates `pending/`); links new commits; scans sensitive marks |
 | `PreCompact` | Same as `Stop`, plus takes a `pre-compact` Snapshot for recorded sessions |
 | `SessionEnd` | Same as `Stop`, plus takes a `session-end` Snapshot for recorded sessions |
