@@ -11,7 +11,6 @@ import { isSecretFile, namesSecretFile, printsSecrets } from "./sources.ts"
 /** The Claude Code hook events rocky listens to, and the `rocky hook` event each one runs. */
 const ROCKY_HOOKS = {
   SessionStart: "session-start",
-  PreToolUse: "pre-tool-use",
   Stop: "stop",
   PreCompact: "pre-compact",
   SessionEnd: "session-end",
@@ -23,6 +22,19 @@ type RockyHookEvent = (typeof ROCKY_HOOKS)[HookEvent]
 /** True when `event` is one `rocky hook` handles. */
 export function isRockyHookEvent(event: string | undefined): event is RockyHookEvent {
   return Object.values<string | undefined>(ROCKY_HOOKS).includes(event)
+}
+
+/**
+ * The hooks an earlier version of rocky installed and this one removes: the file reminder at PreToolUse.
+ * Claude Code keeps the hooks a Session started with, so one begun before `rocky install` still runs it.
+ */
+const RETIRED_HOOKS = { PreToolUse: "pre-tool-use" } as const
+
+type RetiredEvent = keyof typeof RETIRED_HOOKS
+
+/** True when `event` is the `rocky hook` event of a retired hook, which does nothing. */
+export function isRetiredHookEvent(event: string | undefined): boolean {
+  return Object.values<string | undefined>(RETIRED_HOOKS).includes(event)
 }
 
 /** The folder a hook payload says its Session runs in, or null when it names none. */
@@ -44,7 +56,7 @@ export type SessionSource = { session: string; transcript: string }
  * when the payload lacks a session id and a Transcript path that belong together.
  * The id becomes a folder name in the store, so it must be a plain name.
  */
-export function sessionEvent(event: Exclude<RockyHookEvent, "session-start" | "pre-tool-use">, payload: Record<string, unknown>): SessionEvent | null {
+export function sessionEvent(event: Exclude<RockyHookEvent, "session-start">, payload: Record<string, unknown>): SessionEvent | null {
   const { session_id: session, transcript_path: transcript } = payload
   if (!isSessionId(session)) return null
   if (typeof transcript !== "string" || !isAbsolute(transcript) || basename(transcript) !== `${session}.jsonl`) return null
@@ -53,22 +65,6 @@ export function sessionEvent(event: Exclude<RockyHookEvent, "session-start" | "p
 
 function isSessionId(id: unknown): id is string {
   return typeof id === "string" && /^[\w-]+$/.test(id)
-}
-
-/**
- * A tool call about to run in a Session, or in one of its Subagent runs: the `file` it
- * opens or changes, or the shell `command` it runs, in the folder `cwd`.
- */
-export type ToolStart = { session: string; run: string | null; cwd: string } & ({ file: string } | { command: string })
-
-/** The tool call a PreToolUse payload is about, or null for one that names no file and runs no command. */
-export function toolStart(payload: Record<string, unknown>): ToolStart | null {
-  const { session_id: session, agent_id: agent, tool_input: input } = payload
-  const cwd = payloadCwd(payload)
-  if (!isSessionId(session) || !cwd || !isObject(input)) return null
-  const at = { session, run: typeof agent === "string" ? agent : null, cwd }
-  if (typeof input.file_path === "string") return { ...at, file: resolve(cwd, input.file_path) }
-  return payload.tool_name === "Bash" && typeof input.command === "string" ? { ...at, command: input.command } : null
 }
 
 /**
@@ -116,9 +112,9 @@ function projectFolders(home: string, configDir: string | undefined): string[] {
 /** When a file was last written, in milliseconds, or 0 when it is gone. */
 const writtenAt = (file: string): number => statSync(file, { throwIfNoEntry: false })?.mtimeMs ?? 0
 
-/** What a hook prints to add `context` to the agent's context: at PreToolUse, the agent reads it beside the tool's result. */
-export function addedContext(hookEventName: "SessionStart" | "PreToolUse", context: string): string {
-  return JSON.stringify({ hookSpecificOutput: { hookEventName, additionalContext: context } })
+/** What a SessionStart hook prints to add `context` to the agent's context. */
+export function sessionStartContext(context: string): string {
+  return JSON.stringify({ hookSpecificOutput: { hookEventName: "SessionStart", additionalContext: context } })
 }
 
 const hookCommand = (event: HookEvent) => `rocky hook ${ROCKY_HOOKS[event]}`
@@ -128,12 +124,6 @@ const hookCommand = (event: HookEvent) => `rocky hook ${ROCKY_HOOKS[event]}`
  * one, Claude Code kills it after 1.5 seconds, and a long Session takes more to store.
  */
 const SESSION_END_LIMIT = 60
-
-/** What the hook of some events needs: the tools it runs for, or a time limit in seconds. A tool waits for its PreToolUse hook, so that one is short. */
-const HOOK_OPTIONS: { [event in HookEvent]?: { matcher?: string; timeout: number } } = {
-  PreToolUse: { matcher: "Read|Edit|Write|Bash", timeout: 5 },
-  SessionEnd: { timeout: SESSION_END_LIMIT },
-}
 
 type Hook = { type: string; command: string; timeout?: number }
 type HookGroup = { matcher?: string; hooks: Hook[] }
@@ -244,10 +234,32 @@ export function isObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value)
 }
 
-/** The hook events a settings file lacks rocky's command for, and whether its SessionEnd hook is `untimed`, or null when rocky cannot read the file. */
-export function hookGaps(file: string): { missing: HookEvent[]; untimed: boolean } | null {
+/**
+ * The hook events a settings file lacks rocky's command for, whether its SessionEnd hook is `untimed`,
+ * and whether it still runs a `retired` hook, or null when rocky cannot read the file.
+ */
+export function hookGaps(file: string): { missing: HookEvent[]; untimed: boolean; retired: boolean } | null {
   const settings = readSettings(file)
-  return settings && { missing: lacking(settings), untimed: untimedHooks(settings).length > 0 }
+  return settings && { missing: lacking(settings), untimed: untimedHooks(settings).length > 0, retired: hasRetired(settings) }
+}
+
+const isRetired = (event: RetiredEvent) => (hook: Hook | undefined) => hook?.command === `rocky hook ${RETIRED_HOOKS[event]}`
+
+function hasRetired(settings: Settings): boolean {
+  return (Object.keys(RETIRED_HOOKS) as RetiredEvent[]).some((event) => settings.hooks?.[event]?.some((group) => group.hooks.some(isRetired(event))))
+}
+
+/** Takes rocky's retired hooks out of the settings, with any group or event left empty; the owner's hooks stay. */
+function dropRetired(settings: Settings): void {
+  for (const event of Object.keys(RETIRED_HOOKS) as RetiredEvent[]) {
+    const groups = settings.hooks?.[event]
+    if (!groups) continue
+    const kept = groups
+      .map((group) => ({ ...group, hooks: group.hooks.filter((hook) => !isRetired(event)(hook)) }))
+      .filter((group, index) => group.hooks.length > 0 || groups[index]!.hooks.length === 0)
+    if (kept.length > 0) settings.hooks![event] = kept
+    else delete settings.hooks![event]
+  }
 }
 
 /** rocky's SessionEnd hooks that have no time limit. One that the owner set stays. */
@@ -262,19 +274,22 @@ function lacking(settings: Settings): HookEvent[] {
   return (Object.keys(ROCKY_HOOKS) as HookEvent[]).filter((event) => !has(event))
 }
 
-/** Adds the hooks rocky lacks to a real settings file, and the time limit its SessionEnd hook lacks, keeping everything else in it. */
+/**
+ * Adds the hooks rocky lacks to a real settings file, and the time limit its SessionEnd hook lacks,
+ * and takes out its retired hooks, keeping everything else in it.
+ */
 export function addHooks(file: string): "added" | "updated" | "unchanged" | "unreadable" {
   const settings = readSettings(file)
   if (settings === null) return "unreadable"
   const missing = lacking(settings)
   const untimed = untimedHooks(settings)
-  if (missing.length === 0 && untimed.length === 0) return "unchanged"
+  const retired = hasRetired(settings)
+  if (missing.length === 0 && untimed.length === 0 && !retired) return "unchanged"
   for (const hook of untimed) hook.timeout = SESSION_END_LIMIT
+  if (retired) dropRetired(settings)
   const hooks = (settings.hooks ??= {})
   for (const event of missing) {
-    const { matcher, timeout } = HOOK_OPTIONS[event] ?? {}
-    const hook = { type: "command", command: hookCommand(event), ...(timeout ? { timeout } : {}) }
-    ;(hooks[event] ??= []).push({ ...(matcher ? { matcher } : {}), hooks: [hook] })
+    ;(hooks[event] ??= []).push({ hooks: [{ type: "command", command: hookCommand(event), ...(event === "SessionEnd" ? { timeout: SESSION_END_LIMIT } : {}) }] })
   }
   replaceFile(file, `${JSON.stringify(settings, null, 2)}\n`)
   return missing.length > 0 ? "added" : "updated"

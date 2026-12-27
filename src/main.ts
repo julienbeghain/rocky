@@ -620,7 +620,11 @@ function problemsIn(entry: ConfigEntry, shown: Shown, check: (file: string, show
 function hookProblems(file: string, shown: Shown): string[] {
   const gaps = hookGaps(file)
   if (gaps === null) return [voice.unreadableSettings(shown(file))]
-  return [...gaps.missing.map((event) => voice.missingHook(shown(file), event)), ...(gaps.untimed ? [voice.untimedHook(shown(file))] : [])]
+  return [
+    ...gaps.missing.map((event) => voice.missingHook(shown(file), event)),
+    ...(gaps.untimed ? [voice.untimedHook(shown(file))] : []),
+    ...(gaps.retired ? [voice.retiredHook(shown(file))] : []),
+  ]
 }
 
 /** A file that lacks this version of rocky's skill at `path`, in that skill's words. */

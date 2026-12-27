@@ -7,25 +7,13 @@ import { hookCommands, sandbox } from "./testing/harness.ts"
 
 const ROCKY_HOOKS = {
   SessionStart: ["rocky hook session-start"],
-  PreToolUse: ["rocky hook pre-tool-use"],
   Stop: ["rocky hook stop"],
   PreCompact: ["rocky hook pre-compact"],
   SessionEnd: ["rocky hook session-end"],
 }
 
 describe("rocky install", () => {
-  it("runs the PreToolUse hook only for the tools that open or change a file, and for 5 seconds at most", async () => {
-    const { run, write, read } = sandbox()
-    write(".claude/settings.json", "{}")
-
-    await run(["install"])
-
-    expect(JSON.parse(read(".claude/settings.json")).hooks.PreToolUse).toEqual([
-      { matcher: "Read|Edit|Write|Bash", hooks: [{ type: "command", command: "rocky hook pre-tool-use", timeout: 5 }] },
-    ])
-  })
-
-  it("adds the SessionStart, PreToolUse, Stop, PreCompact and SessionEnd hooks to ~/.claude/settings.json", async () => {
+  it("adds the SessionStart, Stop, PreCompact and SessionEnd hooks to ~/.claude/settings.json", async () => {
     const { home, run, read } = sandbox()
     mkdirSync(join(home, ".claude"))
 
@@ -79,8 +67,37 @@ describe("rocky install", () => {
     expect(hookCommands(read(".claude/settings.json"))).toEqual({
       ...ROCKY_HOOKS,
       Stop: ["notify-me", "rocky hook stop"],
-      PreToolUse: ["guard-bash", "rocky hook pre-tool-use"],
+      PreToolUse: ["guard-bash"],
     })
+  })
+
+  it("takes out the file reminder's PreToolUse hook that an earlier version added, and keeps the owner's", async () => {
+    const { run, write, read } = sandbox()
+    const reminder = { matcher: "Read|Edit|Write|Bash", hooks: [{ type: "command", command: "rocky hook pre-tool-use", timeout: 5 }] }
+    const guard = { matcher: "Bash", hooks: [{ type: "command", command: "guard-bash" }] }
+    write(".claude/settings.json", "{}")
+    await run(["install"])
+    const settings = JSON.parse(read(".claude/settings.json"))
+    write(".claude/settings.json", JSON.stringify({ ...settings, hooks: { ...settings.hooks, PreToolUse: [guard, reminder] } }))
+    expect(await run(["doctor"])).toEqual({
+      output: "Bad bad bad. ~/.claude/settings.json still runs the PreToolUse hook of rocky's file reminder, which rocky no longer has. Fix: run rocky install.",
+      code: 1,
+    })
+
+    expect((await run(["install"])).output).toContain("Hooks updated in ~/.claude/settings.json.")
+
+    expect(JSON.parse(read(".claude/settings.json")).hooks.PreToolUse).toEqual([guard])
+    expect(await run(["doctor"])).toMatchObject({ code: 0 })
+  })
+
+  it("drops the PreToolUse entry when the file reminder was its only hook", async () => {
+    const { run, write, read } = sandbox()
+    const reminder = { matcher: "Read|Edit|Write|Bash", hooks: [{ type: "command", command: "rocky hook pre-tool-use", timeout: 5 }] }
+    write(".claude/settings.json", JSON.stringify({ hooks: { PreToolUse: [reminder] } }))
+
+    await run(["install"])
+
+    expect(hookCommands(read(".claude/settings.json"))).toEqual(ROCKY_HOOKS)
   })
 
   it("changes nothing the second time it runs", async () => {
